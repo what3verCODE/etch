@@ -1,0 +1,16 @@
+id: inline-unit-tests
+valid:
+  - '#[cfg(test)] mod regressions { #[test] fn checks_output() {} }'
+  - '#[cfg(all(test, unix))] mod cases {}'
+  - '#[cfg(not(test))] mod production;'
+  - '#[cfg(all(unix, not(test)))] mod production;'
+  - '#[cfg(any(test, unix))] mod shared;'
+  - '#[cfg(test)] fn fixture() {} mod production;'
+  - '#[cfg(test)] mod tests;'
+  - '#[cfg(test)] mod parser_tests;'
+invalid:
+  - '#[cfg(test)] mod regressions;'
+  - '#[cfg(test)] /* fixture */ #[path = "fixtures.rs"] mod tests;'
+  - '#[cfg(all(test, feature = "ui-tests"))] pub(crate) mod cases;'
+  - '#[cfg(all(unix, test))] mod regressions;'
+  - '#[cfg(all(unix, test, feature = "ui-tests"))] mod cases;'

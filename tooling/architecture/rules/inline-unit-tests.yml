@@ -1,0 +1,40 @@
+id: inline-unit-tests
+language: Rust
+severity: error
+message: Keep unit tests in the implementation file using an inline module.
+files:
+  - src/**/*.rs
+  - crates/*/src/**/*.rs
+  - tooling/xtask/src/**/*.rs
+utils:
+  attached:
+    any:
+      - kind: attribute_item
+      - kind: line_comment
+      - kind: block_comment
+rule:
+  kind: mod_item
+  not:
+    has:
+      field: body
+      kind: declaration_list
+  follows:
+    stopBy:
+      not:
+        matches: attached
+    any:
+      - pattern: '#[cfg(test)]'
+      - pattern: '#[cfg(test,)]'
+      - pattern: '#[cfg(all($$$BEFORE, test, $$$AFTER))]'
+      - pattern: '#[cfg(all($$$BEFORE, test))]'
+  # The architecture check already rejects tests.rs, *_tests.rs and tests/ by path.
+  any:
+    - not:
+        has:
+          field: name
+          regex: '^(tests|\w+_tests)$'
+    - follows:
+        stopBy:
+          not:
+            matches: attached
+        pattern: '#[path = $FILE]'

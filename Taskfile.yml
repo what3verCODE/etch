@@ -1,0 +1,108 @@
+version: '3'
+
+vars:
+  GIMMELINES_VERSION: '0.2.0'
+  FORMAT_TOOLS: 'target/format-tools/{{OS}}-{{ARCH}}'
+  GIMMELINES: '{{.FORMAT_TOOLS}}/bin/gimmelines{{if eq OS "windows"}}.exe{{end}}'
+  STANDALONE_RUST: tooling/lints/src/lib.rs
+
+tasks:
+  default:
+    silent: true
+    cmds:
+      - '"{{.TASK_EXE}}" --list'
+
+  run:
+    desc: Run Etch
+    cmds:
+      - cargo run --locked -p etch -- {{.CLI_ARGS}}
+
+  build:
+    desc: Build the desktop workspace
+    cmds:
+      - cargo build --locked --workspace
+
+  format-tools:
+    internal: true
+    status:
+      - 'test -f {{.GIMMELINES}} && test "$({{.GIMMELINES}} --version)" = "gimmelines {{.GIMMELINES_VERSION}}"'
+    cmds:
+      - cargo install --locked --root {{.FORMAT_TOOLS}} --version {{.GIMMELINES_VERSION}} gimmelines
+
+  fmt:
+    desc: Format Rust sources and separate adjacent declarations
+    cmds:
+      - task: format-tools
+      - cargo fmt --all
+      - rustfmt --edition 2024 {{.STANDALONE_RUST}}
+      - '{{.GIMMELINES}} src crates tests tooling'
+
+  fmt:check:
+    desc: Check formatting without rewriting sources
+    cmds:
+      - task: format-tools
+      - cargo fmt --all -- --check
+      - rustfmt --edition 2024 --check {{.STANDALONE_RUST}}
+      - '{{.GIMMELINES}} --check src crates tests tooling'
+
+  architecture:
+    desc: Check crate dependencies, module layout and ast-grep rules
+    cmds:
+      - cargo test --locked -p xtask --test workspace
+      - ast-grep test --skip-snapshot-tests
+      - ast-grep scan src crates tooling/xtask/src
+
+  dylint:
+    desc: Check UI rendering, blocking calls and process ownership
+    cmds:
+      - cd tooling/lints && cargo clippy --locked --lib -- -D warnings
+      - cargo dylint --path tooling/lints --fail-on-no-libraries --workspace -- --locked --all-targets --keep-going
+
+  shear:
+    desc: Detect unused direct dependencies
+    cmds:
+      - cargo shear --locked --deny-warnings
+
+  deny:
+    desc: Enforce dependency sources, versions, licenses and RustSec advisories
+    cmds:
+      - cargo deny --locked --manifest-path tooling/lints/Cargo.toml --config deny.toml check
+      - cargo deny --locked check
+
+  mutants:
+    desc: Test a package or one source file, e.g. task mutants PACKAGE=etch FILE=src/main.rs LIST=true
+    requires:
+      vars: [PACKAGE]
+    env:
+      MUTANTS_PACKAGE: '{{.PACKAGE}}'
+      MUTANTS_FILE: '{{.FILE | default ""}}'
+      MUTANTS_LIST: '{{.LIST | default "false"}}'
+    cmds:
+      - cargo run --locked -p xtask -- mutants
+
+  lint:
+    desc: Run Clippy on every workspace target and reject warnings
+    cmds:
+      - cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
+
+  test:
+    desc: Run tests
+    cmds:
+      - cargo test --locked --workspace
+
+  check:fast:
+    desc: Check formatting, architecture and strict workspace Clippy during editing
+    cmds:
+      - task: fmt:check
+      - task: architecture
+      - task: lint
+
+  check:
+    desc: Run all required linters, tests and builds
+    cmds:
+      - task: check:fast
+      - task: shear
+      - task: dylint
+      - task: test
+      - task: build
+      - task: deny

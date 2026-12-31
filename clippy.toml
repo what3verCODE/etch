@@ -1,0 +1,5 @@
+# One desktop process can own sessions in several directories.
+disallowed-methods = [
+    { path = "std::env::set_current_dir", reason = "Set the working directory on each child command instead" },
+    { path = "std::process::exit", reason = "Return errors or quit via GPUI so owned sessions can shut down" },
+]

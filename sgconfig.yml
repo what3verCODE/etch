@@ -1,0 +1,4 @@
+ruleDirs:
+  - tooling/architecture/rules
+testConfigs:
+  - testDir: tooling/architecture/tests
