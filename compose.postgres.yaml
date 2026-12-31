@@ -1,0 +1,20 @@
+name: etch-postgres
+services:
+  db:
+    image: postgres:15
+    environment:
+      POSTGRES_DB: etch
+      POSTGRES_USER: etch
+      POSTGRES_PASSWORD: ${ETCH_POSTGRES_PASSWORD:?Set ETCH_POSTGRES_PASSWORD}
+    ports:
+      - "127.0.0.1:${ETCH_POSTGRES_PORT:-55432}:5432"
+    volumes:
+      - data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "etch", "-d", "etch"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  data:
