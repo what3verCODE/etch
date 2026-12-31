@@ -1,0 +1,28 @@
+[package]
+name = "etch-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+flate2 = { workspace = true, features = ["zlib-rs"] }
+fontdb.workspace = true
+harfrust.workspace = true
+image = { workspace = true, features = ["png", "jpeg", "webp"] }
+kurbo.workspace = true
+linesweeper.workspace = true
+num-traits.workspace = true
+svgtypes.workspace = true
+taffy = { workspace = true, features = ["std", "taffy_tree", "flexbox", "grid"] }
+rstar.workspace = true
+schemars.workspace = true
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json.workspace = true
+unicode-linebreak.workspace = true
+unicode-segmentation.workspace = true
+uuid = { workspace = true, features = ["v4"] }

@@ -1,0 +1,26 @@
+[package]
+name = "etch-exchange"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+etch-core.workspace = true
+image = { workspace = true, features = ["jpeg", "webp"] }
+kurbo.workspace = true
+num-traits.workspace = true
+resvg = { workspace = true, features = ["text", "system-fonts", "raster-images"] }
+schemars.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+simplecss.workspace = true
+svgtypes.workspace = true
+pdf-writer.workspace = true
+svg2pdf = { workspace = true, features = ["text", "image", "filters"] }
+tempfile.workspace = true
+webp-lossy.workspace = true
+zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }

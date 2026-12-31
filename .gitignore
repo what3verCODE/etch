@@ -1,0 +1,10 @@
+# Cargo output, including alternate builds under target/.
+/target/
+/build.log
+/.worktrees/
+/review.txt
+
+# Local OS metadata and rustfmt backups.
+.DS_Store
+Thumbs.db
+*.rs.bk
