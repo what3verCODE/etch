@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const IDLE: Duration = Duration::from_secs(120);
+const IDLE: Duration = Duration::from_secs(3);
 
 const OPEN: &str = "SELECT latest.document,latest.seq,info FROM
     (SELECT document,MAX(seq) AS seq FROM etch_events GROUP BY document) latest
@@ -59,7 +59,9 @@ impl Header {
 pub struct Entry {
     pub header: Header,
     pub snapshot: Option<Arc<Snapshot>>,
-    last_used: Instant,
+    // None until the journal has been replayed. A catalog header alone cannot
+    // prove that even a request at the latest sequence is safe to answer.
+    pub last_used: Option<Instant>,
 }
 
 impl Entry {
@@ -67,29 +69,31 @@ impl Entry {
         Self {
             header: Header::from(&state),
             snapshot: Some(Arc::new(state)),
-            last_used: Instant::now(),
+            last_used: Some(Instant::now()),
         }
     }
 
-    pub fn touch(&mut self, now: Instant) {
-        self.last_used = self.last_used.max(now);
+    pub fn delta_start(&self, after: Option<u64>) -> Option<u64> {
+        self.last_used?;
+        let sequence = self.header.sequence;
+        after.filter(|s| *s <= sequence && sequence - s <= 16)
     }
 
-    pub fn take_idle(&mut self, now: Instant, active: bool) -> Option<Arc<Snapshot>> {
+    pub fn take_idle(&mut self, now: Instant, pressure: bool) -> Option<Arc<Snapshot>> {
         let current = self.snapshot.as_ref()?;
-        if active || Arc::strong_count(current) > 1 {
-            self.touch(now);
+        if Arc::strong_count(current) > 1 {
+            self.last_used = Some(now);
             return None;
         }
-        if now.saturating_duration_since(self.last_used) < IDLE {
+        if !pressure && now.saturating_duration_since(self.last_used?) < IDLE {
             return None;
         }
         self.snapshot.take()
     }
 
     pub fn read(&mut self, store: &mut Store, id: &str) -> Result<Arc<Snapshot>> {
-        self.touch(Instant::now());
         if let Some(snapshot) = &self.snapshot {
+            self.last_used = Some(Instant::now());
             return Ok(Arc::clone(snapshot));
         }
         let state = store.at(id, self.header.sequence)?;
@@ -102,7 +106,7 @@ impl Entry {
             store.save_header(&state.document.id, &header)?;
             self.header = header;
         }
-        self.touch(Instant::now());
+        self.last_used = Some(Instant::now());
         Ok(Arc::clone(self.snapshot.insert(Arc::new(state))))
     }
 }
@@ -139,7 +143,6 @@ impl Store {
         };
 
         let mut documents = BTreeMap::new();
-        let now = Instant::now();
         for (id, seq, info) in rows {
             if !valid_id(&id) {
                 return Err("invalid journal identifier".into());
@@ -164,7 +167,7 @@ impl Store {
                 Entry {
                     header,
                     snapshot: None,
-                    last_used: now,
+                    last_used: None,
                 },
             );
         }

@@ -27,8 +27,7 @@ services:
         condition: service_healthy
     environment:
       ETCH_DATABASE_URL: "host=/var/run/postgresql user=etch dbname=etch"
-      ETCH_TOKEN: ${ETCH_TOKEN:?Set ETCH_TOKEN}
-      ETCH_MCP_TOKEN: ${ETCH_MCP_TOKEN:?Set ETCH_MCP_TOKEN}
+      ETCH_REGISTRATION: ${ETCH_REGISTRATION:-true}
     volumes:
       - profile:/data
       - socket:/var/run/postgresql:ro
@@ -62,7 +61,7 @@ services:
     stdin_open: true
     environment:
       ETCH_URL: http://backend:8080
-      ETCH_MCP_TOKEN: ${ETCH_MCP_TOKEN:?Set ETCH_MCP_TOKEN}
+      ETCH_MCP_TOKEN: ${ETCH_MCP_TOKEN:-}
 
 volumes:
   profile:

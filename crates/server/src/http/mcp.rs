@@ -1,4 +1,4 @@
-use super::{Actor, Service, State, StatusCode};
+use super::{Service, Session, State, StatusCode};
 use axum::{
     Extension, Json,
     http::{HeaderMap, header::ORIGIN},
@@ -8,12 +8,12 @@ use serde_json::Value;
 
 pub(super) async fn message(
     State(service): State<Service>,
-    Extension(role): Extension<Actor>,
+    Extension(ticket): Extension<Session>,
     headers: HeaderMap,
     Json(request): Json<Value>,
 ) -> Result<Response, StatusCode> {
     // Only native clients are supported. Never accept browser-originated requests.
-    if role != Actor::Agent || headers.contains_key(ORIGIN) {
+    if !matches!(ticket, Session::Application(_)) || headers.contains_key(ORIGIN) {
         return Err(StatusCode::FORBIDDEN);
     }
     if headers.get("mcp-protocol-version").is_some_and(|version| {
@@ -32,7 +32,7 @@ pub(super) async fn message(
     }
     tokio::task::spawn_blocking(move || {
         let client = service
-            .client(role)
+            .client(ticket)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         Ok(
             etch_mcp::stateless(client, Box::new(service), &request).map_or_else(

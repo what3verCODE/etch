@@ -126,7 +126,10 @@ fn decode<T: DeserializeOwned>(data: &str) -> Result<T> {
 const VERSION: &str = "CREATE TABLE IF NOT EXISTS etch_schema (version INTEGER PRIMARY KEY);
     INSERT INTO etch_schema(version) SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM etch_schema);";
 const CHECK: &str = "SELECT version FROM etch_schema WHERE version <> 1 LIMIT 1";
-const SCHEMA:&str="CREATE TABLE IF NOT EXISTS etch_events (
+const SCHEMA:&str="CREATE TABLE IF NOT EXISTS etch_sessions (
+    digest BYTEA PRIMARY KEY, member TEXT NOT NULL, expires BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS etch_events (
     document TEXT NOT NULL, seq BIGINT NOT NULL, author TEXT NOT NULL, retry_key TEXT NOT NULL,
     record TEXT NOT NULL, checkpoint TEXT, PRIMARY KEY(document,seq), UNIQUE(document,author,retry_key)
 );

@@ -5,6 +5,8 @@ mod browser;
 mod native;
 #[cfg(target_arch = "wasm32")]
 pub use browser::delay;
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::{Account, Profile, Space};
 
 use etch_core::exports::{Format, Size};
 use etch_core::protocol::{ProjectLocation, Receipt, Reply, Request, Snapshot, Summary, Write};

@@ -10,7 +10,13 @@ use std::collections::BTreeMap;
 
 pub const MAX_NAME_BYTES: usize = 256;
 
+#[derive(Clone)]
 pub enum Session {
+    Application([u8; 32]),
+    Account {
+        key: [u8; 32],
+        member: String,
+    },
     Local(Actor),
     Guest {
         id: String,
@@ -27,6 +33,8 @@ pub fn digest(secret: &str) -> [u8; 32] {
 #[serde(deny_unknown_fields)]
 pub struct Registry {
     pub team: Team,
+    #[serde(default)]
+    pub accounts: crate::accounts::Accounts,
     verifiers: BTreeMap<String, [u8; 32]>,
 }
 
@@ -40,6 +48,8 @@ fn valid_name(name: &str) -> bool {
 impl Registry {
     pub fn identity(&self, session: &Session) -> Result<Identity, String> {
         let (id, verifier, ceiling) = match session {
+            Session::Application(key) => return self.accounts.application(key, None),
+            Session::Account { member, .. } => return self.accounts.identity(member),
             Session::Local(actor) => return Ok((*actor).into()),
             Session::Guest {
                 id,
@@ -68,6 +78,13 @@ impl Registry {
     }
 
     pub fn visible(&self, user: &Identity, doc: &str) -> bool {
+        let project = user
+            .member
+            .as_ref()
+            .and_then(|m| self.accounts.project(&m.id));
+        if project.is_some() || self.accounts.documents.contains_key(doc) {
+            return project == self.accounts.documents.get(doc);
+        }
         let Some(member) = &user.member else {
             return true;
         };
@@ -94,16 +111,12 @@ impl Registry {
         {
             return Err("forbidden: presentation only".into());
         }
-        let Some(member) = &user.member else {
-            if matches!(request, Request::Manage(_) | Request::ManageAt { .. })
-                && user.role != Actor::Designer
-            {
-                return Err(DENIED.into());
-            }
-            return Ok(());
-        };
+        let project = user
+            .member
+            .as_ref()
+            .and_then(|member| self.project_for(member));
         let document = match request {
-            Request::Presence(None) if self.project_for(member).is_none() => {
+            Request::Presence(None) if user.member.is_some() && project.is_none() => {
                 return Err(DENIED.into());
             }
             Request::Watch { .. }
@@ -113,7 +126,13 @@ impl Registry {
             | Request::Presence(None) => {
                 return Ok(());
             }
-            Request::Manage(_) | Request::ManageAt { .. } => return Err(DENIED.into()),
+            Request::Manage(_) | Request::ManageAt { .. } => {
+                return if user.member.is_none() && user.role == Actor::Designer {
+                    Ok(())
+                } else {
+                    Err(DENIED.into())
+                };
+            }
             Request::Read { document, .. }
             | Request::Version { document, .. }
             | Request::Selections { document }
@@ -123,7 +142,8 @@ impl Registry {
             Request::Write(w) | Request::Check(w) => {
                 if matches!(w.action, Action::Create { .. })
                     && !self.team.documents.contains_key(&w.document)
-                    && self.project_for(member).is_some()
+                    && !self.accounts.documents.contains_key(&w.document)
+                    && project.is_some()
                     && user.role.can_edit()
                 {
                     return Ok(());
@@ -138,6 +158,9 @@ impl Registry {
     }
 
     fn project_for<'a>(&'a self, member: &etch_core::team::Member) -> Option<&'a String> {
+        if let Some(id) = self.accounts.project(&member.id) {
+            return Some(id);
+        }
         match &self.team.members.get(&member.id)?.scope {
             Scope::Project(id) => Some(id),
             Scope::Document(_) => None,
@@ -152,13 +175,24 @@ impl Registry {
             return self.team.projects.clone();
         };
         self.project_for(member)
-            .and_then(|id| self.team.projects.get_key_value(id))
+            .and_then(|id| {
+                self.team
+                    .projects
+                    .get_key_value(id)
+                    .or_else(|| self.accounts.projects.get_key_value(id))
+            })
             .map(|(id, name)| (id.clone(), name.clone()))
             .into_iter()
             .collect()
     }
 
     pub fn visible_project(&self, user: &Identity, document: &str) -> Option<(&String, &String)> {
+        if let Some(id) = self.accounts.documents.get(document) {
+            return self
+                .visible(user, document)
+                .then(|| self.accounts.projects.get_key_value(id))
+                .flatten();
+        }
         let project = self.team.documents.get(document)?;
         let allowed = user.member.as_ref().map_or_else(
             || user.role.can_edit(),
@@ -172,7 +206,9 @@ impl Registry {
     }
 
     pub fn location(&self, user: &Identity, document: &str) -> ProjectLocation {
-        if !self.team.documents.contains_key(document) {
+        if !self.team.documents.contains_key(document)
+            && !self.accounts.documents.contains_key(document)
+        {
             return ProjectLocation::Drafts;
         }
         self.visible_project(user, document)
@@ -200,6 +236,12 @@ impl Registry {
             return Ok(None);
         };
         let mut next = self.clone();
+        if self.accounts.projects.contains_key(project) {
+            next.accounts
+                .documents
+                .insert(request.document.clone(), project.clone());
+            return Ok(Some(next));
+        }
         next.team
             .documents
             .insert(request.document.clone(), project.clone());
@@ -207,6 +249,7 @@ impl Registry {
     }
 
     pub fn check(&self, server: &Server) -> Result<(), String> {
+        self.accounts.check(server)?;
         let team = &self.team;
         if team.name.is_empty() {
             if *team == Team::default() && self.verifiers.is_empty() {
@@ -259,6 +302,9 @@ impl Registry {
                 }
             }
             Management::Move { document, project } => {
+                if self.accounts.documents.contains_key(&document) {
+                    return Err(DENIED.into());
+                }
                 if self.team.documents.get(&document) != Some(&project) {
                     self.team.members.retain(
                         |_, access| !matches!(&access.scope,Scope::Document(id) if id==&document),

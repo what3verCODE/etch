@@ -9,6 +9,12 @@ use serde::{Serialize, de::DeserializeOwned};
 const MAX_PACKET: u32 = 32 * 1024 * 1024;
 /// Maximum decoded message size, including the serialized result envelope.
 pub const MAX_JSON: u32 = 128 * 1024 * 1024;
+/// Maximum WebSocket reply chunk size in bytes.
+///
+/// With `?chunks=1`, larger replies begin with NUL and a little-endian
+/// u32 JSON length. Each subsequent binary message carries this many bytes
+/// except the final remainder. Older peers still exchange one JSON message.
+pub const WS_CHUNK: usize = 64 * 1024;
 const COMPRESS_FROM: usize = 2 * 1024 * 1024;
 pub const SESSION_TIMEOUT: Duration = Duration::from_secs(8);
 

@@ -27,7 +27,7 @@ use std::{
 const POLL: Duration = Duration::from_millis(20);
 const STARTUP: Duration = Duration::from_secs(12);
 const RECOVERY: Duration = Duration::from_secs(60);
-const SWEEP: Duration = Duration::from_secs(10);
+const SWEEP: Duration = Duration::from_secs(1);
 const IDLE_CHECKPOINT: Duration = Duration::from_millis(500);
 
 #[derive(Serialize, Deserialize)]
@@ -292,7 +292,7 @@ fn attach_for(
 /// # Errors
 /// Returns a startup error if the profile is already owned or its journal cannot be opened.
 pub fn serve(profile: &Path, postgres: Option<&str>) -> Result<(), String> {
-    start(profile, postgres, None, || Ok(()))
+    start(profile, postgres, None, |_| Ok(()))
 }
 
 /// Run a persistent, loopback-only server for local connections and forwarded ports.
@@ -300,14 +300,14 @@ pub fn serve(profile: &Path, postgres: Option<&str>) -> Result<(), String> {
 /// # Errors
 /// Rejects guest profiles, unavailable ports and inaccessible storage.
 pub fn host(profile: &Path, postgres: Option<&str>, port: u16) -> Result<(), String> {
-    start(profile, postgres, Some(port), || Ok(()))
+    start(profile, postgres, Some(port), |_| Ok(()))
 }
 
 pub fn start(
     profile: &Path,
     postgres: Option<&str>,
     port: Option<u16>,
-    ready: impl FnOnce() -> Result<(), String>,
+    ready: impl FnOnce(Arc<Shared>) -> Result<(), String>,
 ) -> Result<(), String> {
     let _lock = exclusive(profile)?;
     let path = profile.join("service.json");
@@ -322,21 +322,19 @@ pub fn start(
     let file = private_file(&path).map_err(io_error)?;
     serde_json::to_writer(&file, endpoint.as_ref()).map_err(|e| e.to_string())?;
     drop(file);
-    ready()?;
     let state = Arc::new(Mutex::new(backend));
     let (checkpoints, worker) = checkpoints::start(Arc::clone(&state));
-    let result = accept(
-        &listener,
-        &endpoint,
-        &Arc::new(Shared {
-            state,
-            checkpoints,
-            changed: Condvar::new(),
-            reconnect: postgres.map(|url| (profile.to_owned(), url.to_owned())),
-            reader: recovery::reader(profile, postgres, endpoint.database.as_ref()),
-            replies: transport::LocalReplies::default(),
-        }),
-    );
+    let server = Arc::new(Shared {
+        state,
+        checkpoints,
+        changed: Condvar::new(),
+        reconnect: postgres.map(|url| (profile.to_owned(), url.to_owned())),
+        reader: recovery::reader(profile, postgres, endpoint.database.as_ref()),
+        replies: transport::LocalReplies::default(),
+    });
+    ready(Arc::clone(&server))?;
+    let result = accept(&listener, &endpoint, &server);
+    drop(server);
     // При штатном выходе все сеансы закрыты, канал освобождён.
     if result.is_ok() && worker.is_some_and(|task| task.join().is_err()) {
         eprintln!("Etch: не удалось завершить подготовку снимка");
@@ -357,7 +355,7 @@ pub fn exclusive(profile: &Path) -> Result<File, String> {
     Ok(lock)
 }
 
-struct Shared {
+pub struct Shared {
     state: Arc<Mutex<Server>>,
     checkpoints: Option<checkpoints::Sender>,
     changed: Condvar,
@@ -366,7 +364,46 @@ struct Shared {
     replies: transport::LocalReplies,
 }
 
+fn next_session() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+struct Connection {
+    server: Arc<Shared>,
+    id: u64,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.server.state.lock() {
+            state.disconnect(self.id);
+        }
+    }
+}
+
 impl Shared {
+    pub(super) fn account<T>(
+        &self,
+        f: impl FnOnce(&mut Server) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut state = self.lock()?;
+        f(&mut state)
+    }
+
+    pub(super) fn client(self: &Arc<Self>, ticket: Session) -> Result<Client, String> {
+        let server = Arc::clone(self);
+        Client::in_process(move || {
+            let access = ticket.clone();
+            let connection = Connection {
+                server: Arc::clone(&server),
+                id: next_session(),
+            };
+            Ok(move |request| connection.server.handle(&access, connection.id, request))
+        })
+    }
+
     fn handle(&self, access: &Session, session: u64, request: Request) -> Result<Reply, String> {
         let mut state = self.ready(access, &request)?;
         if let Request::Watch { observed } = request {
@@ -378,7 +415,30 @@ impl Shared {
             state = current;
         }
         let previous = state.cursor;
-        let actor = state.registry.identity(access)?;
+        state.verify_session(access)?;
+        let actor = if let Session::Application(key) = access {
+            if matches!(request, Request::List | Request::Projects) {
+                let mut documents = Vec::new();
+                let mut projects = std::collections::BTreeMap::new();
+                for user in state.registry.accounts.memberships(key)? {
+                    if matches!(request, Request::List) {
+                        if let Reply::Catalog(items) = state.handle(user, session, Request::List)? {
+                            documents.extend(items);
+                        }
+                    } else {
+                        projects.extend(state.registry.projects(&user));
+                    }
+                }
+                return Ok(if matches!(request, Request::List) {
+                    Reply::Catalog(documents)
+                } else {
+                    Reply::Projects(projects)
+                });
+            }
+            state.registry.accounts.application(key, Some(&request))?
+        } else {
+            state.registry.identity(access)?
+        };
         let result = state.handle(actor, session, request);
         let advanced = previous != state.cursor;
         if advanced
@@ -405,7 +465,7 @@ fn accept(
     let mut idle = Instant::now();
     let mut swept = idle;
     let mut checked = idle;
-    let mut session = 0;
+    let mut started = false;
     loop {
         if endpoint.persistent
             && swept.elapsed() >= SWEEP
@@ -424,17 +484,17 @@ fn accept(
         let (mut stream, _) = match listener.accept() {
             Ok(connection) => connection,
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                let grace = if session == 0 {
-                    STARTUP
-                } else {
+                let grace = if started {
                     Duration::from_secs(2)
+                } else {
+                    STARTUP
                 };
                 if !endpoint.persistent && workers.is_empty() && idle.elapsed() > grace {
                     return Ok(());
                 }
                 // Пока никто не подключён, используем паузу перед автоостановкой без задержки входа.
                 if workers.is_empty()
-                    && session != 0
+                    && started
                     && idle.elapsed() >= IDLE_CHECKPOINT
                     && idle.elapsed() < grace
                     && checked.elapsed() >= IDLE_CHECKPOINT
@@ -455,11 +515,16 @@ fn accept(
         if workers.len() >= 64 {
             continue;
         }
-        session += 1;
+        started = true;
+        let session = next_session();
         let endpoint = Arc::clone(endpoint);
-        let server = Arc::clone(server);
+        let connection = Connection {
+            server: Arc::clone(server),
+            id: session,
+        };
         workers.push(thread::spawn(move || {
-            if let Err(error) = service_session(&mut stream, &endpoint, &server, session)
+            if let Err(error) =
+                service_session(&mut stream, &endpoint, &connection.server, connection.id)
                 && !matches!(
                     error.kind(),
                     ErrorKind::UnexpectedEof
@@ -469,9 +534,6 @@ fn accept(
                 )
             {
                 eprintln!("Etch session: {error}");
-            }
-            if let Ok(mut state) = server.state.lock() {
-                state.disconnect(session);
             }
         }));
     }

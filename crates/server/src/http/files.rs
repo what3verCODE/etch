@@ -1,4 +1,4 @@
-use super::{Actor, Bytes, Service, State, StatusCode};
+use super::{Bytes, Service, Session, State, StatusCode};
 use axum::extract::Path;
 use etch_client::{Export, Imported, Output};
 use etch_core::{
@@ -27,12 +27,12 @@ pub(super) async fn blocking<T: Send + 'static>(
 
 pub(super) async fn import(
     State(service): State<Service>,
-    axum::Extension(role): axum::Extension<Actor>,
+    axum::Extension(ticket): axum::Extension<Session>,
     Path(kind): Path<String>,
     body: Bytes,
 ) -> Result<axum::Json<Imported>, Failure> {
     blocking(move || {
-        let mut client = service.client(role)?;
+        let mut client = service.client(ticket)?;
         if !client.identity()?.role.can_edit() {
             return Err("forbidden".into());
         }
@@ -70,11 +70,11 @@ pub(super) async fn import(
 
 pub(super) async fn export(
     State(service): State<Service>,
-    axum::Extension(role): axum::Extension<Actor>,
+    axum::Extension(ticket): axum::Extension<Session>,
     axum::Json(job): axum::Json<Export>,
 ) -> Result<Bytes, Failure> {
     blocking(move || {
-        let mut client = service.client(role)?;
+        let mut client = service.client(ticket)?;
         let snapshot = client.read(&job.document)?;
         if snapshot.sequence != job.sequence {
             return Err("Макет изменился, повтори экспорт".into());

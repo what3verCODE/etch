@@ -1,7 +1,7 @@
 use super::{Client, Remote};
 use etch_core::{
     protocol::{Reply, Request, VERSION},
-    transport::{SESSION_TIMEOUT, read_reply, write_packet},
+    transport::{MAX_JSON, SESSION_TIMEOUT, WS_CHUNK, read_reply, write_packet},
 };
 use std::{io, net::TcpStream, sync::Arc, time::Duration};
 
@@ -10,6 +10,7 @@ const DOCUMENT_TIMEOUT: Duration = Duration::from_secs(32);
 enum Stream {
     Tcp(TcpStream),
     Web(Box<tungstenite::WebSocket<TcpStream>>),
+    Direct(Box<dyn Fn(Request) -> Result<Reply, String> + Send + Sync>),
 }
 
 pub struct Connection {
@@ -18,6 +19,22 @@ pub struct Connection {
 }
 
 impl Client {
+    /// Opens a separate in-process session for each client, including forks.
+    ///
+    /// # Errors
+    /// Returns the session factory's error if the service is unavailable.
+    pub fn in_process<F>(
+        open: impl Fn() -> Result<F, String> + Send + Sync + 'static,
+    ) -> Result<Self, String>
+    where
+        F: Fn(Request) -> Result<Reply, String> + Send + Sync + 'static,
+    {
+        Self::connect(
+            move || open().map(|session| Stream::Direct(Box::new(session))),
+            None,
+        )
+    }
+
     /// # Errors
     /// The profile must be reachable and accept the supplied session.
     pub fn open(
@@ -67,6 +84,7 @@ impl Client {
         request: &Request,
     ) -> io::Result<Result<Reply, String>> {
         let mut stream = match channel {
+            Stream::Direct(_) => return Err(io::Error::other("expected network connection")),
             Stream::Tcp(stream) => stream,
             Stream::Web(mut socket) => {
                 let data = etch_core::transport::bounded_json(request)?;
@@ -104,6 +122,9 @@ impl Client {
     /// # Errors
     /// A disconnected write is looked up, never sent a second time.
     pub fn request(&mut self, request: Request) -> Result<Reply, String> {
+        if let Some(Stream::Direct(send)) = &self.connection.stream {
+            return send(request);
+        }
         let stream = self
             .connection
             .stream
@@ -140,18 +161,163 @@ fn send<T: serde::de::DeserializeOwned>(socket: &mut Socket, data: Vec<u8>) -> i
     socket
         .send(tungstenite::Message::Binary(data.into()))
         .map_err(io::Error::other)?;
+    let first = binary(socket)?;
+    let [0, a, b, c, d] = first.as_ref() else {
+        return serde_json::from_slice(&first).map_err(io::Error::other);
+    };
+    let size = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
+    if size <= WS_CHUNK || size > MAX_JSON as usize {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut json = Vec::with_capacity(size);
+    while json.len() < size {
+        let chunk = binary(socket)?;
+        if chunk.len() != WS_CHUNK.min(size - json.len()) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        json.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&json).map_err(io::Error::other)
+}
+
+fn binary(socket: &mut Socket) -> io::Result<tungstenite::Bytes> {
     loop {
         match socket.read().map_err(io::Error::other)? {
-            tungstenite::Message::Binary(bytes) => {
-                return serde_json::from_slice(&bytes).map_err(io::Error::other);
-            }
+            tungstenite::Message::Binary(bytes) => return Ok(bytes),
             tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_) => (),
             _ => return Err(io::ErrorKind::InvalidData.into()),
         }
     }
 }
 
+#[derive(serde::Deserialize)]
+pub struct Account {
+    #[serde(default)]
+    pub setup: bool,
+    #[serde(default)]
+    pub registration: bool,
+    pub profile: Option<Profile>,
+}
+#[derive(serde::Deserialize)]
+pub struct Profile {
+    pub spaces: Vec<Space>,
+}
+#[derive(serde::Deserialize)]
+pub struct Space {
+    pub id: String,
+    pub name: String,
+}
+
+fn endpoint(url: &str) -> Result<&str, String> {
+    let host = url
+        .trim_end_matches('/')
+        .strip_prefix("http://")
+        .ok_or("expected http://HOST:PORT")?;
+    if host.is_empty() || host.contains(['/', '@', '?', '#']) {
+        return Err("invalid Etch endpoint".into());
+    }
+    Ok(host)
+}
+
+fn account_request(
+    url: &str,
+    key: Option<&str>,
+    body: &serde_json::Value,
+) -> Result<(Account, Option<String>), String> {
+    let mut request = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(20)))
+        .http_status_as_error(false)
+        .build()
+        .new_agent()
+        .post(format!("{}/api/account", url.trim_end_matches('/')))
+        .header("Content-Type", "application/json");
+    if let Some(key) = key {
+        request = request.header("Cookie", format!("etch_session={key}"));
+    }
+    let mut reply = request.send(body.to_string()).map_err(|e| e.to_string())?;
+    let token = reply
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .and_then(|v| v.strip_prefix("etch_session="))
+        .map(str::to_owned);
+    let bytes = reply
+        .body_mut()
+        .with_config()
+        .limit(1024 * 1024)
+        .read_to_vec()
+        .map_err(|e| e.to_string())?;
+    if !reply.status().is_success() {
+        let message = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
+        return Err(message["error"]
+            .as_str()
+            .unwrap_or("Вход недоступен. Повтори попытку позже.")
+            .into());
+    }
+    Ok((
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+        token,
+    ))
+}
+
 impl Remote {
+    /// # Errors
+    /// Возвращает ошибку, если сервер не сообщил доступные способы входа.
+    pub fn account_status(url: &str) -> Result<Account, String> {
+        let host = endpoint(url)?;
+        account_request(
+            &format!("http://{host}"),
+            None,
+            &serde_json::json!({"action":"status"}),
+        )
+        .map(|r| r.0)
+    }
+
+    /// # Errors
+    /// Возвращает отказ сервиса или ошибку соединения.
+    pub fn sign_in(
+        url: &str,
+        action: &str,
+        login: &str,
+        password: &str,
+    ) -> Result<(Self, Vec<Space>), String> {
+        endpoint(url)?;
+        let (_, key) = account_request(
+            url,
+            None,
+            &serde_json::json!({"action":action,"login":login,"password":password}),
+        )?;
+        let key = key.ok_or("Сервис не открыл сессию")?;
+        let (account, _) =
+            account_request(url, Some(&key), &serde_json::json!({"action":"status"}))?;
+        let spaces = account.profile.ok_or("Сессия истекла")?.spaces;
+        Ok((Self::new(url, key)?, spaces))
+    }
+
+    /// # Errors
+    /// Отклоняет недоступное пространство или истёкшую сессию.
+    pub fn switch_space(&self, id: &str) -> Result<(), String> {
+        account_request(
+            &format!("http://{}", self.host),
+            Some(&self.token),
+            &serde_json::json!({"action":"switch","id":id}),
+        )
+        .map(|_| ())
+    }
+
+    /// # Errors
+    /// При отсутствии связи сервер удалит сессию по сроку действия.
+    pub fn logout(&self) -> Result<(), String> {
+        account_request(
+            &format!("http://{}", self.host),
+            Some(&self.token),
+            &serde_json::json!({"action":"logout"}),
+        )
+        .map(|_| ())
+    }
+
     #[must_use]
     pub fn link(&self, address: &str) -> String {
         format!("http://{}/#{address}", self.host)
@@ -160,11 +326,8 @@ impl Remote {
     /// # Errors
     /// Принимает адрес HTTP без пути и секрет для локального сервиса или туннеля.
     pub fn new(url: &str, token: String) -> Result<Self, String> {
-        let host = url
-            .trim_end_matches('/')
-            .strip_prefix("http://")
-            .ok_or("expected http://HOST:PORT")?;
-        if host.is_empty() || host.contains(['/', '@', '?', '#']) || token.is_empty() {
+        let host = endpoint(url)?;
+        if token.is_empty() {
             return Err("invalid Etch endpoint".into());
         }
         Ok(Self {
@@ -183,7 +346,7 @@ impl Remote {
             .max_message_size(limit)
             .max_frame_size(limit);
         let (mut socket, _) = tungstenite::client::client_with_config(
-            format!("ws://{}/api/ws", self.host),
+            format!("ws://{}/api/ws?chunks=1", self.host),
             tcp,
             Some(config),
         )
@@ -229,6 +392,42 @@ mod tests {
         transport::{connect, read_packet, write_reply},
     };
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn a_chunked_reply_ends_before_the_next_response() {
+        use tungstenite::{Message, protocol::Role};
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let tcp = TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
+        tcp.set_read_timeout(Some(SESSION_TIMEOUT))
+            .expect("timeout");
+        let mut client = Socket::from_raw_socket(tcp, Role::Client, None);
+        let mut server =
+            Socket::from_raw_socket(listener.accept().expect("accept").0, Role::Server, None);
+        let expected = "я".repeat(32 * 1024);
+        let json = serde_json::to_vec(&expected).expect("json");
+        let length = u32::try_from(json.len()).expect("length");
+        let worker = std::thread::spawn(move || {
+            server.read().expect("first request");
+            let header = [vec![0], length.to_le_bytes().to_vec()].concat();
+            server.send(Message::Binary(header.into())).expect("header");
+            for chunk in json.chunks(64 * 1024) {
+                server
+                    .send(Message::Binary(chunk.to_vec().into()))
+                    .expect("chunk");
+            }
+            server.read().expect("second request");
+            server
+                .send(Message::binary(b"true".to_vec()))
+                .expect("small reply");
+        });
+        assert_eq!(
+            send::<String>(&mut client, vec![]).expect("large reply"),
+            expected
+        );
+        assert!(send::<bool>(&mut client, vec![]).expect("small reply"));
+        worker.join().expect("server");
+    }
+
     #[test]
     fn a_lost_management_response_never_repeats_a_confirmation() {
         use etch_core::team::{Management, Team};

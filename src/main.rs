@@ -83,11 +83,17 @@ fn run() -> Result<(), String> {
         if role.is_some() {
             return Err("роль задаёт удалённый сервис".into());
         }
-        let service =
-            etch_client::Remote::new(&url, env::var("ETCH_TOKEN").map_err(|_| "set ETCH_TOKEN")?)?;
-        let client = etch_client::Client::remote(service)?;
-        client.load_fonts()?;
-        return open.launch(profile, client);
+        let Some(service) = etch_desktop::login(&url)? else {
+            return Ok(());
+        };
+        let result = etch_client::Client::remote(service.clone()).and_then(|client| {
+            client.load_fonts()?;
+            open.launch(profile, client)
+        });
+        if let Err(why) = service.logout() {
+            eprintln!("Etch: {why}");
+        }
+        return result;
     }
     etch_exchange::fonts::load_profile(&profile)?;
     if !mode.is_empty() && !open.is_empty() {

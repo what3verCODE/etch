@@ -1,4 +1,5 @@
 //! Profile service, committed state and process ownership.
+mod accounts;
 mod http;
 pub use http::serve_web;
 mod invitation;
@@ -14,14 +15,14 @@ pub use storage::backup::{BackupSummary, backup, restore_backup};
 use etch_core::{
     document::{Document, new_id, valid_id},
     protocol::{
-        Action, Actor, Anchor, Change, Comment, Event, Receipt, Reply, Request, Selection,
-        Snapshot, Summary, Thread, Update, Version, Write,
+        Action, Actor, Anchor, Change, Comment, Event, Receipt, Reply, Request, Snapshot, Summary,
+        Thread, Update, Version, Write,
     },
     team::{Identity, Member},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     path::Path,
     sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -67,7 +68,6 @@ struct Server {
     registry: team::Registry,
     cursor: u64,
     documents: BTreeMap<String, Entry>,
-    readers: BTreeMap<u64, (Identity, String)>,
     selections: BTreeMap<u64, presence::Window>,
 }
 
@@ -85,34 +85,31 @@ fn now_ms() -> u64 {
 
 impl Server {
     fn disconnect(&mut self, session: u64) {
-        let now = Instant::now();
-        if let Some((_, id)) = self.readers.remove(&session)
-            && let Some(entry) = self.documents.get_mut(&id)
-        {
-            entry.touch(now);
-        }
-        if let Some(window) = self.selections.remove(&session)
-            && let Some(entry) = self.documents.get_mut(&window.selection.document)
-        {
-            entry.touch(now);
-        }
+        self.selections.remove(&session);
     }
 
     fn take_idle(&mut self, now: Instant) -> Vec<Arc<Snapshot>> {
-        let active = self
-            .readers
+        // Keep only the most recent tree between bursts of edits. In-flight replies own
+        // their snapshots independently. Release the trees outside the server lock.
+        let latest = self
+            .documents
             .values()
-            .map(|(_, doc)| doc)
-            .chain(
-                self.selections
-                    .values()
-                    .map(|window| &window.selection.document),
-            )
-            .collect::<BTreeSet<_>>();
-        self.documents
-            .iter_mut()
-            .filter_map(|(id, entry)| entry.take_idle(now, active.contains(id)))
-            .collect()
+            .enumerate()
+            .filter(|(_, entry)| entry.snapshot.is_some())
+            .max_by_key(|(_, entry)| entry.last_used)
+            .map(|(index, _)| index);
+        let mut warm = false;
+        let mut expired = Vec::new();
+        for (index, entry) in self.documents.values_mut().enumerate() {
+            if let Some(tree) = entry.take_idle(now, Some(index) != latest) {
+                expired.push(tree);
+            }
+            warm |= entry.snapshot.is_some();
+        }
+        if !warm {
+            self.validation = etch_core::document::ValidationCache::default();
+        }
+        expired
     }
 
     fn open(path: &Path, postgres: Option<&str>) -> Result<Self, String> {
@@ -131,7 +128,6 @@ impl Server {
             capacity: storage::Capacity::new(etch_core::transport::MAX_JSON as usize),
             validation: etch_core::document::ValidationCache::default(),
             documents,
-            readers: BTreeMap::new(),
             selections: BTreeMap::new(),
             cursor: 0,
         };
@@ -186,23 +182,26 @@ impl Server {
                 Ok(Reply::Snapshot(Arc::new(saved), location))
             }
             Request::Read { document, after } => {
-                let state = self.snapshot(&document)?;
+                let entry = self
+                    .documents
+                    .get_mut(&document)
+                    .ok_or("missing document")?;
+                if entry.last_used.is_none() {
+                    entry
+                        .read(&mut self.store, &document)
+                        .map_err(storage_error)?;
+                }
                 let location = self.registry.location(&actor, &document);
-                let events = if let Some(seq) =
-                    after.filter(|s| *s <= state.sequence && state.sequence - s <= 16)
-                {
+                let events = if let Some(seq) = entry.delta_start(after) {
                     self.store
-                        .updates(&document, seq, state.sequence, &self.capacity)
+                        .updates(&document, seq, entry.header.sequence, &self.capacity)
                         .map_err(storage_error)?
                 } else {
                     None
                 };
-                // A Watch may use a second connection. Keep the last successful
-                // Read on this one warm even when no events reach the window.
-                self.readers.insert(session, (actor, document));
                 Ok(match events {
                     Some(events) => Reply::Updates(events, location),
-                    None => Reply::Snapshot(state, location),
+                    None => Reply::Snapshot(self.snapshot(&document)?, location),
                 })
             }
             Request::Write(write) => self.write(actor, &write).map(Reply::Committed),
@@ -212,20 +211,18 @@ impl Server {
                 self.presence(session, pointer, std::time::Instant::now())
             }
             Request::Select(selection) => {
-                let snapshot = self.snapshot(&selection.document)?;
-                if !valid_selection(&snapshot, &selection) {
-                    return Err("invalid selection".into());
-                }
-                self.select(session, actor, selection);
+                self.select(session, actor, selection)?;
                 Ok(Reply::Selected)
             }
             Request::Selections { document } => {
-                let state = self.snapshot(&document)?;
+                if !self.documents.contains_key(&document) {
+                    return Err("missing document".into());
+                }
                 let selections = self
                     .selections
                     .values()
                     .map(|window| &window.selection)
-                    .filter(|s| s.document == document && valid_selection(&state, s));
+                    .filter(|s| s.document == document);
                 Ok(Reply::Selections(selections.cloned().collect()))
             }
         }
@@ -633,35 +630,6 @@ fn update_thread(
     Ok(())
 }
 
-fn valid_selection(state: &Snapshot, selection: &Selection) -> bool {
-    let Some(page) = state.document.pages.iter().find(|p| p.id == selection.page) else {
-        return false;
-    };
-    if selection.layers.len() > 4096 {
-        return false;
-    }
-    let mut ids = selection
-        .layers
-        .iter()
-        .map(String::as_str)
-        .collect::<std::collections::HashSet<_>>();
-    if ids.len() != selection.layers.len() {
-        return false;
-    }
-    if ids.is_empty() {
-        return true;
-    }
-    let mut stack = page.layers.iter().collect::<Vec<_>>();
-    while let Some(layer) = stack.pop() {
-        ids.remove(layer.id.as_str());
-        if ids.is_empty() {
-            return true;
-        }
-        stack.extend(layer.children());
-    }
-    false
-}
-
 fn valid_point(x: f32, y: f32) -> bool {
     x.abs() <= 10_000_000.0 && y.abs() <= 10_000_000.0
 }
@@ -696,6 +664,7 @@ mod tests {
     use etch_core::{
         document::{Bounds, Document, Kind, Layer, Page},
         edit::{Operation, Properties},
+        protocol::Selection,
     };
     use std::{path::Path, sync::Arc};
 
@@ -768,10 +737,7 @@ mod tests {
             protocol::ProjectLocation,
             team::{Access, Management, Scope},
         };
-        use std::{
-            sync::Weak,
-            time::{Duration, Instant},
-        };
+        use std::time::{Duration, Instant};
 
         fn read(id: &str, after: Option<u64>) -> Request {
             Request::Read {
@@ -780,14 +746,19 @@ mod tests {
             }
         }
 
-        fn observe(server: &mut Server, session: u64, id: &str) -> Weak<Snapshot> {
-            let Reply::Snapshot(state, _) = server
-                .handle(Actor::Viewer, session, read(id, None))
-                .expect("read")
-            else {
-                panic!("expected full document")
-            };
-            Arc::downgrade(&state)
+        fn open(server: &mut Server, session: u64, id: &str) {
+            assert!(matches!(
+                server.handle(Actor::Viewer, session, read(id, None)),
+                Ok(Reply::Snapshot(state, _)) if state.document.id == id
+            ));
+        }
+
+        fn released(server: &mut Server, at: Instant) -> Vec<String> {
+            server
+                .take_idle(at)
+                .into_iter()
+                .map(|state| state.document.id.clone())
+                .collect()
         }
 
         #[test]
@@ -795,27 +766,27 @@ mod tests {
             let dir = tempfile::tempdir().expect("profile");
             let mut server = create(dir.path());
             let receipt = server.write(Actor::Agent, &movement()).expect("edit");
-            let document = observe(&mut server, 1, "demo");
+            open(&mut server, 1, "demo");
             let now = Instant::now();
-            let cursor = server.cursor;
+            let Ok(Reply::Cursor(cursor)) =
+                server.handle(Actor::Viewer, 1, Request::Watch { observed: 0 })
+            else {
+                panic!("expected cursor")
+            };
             server.disconnect(1);
-            drop(server.take_idle(now + Duration::from_secs(30)));
-            assert!(
-                document.upgrade().is_some(),
-                "a short disconnect stays warm"
+            assert_eq!(
+                released(&mut server, now + Duration::from_secs(1)),
+                Vec::<String>::new()
             );
             assert!(matches!(
                 server.handle(Actor::Viewer, 2, read("demo", Some(2))),
                 Ok(Reply::Updates(events, _)) if events.is_empty()
             ));
-            drop(server.take_idle(now + Duration::from_secs(180)));
-            assert!(document.upgrade().is_some(), "resumed subscription");
-            server.disconnect(2);
-            drop(server.take_idle(now + Duration::from_secs(360)));
-            assert!(
-                document.upgrade().is_none(),
-                "no sessions hold this document"
+            assert_eq!(
+                released(&mut server, now + Duration::from_secs(180)),
+                ["demo"]
             );
+            server.disconnect(2);
             assert!(matches!(
                 server.handle(Actor::Viewer, 3, Request::Watch { observed: cursor }),
                 Ok(Reply::Cursor(value)) if value == cursor
@@ -835,6 +806,10 @@ mod tests {
                 server.handle(Actor::Viewer, 3, read("demo", Some(1))),
                 Ok(Reply::Updates(events, _)) if events.len() == 1 && events[0].receipt == receipt
             ));
+            assert_eq!(
+                released(&mut server, now + Duration::from_secs(360)),
+                Vec::<String>::new()
+            );
             server
                 .write(
                     Actor::Agent,
@@ -869,19 +844,22 @@ mod tests {
             else {
                 panic!("expected document")
             };
-            let snapshot = Arc::downgrade(&reply);
             server.disconnect(1);
             let sent = Instant::now() + Duration::from_secs(180);
-            drop(server.take_idle(sent));
+            assert_eq!(released(&mut server, sent), Vec::<String>::new());
             drop(reply);
-            drop(server.take_idle(sent + Duration::from_secs(119)));
-            assert!(snapshot.upgrade().is_some());
-            drop(server.take_idle(sent + Duration::from_secs(120)));
-            assert!(snapshot.upgrade().is_none());
+            assert_eq!(
+                released(&mut server, sent + Duration::from_secs(2)),
+                Vec::<String>::new()
+            );
+            assert_eq!(
+                released(&mut server, sent + Duration::from_secs(3)),
+                ["demo"]
+            );
         }
 
         #[test]
-        fn switching_the_read_subscription_keeps_another_windows_selected_document_warm() {
+        fn switching_documents_preserves_selections_without_pinning_either_tree() {
             let dir = tempfile::tempdir().expect("profile");
             let mut server = create(dir.path());
             let mut second = document();
@@ -895,25 +873,45 @@ mod tests {
                 },
             };
             server.write(Actor::Designer, &create).expect("other");
-            let first = observe(&mut server, 1, "demo");
+            open(&mut server, 1, "demo");
             let selection = Selection {
                 document: "demo".into(),
                 page: "one".into(),
                 layers: vec!["a".into()],
             };
             server
-                .handle(Actor::Designer, 2, Request::Select(selection))
+                .handle(Actor::Designer, 2, Request::Select(selection.clone()))
                 .expect("selected");
-            let other = observe(&mut server, 1, "other");
+            open(&mut server, 1, "other");
             server
                 .handle(Actor::Viewer, 1, Request::Watch { observed: 0 })
                 .expect("watch");
             let now = Instant::now();
-            drop(server.take_idle(now + Duration::from_secs(180)));
-            assert!(first.upgrade().is_some() && other.upgrade().is_some());
+            assert_eq!(released(&mut server, now), ["demo"]);
+            assert_eq!(
+                released(&mut server, now + Duration::from_secs(180)),
+                ["other"]
+            );
+            let query = || Request::Selections {
+                document: "demo".into(),
+            };
+            assert!(matches!(
+                server.handle(Actor::Agent, 3, query()),
+                Ok(Reply::Selections(items)) if items.as_slice() == std::slice::from_ref(&selection)
+            ));
+            assert!(matches!(
+                server.handle(Actor::Designer, 2, Request::Select(selection)),
+                Ok(Reply::Selected)
+            ));
+            assert_eq!(
+                released(&mut server, now + Duration::from_secs(360)),
+                Vec::<String>::new()
+            );
             server.disconnect(2);
-            drop(server.take_idle(now + Duration::from_secs(360)));
-            assert!(first.upgrade().is_none() && other.upgrade().is_some());
+            assert!(matches!(
+                server.handle(Actor::Agent, 3, query()),
+                Ok(Reply::Selections(items)) if items.is_empty()
+            ));
         }
 
         #[test]
@@ -958,7 +956,6 @@ mod tests {
                 panic!("snapshot")
             };
             assert_eq!(location, ProjectLocation::Shared);
-            let retained = Arc::downgrade(&snapshot);
             drop(snapshot);
             let Reply::Catalog(items) = server
                 .handle(reader.clone(), 2, Request::List)
@@ -971,8 +968,10 @@ mod tests {
             server
                 .manage(None, Management::Revoke { id: guest.id })
                 .expect("revoke");
-            drop(server.take_idle(Instant::now() + Duration::from_secs(180)));
-            assert!(retained.upgrade().is_none());
+            assert_eq!(
+                released(&mut server, Instant::now() + Duration::from_secs(180)),
+                ["demo"]
+            );
             assert!(server.handle(reader, 2, read("demo", Some(1))).is_err());
             assert!(matches!(
                 server.handle(Actor::Designer, 3, read("demo", None)),

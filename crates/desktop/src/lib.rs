@@ -1,7 +1,9 @@
+mod login;
 use eframe::egui;
 use etch_client::Client;
 use etch_core::team::Identity;
 pub use etch_editor::{Focus, Invite, WorkspaceLink, last_document};
+pub use login::login;
 use std::{path::PathBuf, time::Duration};
 
 /// # Errors

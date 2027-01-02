@@ -23,6 +23,7 @@ tempfile.workspace = true
 etch-client.workspace = true
 etch-mcp.workspace = true
 etch-exchange.workspace = true
+argon2.workspace = true
 axum.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net"] }
 

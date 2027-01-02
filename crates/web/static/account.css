@@ -1,0 +1,37 @@
+:root{color-scheme:dark;--accent:#85f6e1;--muted:#a6a8b2;font:14px/1.45 system-ui,sans-serif;background:#18181a;color:#f5f5f7}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;height:100dvh;overflow:hidden;display:flex;flex-direction:column}
+canvas{width:100%;height:100%;min-height:0;flex:1}
+main{position:absolute;inset:0;display:grid;place-items:center;overflow:auto;padding:28px 20px;background:radial-gradient(ellipse at 50% 20%,#24282c,transparent 65%),#151517}
+form,#consent,dialog[open]{display:grid;gap:12px}
+#auth,#consent,dialog{width:min(410px,100%);padding:36px;border:1px solid #393b40;border-radius:16px;background:#1e1f22;box-shadow:0 20px 60px #0003}
+#consent{overflow-wrap:anywhere}
+.brand,.row,header{display:flex;align-items:center;gap:10px}
+.brand{font-size:23px;font-weight:650;letter-spacing:-.7px;margin-bottom:16px}
+.brand svg{color:var(--accent)}
+h1,h2,h3,p{margin:0}
+h1{font-size:24px;letter-spacing:-.6px}
+p,small,#loading{color:var(--muted)}
+p:empty,output:empty{display:none}
+label{margin-top:7px;margin-bottom:-6px;font-weight:500}
+input,select,button{padding:10px 12px;border:1px solid #45474d;border-radius:7px;color:inherit;background:#16171a;font:inherit;min-width:0}
+input:focus,select:focus,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button{cursor:pointer;background:#303238;font-weight:550}
+button:hover{filter:brightness(1.15)}
+button:disabled{opacity:.6;cursor:progress}
+.primary{margin-top:10px;background:var(--accent);color:#08251f;border-color:transparent}
+.link,header button,#close{color:var(--accent);background:none;border:0;padding:4px}
+output{color:#ffa8a8;overflow-wrap:anywhere}
+header{height:30px;justify-content:space-between;padding:0 12px;font-size:12px;border-bottom:1px solid #35363a}
+header span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+dialog{width:min(490px,94vw);padding:24px;max-height:92dvh}
+dialog::backdrop{background:#0009}
+dialog .row{justify-content:space-between;flex-wrap:wrap}
+dialog input{flex:1;min-width:95px}
+#members .row{padding-block:7px;border-bottom:1px solid #393b40;overflow-wrap:anywhere}
+#members button,#members select{padding:4px 8px}
+#close{font-size:23px}
+#invite,h3{margin-top:14px}
+#logout{margin-top:12px;color:#ffb4b4}
+@media(max-width:480px){#auth,#consent,dialog{padding:22px}}

@@ -28,27 +28,37 @@ pub(super) fn reader(
 // Check the live ticket and its scope before starting or publishing an uncached read.
 // The reply itself still uses Server::handle, including its current project visibility.
 fn cold<'a>(
-    state: &Server,
+    state: &mut Server,
     access: &Session,
     request: &'a Request,
 ) -> Result<Option<(&'a str, u64)>, String> {
-    let Request::Read { document, .. } = request else {
-        return Ok(None);
+    let (document, after) = match request {
+        Request::Read { document, after } => (document, *after),
+        Request::Select(selection) if matches!(state.page_index(selection), Ok(None)) => {
+            (&selection.document, None)
+        }
+        _ => return Ok(None),
     };
     let Some(entry) = state
         .documents
         .get(document)
-        .filter(|entry| entry.snapshot.is_none())
+        .filter(|entry| entry.snapshot.is_none() && entry.delta_start(after).is_none())
     else {
         return Ok(None);
     };
-    let actor = state.registry.identity(access)?;
+    let sequence = entry.header.sequence;
+    state.verify_session(access)?;
+    let actor = if let Session::Application(key) = access {
+        state.registry.accounts.application(key, Some(request))?
+    } else {
+        state.registry.identity(access)?
+    };
     state.registry.authorize(&actor, request)?;
-    Ok(Some((document, entry.header.sequence)))
+    Ok(Some((document, sequence)))
 }
 
 impl Shared {
-    fn lock(&self) -> Result<MutexGuard<'_, Server>, String> {
+    pub(super) fn lock(&self) -> Result<MutexGuard<'_, Server>, String> {
         let mut state = self
             .state
             .lock()
@@ -80,11 +90,11 @@ impl Shared {
         access: &Session,
         request: &Request,
     ) -> Result<MutexGuard<'_, Server>, String> {
-        let state = self.lock()?;
+        let mut state = self.lock()?;
         let Some(reader) = &self.reader else {
             return Ok(state);
         };
-        if cold(&state, access, request)?.is_none() {
+        if cold(&mut state, access, request)?.is_none() {
             return Ok(state);
         }
         drop(state);
@@ -92,11 +102,14 @@ impl Shared {
         // Only one replay can allocate a large temporary tree. Never wait for
         // this gate while holding state, even for two readers of the same file.
         let open = reader.lock().map_err(|_| "recovery unavailable")?;
-        let state = self.lock()?;
-        let Some((id, sequence)) = cold(&state, access, request)? else {
+        let mut state = self.lock()?;
+        let Some((id, sequence)) = cold(&mut state, access, request)? else {
             return Ok(state);
         };
+        // Keep the last working document available if replay fails.
+        let expired = state.take_idle(std::time::Instant::now());
         drop(state);
+        drop(expired);
 
         let snapshot = match open() {
             Ok(mut journal) => journal.at(id, sequence).map_err(storage_error),
@@ -108,7 +121,7 @@ impl Shared {
             }
         };
         let mut state = self.lock()?;
-        if cold(&state, access, request)? != Some((id, sequence)) {
+        if cold(&mut state, access, request)? != Some((id, sequence)) {
             // A writer may have installed a newer version while we replayed.
             drop(state);
             drop(snapshot);

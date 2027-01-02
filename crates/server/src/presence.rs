@@ -14,9 +14,13 @@ use std::{
 const EXPIRY: Duration = Duration::from_secs(3);
 const FRAME_LIMIT: usize = 64;
 
+type LayerIndex = Arc<HashSet<Box<str>>>;
+
 pub struct Window {
     user: Identity,
     pub selection: Selection,
+    // Shared only by windows on this page. Never retain layers or their resources.
+    layers: LayerIndex,
     activity: Option<Activity>,
 }
 
@@ -25,8 +29,56 @@ struct Activity {
     position: Option<(f32, f32)>,
 }
 
+fn layer_ids(layers: &[Arc<Layer>]) -> LayerIndex {
+    let mut ids = HashSet::new();
+    let mut stack: Vec<_> = layers.iter().collect();
+    while let Some(layer) = stack.pop() {
+        ids.insert(layer.id.as_str().into());
+        stack.extend(layer.children());
+    }
+    Arc::new(ids)
+}
+
 impl Server {
-    pub(super) fn select(&mut self, session: u64, user: Identity, selection: Selection) {
+    pub(super) fn page_index(&self, selection: &Selection) -> Result<Option<&LayerIndex>, String> {
+        if selection.layers.len() > 4096 {
+            return Err("invalid selection".into());
+        }
+        Ok(self
+            .selections
+            .values()
+            .find(|w| {
+                w.selection.document == selection.document && w.selection.page == selection.page
+            })
+            .map(|window| &window.layers))
+    }
+
+    pub(super) fn select(
+        &mut self,
+        session: u64,
+        user: Identity,
+        selection: Selection,
+    ) -> Result<(), String> {
+        let layers = if let Some(index) = self.page_index(&selection)? {
+            Arc::clone(index)
+        } else {
+            let state = self.snapshot(&selection.document)?;
+            let page = state
+                .document
+                .pages
+                .iter()
+                .find(|p| p.id == selection.page)
+                .ok_or("invalid selection")?;
+            layer_ids(&page.layers)
+        };
+        let mut seen = HashSet::new();
+        if !selection
+            .layers
+            .iter()
+            .all(|id| layers.contains(id.as_str()) && seen.insert(id))
+        {
+            return Err("invalid selection".into());
+        }
         let activity = self.selections.get_mut(&session).and_then(|previous| {
             if previous.selection.document == selection.document
                 && previous.selection.page == selection.page
@@ -42,9 +94,11 @@ impl Server {
             Window {
                 user,
                 selection,
+                layers,
                 activity,
             },
         );
+        Ok(())
     }
 
     pub(super) fn presence(
@@ -101,8 +155,6 @@ impl Server {
     }
 
     pub(super) fn update_access(&mut self) {
-        self.readers
-            .retain(|_, (user, document)| self.registry.visible(user, document));
         self.selections.retain(|_, window| {
             let document = &window.selection.document;
             let user = &window.user;
@@ -110,6 +162,7 @@ impl Server {
                 return false;
             }
             if let Some(member) = &user.member
+                && self.registry.accounts.project(&member.id).is_none()
                 && self
                     .registry
                     .team
@@ -145,9 +198,6 @@ impl Server {
             let Some(page) = next.pages.iter().find(|p| p.id == selection.page) else {
                 return false;
             };
-            if selection.layers.is_empty() {
-                return true;
-            }
             let available = pages.entry(&page.id).or_insert_with(|| {
                 if previous
                     .document
@@ -157,15 +207,10 @@ impl Server {
                 {
                     return None;
                 }
-                let mut ids = HashSet::new();
-                let mut stack: Vec<_> = page.layers.iter().collect();
-                while let Some(layer) = stack.pop() {
-                    ids.insert(layer.id.as_str());
-                    stack.extend(layer.children());
-                }
-                Some(ids)
+                Some(layer_ids(&page.layers))
             });
             if let Some(ids) = available {
+                window.layers = Arc::clone(ids);
                 selection
                     .layers
                     .retain(|layer| ids.contains(layer.as_str()));
