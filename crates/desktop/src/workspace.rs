@@ -63,14 +63,8 @@ pub struct Local {
 }
 
 impl Local {
-    pub fn load(
-        last: &Path,
-        focus: &Focus,
-        measure: bool,
-        role: Actor,
-        finished: Sender<()>,
-    ) -> Option<Self> {
-        (!measure && role.can_inspect()).then(|| Self {
+    pub fn load(last: &Path, focus: &Focus, role: Actor, finished: Sender<()>) -> Option<Self> {
+        role.can_inspect().then(|| Self {
             data: storage::Data::load(last),
             active: matches!(focus, Focus::Document),
             finished,

@@ -7,7 +7,6 @@ mod effects;
 mod files;
 mod input;
 mod inspect;
-mod measure;
 mod open;
 mod panels;
 mod pen;
@@ -33,7 +32,6 @@ use etch_core::{
     team::{Identity, Member},
     transport::Client,
 };
-pub use measure::Measurement;
 pub use open::{Focus, WorkspaceLink};
 use panels::Inspector;
 use std::{
@@ -175,7 +173,6 @@ struct Editor {
     inline: Option<TextDraft>,
     saved_text: HashMap<(String, String), TextDraft>,
     closing: bool,
-    route: Option<measure::Route>,
     pointer_frames: input::PointerFrames,
 }
 
@@ -231,7 +228,6 @@ impl Editor {
             inline: None,
             saved_text: HashMap::new(),
             closing: false,
-            route: None,
             pointer_frames: input::PointerFrames::default(),
         };
         editor.update_rows();
@@ -638,14 +634,6 @@ impl Editor {
     }
 
     fn workspace(&mut self, ui: &mut Ui) {
-        if let Some(route) = &mut self.route {
-            self.preferences.panels = route.tick(
-                ui.ctx(),
-                &self.view.state,
-                self.page,
-                &self.canvas.selection,
-            );
-        }
         self.poll_clipboard(ui.ctx());
         self.suspend_presence();
         let area = ui.max_rect();
@@ -796,11 +784,7 @@ impl eframe::App for Editor {
     }
 
     fn raw_input_hook(&mut self, ctx: &Context, input: &mut egui::RawInput) {
-        if let Some(route) = &mut self.route {
-            route.input(input);
-        } else {
-            self.pointer_frames.prepare(ctx, input);
-        }
+        self.pointer_frames.prepare(ctx, input);
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -815,7 +799,6 @@ pub fn run(
     id: Option<&str>,
     identity: Identity,
     last: PathBuf,
-    measure: Option<Measurement>,
     focus: Focus,
     invite: Box<Invite>,
 ) -> Result<(), String> {
@@ -824,43 +807,19 @@ pub fn run(
             let (snapshot, location) = client.read_with_location(id)?;
             (View::build(snapshot, None)?, location)
         }
-        None if measure.is_some() => return Err("no available documents".into()),
         None => (View::welcome()?, ProjectLocation::Drafts),
     };
     let view = Arc::new(view);
-    let navigation = matches!(measure, Some(Measurement::Navigation(_)));
-    if navigation
-        && matches!(focus, Focus::Document)
-        && view.state.document != etch_core::document::Document::benchmark()
-    {
-        return Err("benchmark was edited, use a fresh --profile for measurements".into());
-    }
-    let (sender, receiver) = std::sync::mpsc::channel();
     let name = format!("{} — Etch", view.state.document.name);
     let (finished, saved) = std::sync::mpsc::channel();
-    let local = workspace::Local::load(&last, &focus, measure.is_some(), identity.role, finished);
+    let local = workspace::Local::load(&last, &focus, identity.role, finished);
     let destination = focus.resolve(&view)?;
-    let route = measure.map(|mode| {
-        let mut route =
-            measure::Route::new(mode, destination.center(), view.state.revision, sender);
-        route.interact &= matches!(
-            destination,
-            open::Destination::Document | open::Destination::Page(_)
-        );
-        route
-    });
     if local.is_some()
         && matches!(destination, open::Destination::Document)
         && let Some(id) = id
         && let Err(error) = workspace::remember_last(&last, id)
     {
         eprintln!("Не запомнил открытый документ. {error}");
-    }
-    if measure.is_some() && id == Some("benchmark") {
-        eprintln!(
-            "Source Sans Pro available: {}",
-            etch_exchange::fonts::available("Source Sans Pro")
-        );
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -892,8 +851,7 @@ pub fn run(
             if editor.view.catalog_only && !matches!(destination, open::Destination::Resume(_)) {
                 editor.send(Command::Catalog);
             }
-            destination.show(&mut editor, navigation, &cc.egui_ctx);
-            editor.route = route;
+            destination.show(&mut editor, &cc.egui_ctx);
             Ok(Box::new(editor))
         }),
     )
@@ -904,12 +862,6 @@ pub fn run(
         Err(std::sync::mpsc::RecvTimeoutError::Timeout)
     ) {
         eprintln!("Не дождался сохранения настроек Etch.");
-    }
-    if measure.is_some() {
-        receiver
-            .try_recv()
-            .map_err(|_| "measurement interrupted")?
-            .print()?;
     }
     Ok(())
 }

@@ -1,4 +1,4 @@
-//! Fail closed on ambiguous deep links, including when benchmarking by layer.
+//! Fail closed on ambiguous document targets and invalid deep links.
 use std::process::Command;
 
 #[test]
@@ -60,9 +60,8 @@ fn missing_layer_never_retargets_or_overwrites_the_last_good_document() {
             &["--thread", "etch://document/studio/page/sample"],
             "thread",
         ),
-        (&["--measure", "--measure-open"], "measurement"),
+        (&["--benchmark", "--document", "studio"], "select one"),
         (&["плакат.ETCH", "--document", "studio"], "select one"),
-        (&["плакат.etch", "--measure-open"], "measurement"),
         (
             &[
                 "плакат.penpot",
@@ -74,17 +73,6 @@ fn missing_layer_never_retargets_or_overwrites_the_last_good_document() {
         (&["плакат.penpot", "другой.etch"], "select one"),
         (&["плакат.penpot"], "cannot open"),
         (&["mcp", "плакат.etch"], "window options"),
-        (&["--measure", "--document", "studio"], "--layer"),
-        (
-            &[
-                "--measure-open",
-                "--document",
-                "studio",
-                "--layer",
-                "absent",
-            ],
-            "layer not found",
-        ),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_etch"))
             .arg("--profile")

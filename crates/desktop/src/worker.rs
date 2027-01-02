@@ -1865,26 +1865,21 @@ mod tests {
                 self.0.join("last-document")
             }
 
-            fn launch(&self, focus: crate::Focus, measure: bool) -> Window {
+            fn launch(&self, focus: crate::Focus) -> Window {
                 let mut window = Window::new();
-                self.apply(&mut window, focus, measure);
+                self.apply(&mut window, focus);
                 window
             }
 
-            fn apply(&self, window: &mut Window, focus: crate::Focus, measure: bool) {
+            fn apply(&self, window: &mut Window, focus: crate::Focus) {
                 let (done, _) = std::sync::mpsc::channel();
-                let local = crate::workspace::Local::load(
-                    &self.last(),
-                    &focus,
-                    measure,
-                    window.editor.actor,
-                    done,
-                );
+                let local =
+                    crate::workspace::Local::load(&self.last(), &focus, window.editor.actor, done);
                 let target = focus.resolve(&window.editor.view).expect("target");
                 window.editor.viewport = None;
                 window.editor.zoom = Some(crate::Zoom::Fit);
                 window.editor.load_workspace(local, &window.ctx);
-                target.show(&mut window.editor, false, &window.ctx);
+                target.show(&mut window.editor, &window.ctx);
                 window.draw(vec![]);
             }
 
@@ -1918,7 +1913,7 @@ mod tests {
         #[test]
         fn the_left_sidebar_remembers_its_width_when_collapsed_and_after_reopening() {
             let profile = Profile::new();
-            let mut first = profile.launch(crate::Focus::Document, false);
+            let mut first = profile.launch(crate::Focus::Document);
             let area = |window: &Window| window.editor.viewport.expect("visible canvas");
             let edge = |x| eframe::egui::pos2(x, 526.);
             let original = position(&first);
@@ -1946,7 +1941,7 @@ mod tests {
             assert_eq!(area(&first).left(), 0.);
             assert_eq!(first.editor.view.state.revision, revision);
             assert_eq!(profile.close(&mut first), 1);
-            let restored = profile.launch(crate::Focus::Document, false);
+            let restored = profile.launch(crate::Focus::Document);
             assert_eq!(area(&restored).left(), 429.);
             assert_eq!(area(&restored).right(), 1282.);
             check_position(&restored, original);
@@ -1995,7 +1990,7 @@ mod tests {
         #[test]
         fn closing_and_reopening_restores_cameras_and_preferences_but_no_transient_data() {
             let profile = Profile::new();
-            let mut first = profile.launch(crate::Focus::Document, false);
+            let mut first = profile.launch(crate::Focus::Document);
             let page = first.editor.view.state.document.pages[0].id.clone();
             first.editor.canvas.camera.pan(152., -83.);
             let original = position(&first);
@@ -2028,7 +2023,7 @@ mod tests {
             ] {
                 assert!(!bytes.contains(private), "{bytes}");
             }
-            let mut reopened = profile.launch(crate::Focus::Document, false);
+            let mut reopened = profile.launch(crate::Focus::Document);
             assert_eq!(reopened.editor.page, 1);
             assert!(reopened.editor.light);
             assert!(!reopened.editor.preferences.dynamic);
@@ -2063,7 +2058,7 @@ mod tests {
         #[test]
         fn each_document_keeps_its_page_but_a_new_document_cannot_inherit_an_old_position() {
             let profile = Profile::new();
-            let mut window = profile.launch(crate::Focus::Document, false);
+            let mut window = profile.launch(crate::Focus::Document);
             window.editor.go_to("sample");
             window.draw(vec![]);
             window.editor.canvas.camera.pan(222., -16.);
@@ -2077,7 +2072,7 @@ mod tests {
             assert_eq!(window.editor.page, 1);
             check_position(&window, first);
             profile.close(&mut window);
-            let mut restored = profile.launch(crate::Focus::Document, false);
+            let mut restored = profile.launch(crate::Focus::Document);
             assert_eq!(restored.editor.page, 1);
             check_position(&restored, first);
             show(&mut restored, "copy", false, false);
@@ -2091,9 +2086,9 @@ mod tests {
         }
 
         #[test]
-        fn explicit_layers_pages_and_measurements_leave_the_original_camera_and_settings_alone() {
+        fn explicit_layers_and_pages_leave_the_original_camera_and_settings_alone() {
             let profile = Profile::new();
-            let mut normal = profile.launch(crate::Focus::Document, false);
+            let mut normal = profile.launch(crate::Focus::Document);
             let cover = normal.editor.view.state.document.pages[0].id.clone();
             normal.editor.go_to("sample");
             normal.draw(vec![]);
@@ -2102,23 +2097,18 @@ mod tests {
             normal.press(Key::Backslash);
             let saved = position(&normal);
             profile.close(&mut normal);
-            let mut page = profile.launch(crate::Focus::Page(cover), false);
+            let mut page = profile.launch(crate::Focus::Page(cover));
             assert_eq!(page.editor.page, 0);
             assert!(page.editor.preferences.panels);
             assert_eq!(profile.close(&mut page), 0);
-            let mut layer = profile.launch(crate::Focus::Layer("a".into()), false);
+            let mut layer = profile.launch(crate::Focus::Layer("a".into()));
             assert_eq!(layer.editor.page, 1);
             assert_eq!(layer.editor.canvas.selection, ["a"]);
             assert!(layer.editor.preferences.panels);
             let center = position(&layer);
             assert!((center.0 - 180.).abs() < 0.01);
             assert_eq!(profile.close(&mut layer), 0);
-            let mut measurement = profile.launch(crate::Focus::Document, true);
-            assert_eq!(measurement.editor.page, 0);
-            assert!(!measurement.editor.light);
-            assert!(measurement.editor.preferences.panels);
-            assert_eq!(profile.close(&mut measurement), 0);
-            let restored = profile.launch(crate::Focus::Document, false);
+            let restored = profile.launch(crate::Focus::Document);
             assert!(restored.editor.light);
             assert!(!restored.editor.preferences.panels);
             check_position(&restored, saved);
@@ -2127,11 +2117,11 @@ mod tests {
         #[test]
         fn a_presentation_or_revoked_guest_does_not_save_a_new_camera() {
             let profile = Profile::new();
-            let mut first = profile.launch(crate::Focus::Document, false);
+            let mut first = profile.launch(crate::Focus::Document);
             let original = position(&first);
             profile.close(&mut first);
             for denied in [false, true] {
-                let mut window = profile.launch(crate::Focus::Document, false);
+                let mut window = profile.launch(crate::Focus::Document);
                 window.editor.canvas.camera.pan(323., -42.);
                 let event = if denied {
                     window.editor.member = Some(etch_core::team::Member {
@@ -2145,7 +2135,7 @@ mod tests {
                 window.updates.send(event).expect("role");
                 window.draw(vec![]);
                 assert_eq!(profile.close(&mut window), 0);
-                let current = profile.launch(crate::Focus::Document, false);
+                let current = profile.launch(crate::Focus::Document);
                 check_position(&current, original);
             }
         }
@@ -2153,10 +2143,10 @@ mod tests {
         #[test]
         fn closing_a_stale_second_window_does_not_replace_another_windows_view_or_theme() {
             let profile = Profile::new();
-            let mut initial = profile.launch(crate::Focus::Document, false);
+            let mut initial = profile.launch(crate::Focus::Document);
             profile.close(&mut initial);
-            let mut first = profile.launch(crate::Focus::Document, false);
-            let mut second = profile.launch(crate::Focus::Document, false);
+            let mut first = profile.launch(crate::Focus::Document);
+            let mut second = profile.launch(crate::Focus::Document);
             first.chord(Key::M, eframe::egui::Modifiers::ALT);
             first.editor.go_to("sample");
             first.draw(vec![]);
@@ -2165,7 +2155,7 @@ mod tests {
             profile.close(&mut first);
             second.press(Key::Comma);
             profile.close(&mut second);
-            let restored = profile.launch(crate::Focus::Document, false);
+            let restored = profile.launch(crate::Focus::Document);
             assert_eq!(restored.editor.page, 1);
             check_position(&restored, expected);
             assert!(restored.editor.light);
@@ -2231,7 +2221,7 @@ mod tests {
         #[test]
         fn a_workspace_link_to_multiple_inner_boards_restores_the_order_and_shared_camera() {
             let profile = Profile::new();
-            let mut first = profile.launch(crate::Focus::Document, false);
+            let mut first = profile.launch(crate::Focus::Document);
             first.editor.go_to("sample");
             first.draw(vec![]);
             assert_eq!(profile.close(&mut first), 1);
@@ -2244,8 +2234,7 @@ mod tests {
                 raw,
                 "etch://document/studio/page/posters?board-id=cover2&board-id=cover&board-id=cover"
             );
-            let mut restored =
-                profile.launch(crate::Focus::Workspace(raw.parse().expect("link")), false);
+            let mut restored = profile.launch(crate::Focus::Workspace(raw.parse().expect("link")));
             assert_eq!(restored.editor.page, 0);
             assert_eq!(restored.editor.canvas.selection, ["cover2", "cover"]);
             let camera = position(&restored);
@@ -2256,7 +2245,7 @@ mod tests {
                 assert!(area.contains_rect(restored.editor.canvas.screen(area, item.bounds)));
             }
             assert_eq!(profile.close(&mut restored), 0);
-            let normal = profile.launch(crate::Focus::Document, false);
+            let normal = profile.launch(crate::Focus::Document);
             assert_eq!(normal.editor.page, 1);
         }
 
@@ -2275,10 +2264,8 @@ mod tests {
             let address = copy_link(&mut window).expect("page");
             assert_eq!(address, "etch://document/studio/page/sample");
             let profile = Profile::new();
-            let restored = profile.launch(
-                crate::Focus::Workspace(address.parse().expect("address")),
-                false,
-            );
+            let restored =
+                profile.launch(crate::Focus::Workspace(address.parse().expect("address")));
             assert_eq!(restored.editor.page, 1);
             assert_eq!(restored.editor.canvas.selection, [] as [String; 0]);
             window
@@ -2344,7 +2331,7 @@ mod tests {
             use etch_core::protocol::{Anchor, Comment, Thread};
             use std::sync::Arc;
             let profile = Profile::new();
-            let mut first = profile.launch(crate::Focus::Document, false);
+            let mut first = profile.launch(crate::Focus::Document);
             first.editor.canvas.camera.pan(120., 16.);
             let cover = position(&first);
             profile.close(&mut first);
@@ -2378,13 +2365,13 @@ mod tests {
             let address = "etch://document/studio/page/sample/thread/note"
                 .parse()
                 .expect("link");
-            profile.apply(&mut window, crate::Focus::Thread(address), false);
+            profile.apply(&mut window, crate::Focus::Thread(address));
             assert_eq!(window.editor.page, 1);
             let center = position(&window);
             assert!((center.0 - target.0).abs() < 0.01 && (center.1 - target.1).abs() < 0.01);
             assert!(window.controls.contains_key("Скопировать ссылку для Codex"));
             assert_eq!(profile.close(&mut window), 0);
-            let reopened = profile.launch(crate::Focus::Document, false);
+            let reopened = profile.launch(crate::Focus::Document);
             assert_eq!(reopened.editor.page, 0);
             check_position(&reopened, cover);
         }
@@ -2403,7 +2390,7 @@ mod tests {
                 crate::last_document(&profile.last()).as_deref(),
                 Some("studio")
             );
-            let mut first = profile.launch(crate::Focus::Document, false);
+            let mut first = profile.launch(crate::Focus::Document);
             first.editor.go_to("sample");
             first.draw(vec![]);
             let fitted = position(&first);
@@ -2421,7 +2408,7 @@ mod tests {
                 let value = &mut data["recent"][0]["cameras"]["sample"][field];
                 let valid = std::mem::replace(value, invalid.into());
                 fs::write(&file, serde_json::to_vec(&data).expect("json")).expect("bad camera");
-                let window = profile.launch(crate::Focus::Document, false);
+                let window = profile.launch(crate::Focus::Document);
                 assert!(window.editor.light);
                 assert_eq!(window.editor.page, 1);
                 check_position(&window, fitted);
@@ -2429,13 +2416,13 @@ mod tests {
             }
             for bytes in [b"{".to_vec(), vec![b' '; 1_048_577]] {
                 fs::write(&file, bytes).expect("bad workspace");
-                let mut window = profile.launch(crate::Focus::Document, false);
+                let mut window = profile.launch(crate::Focus::Document);
                 assert!(!window.editor.light);
                 assert_eq!(window.editor.page, 0);
                 window.editor.go_to("sample");
                 window.draw(vec![]);
                 assert_eq!(profile.close(&mut window), 1);
-                assert_eq!(profile.launch(crate::Focus::Document, false).editor.page, 1);
+                assert_eq!(profile.launch(crate::Focus::Document).editor.page, 1);
             }
         }
 
@@ -2444,11 +2431,11 @@ mod tests {
             use eframe::App as _;
             use std::fs;
             let profile = Profile::new();
-            let mut first = profile.launch(crate::Focus::Document, false);
+            let mut first = profile.launch(crate::Focus::Document);
             first.editor.canvas.camera.pan(120., 16.);
             let previous = position(&first);
             profile.close(&mut first);
-            let mut second = profile.launch(crate::Focus::Document, false);
+            let mut second = profile.launch(crate::Focus::Document);
             second.editor.go_to("sample");
             second.draw(vec![]);
             second.editor.on_exit();
@@ -2466,7 +2453,7 @@ mod tests {
             let result = update.save(&profile.last());
             fs::remove_dir(lock).expect("remove blocked path");
             assert!(result.is_err());
-            let restored = profile.launch(crate::Focus::Document, false);
+            let restored = profile.launch(crate::Focus::Document);
             assert_eq!(restored.editor.page, 0);
             check_position(&restored, previous);
         }
@@ -2476,7 +2463,7 @@ mod tests {
             use eframe::App as _;
             use std::sync::mpsc::{self, TryRecvError};
             let profile = Profile::new();
-            let mut initial = profile.launch(crate::Focus::Document, false);
+            let mut initial = profile.launch(crate::Focus::Document);
             show(&mut initial, "copy", false, false);
             profile.close(&mut initial);
 
@@ -2485,7 +2472,6 @@ mod tests {
             let local = crate::workspace::Local::load(
                 &profile.last(),
                 &crate::Focus::Document,
-                false,
                 window.editor.actor,
                 done,
             );
@@ -2502,7 +2488,7 @@ mod tests {
                 }
             }
             assert_eq!(saved.try_recv(), Err(TryRecvError::Disconnected));
-            let reopened = profile.launch(crate::Focus::Document, false);
+            let reopened = profile.launch(crate::Focus::Document);
             check_position(&reopened, expected);
         }
 
@@ -2644,7 +2630,7 @@ mod tests {
             let start = crate::Focus::Resume("last-good-id".into())
                 .resolve(&w.editor.view)
                 .expect("deferred open");
-            start.show(&mut w.editor, false, &w.ctx);
+            start.show(&mut w.editor, &w.ctx);
             w.draw(vec![]);
             assert!(matches!(w.commands.try_recv(),Ok(Command::Open(id)) if id=="last-good-id"));
             assert!(!w.controls.contains_key("+   Новый документ"));
@@ -7849,7 +7835,7 @@ mod tests {
                 let target = crate::Focus::Import(path.clone())
                     .resolve(&window.editor.view)
                     .expect("target");
-                target.show(&mut window.editor, false, &window.ctx);
+                target.show(&mut window.editor, &window.ctx);
                 wait(&mut window);
                 assert!(window.editor.pending.is_none());
                 assert!(
@@ -7942,7 +7928,7 @@ mod tests {
             let target = crate::Focus::Import(source.0.clone())
                 .resolve(&window.editor.view)
                 .expect("archive target");
-            target.show(&mut window.editor, false, &window.ctx);
+            target.show(&mut window.editor, &window.ctx);
             wait(&mut window);
             assert!(window.controls.contains_key("Афиша · alpha"));
             window.button("Афиша · beta");
@@ -16894,28 +16880,17 @@ mod tests {
     }
 
     #[test]
-    fn measuring_opening_clicks_an_actual_layer_row_and_another_page_without_an_edit() {
+    fn selecting_a_layer_and_switching_pages_does_not_edit_the_document() {
         let mut window = Window::new();
-        let (sender, report) = mpsc::channel();
-        window.editor.route = Some(crate::measure::Route::new(
-            crate::Measurement::Open(std::time::Instant::now()),
-            (0., 0.),
-            0,
-            sender,
-        ));
-        let mut selected = false;
-        for _ in 0..34 {
-            window.draw(Vec::new());
-            selected |=
-                window.editor.canvas.selection == ["event"] && window.controls.contains_key("W");
-        }
-        assert!(
-            selected,
-            "a first layer should be selected with its inspector"
-        );
+        window.button("02  /  Событие");
+        window.draw(vec![]);
+        assert_eq!(window.editor.canvas.selection, ["event"]);
+        assert!(window.controls.contains_key("W"));
+        let page = window.editor.view.state.document.pages[1].name.clone();
+        window.button(&page);
+        window.draw(vec![]);
         assert_eq!(window.editor.canvas.selection.len(), 0);
         assert_eq!(window.editor.page, 1);
-        assert!(report.try_recv().is_ok(), "measurements complete");
         assert!(
             !window
                 .commands
@@ -17554,7 +17529,7 @@ mod tests {
         let target = crate::Focus::Page("sample".into())
             .resolve(&window.editor.view)
             .expect("page");
-        target.show(&mut window.editor, false, &window.ctx);
+        target.show(&mut window.editor, &window.ctx);
         window.draw(vec![]);
         let editor = &window.editor;
         assert_eq!(editor.view.state.document.pages[editor.page].id, "sample");
@@ -17570,8 +17545,7 @@ mod tests {
         let target = crate::Focus::Layer("a".into())
             .resolve(&window.editor.view)
             .expect("layer");
-        assert_eq!(target.center(), (180., 180.));
-        target.show(&mut window.editor, false, &window.ctx);
+        target.show(&mut window.editor, &window.ctx);
         window.draw(vec![]);
         let editor = &window.editor;
         assert_eq!(editor.view.state.document.pages[editor.page].id, "sample");
@@ -17580,7 +17554,9 @@ mod tests {
         let scene = &editor.view.scenes[editor.page];
         let bounds = scene.get("a").expect("rectangle").bounds;
         let area = editor.viewport.expect("visible");
-        assert!(area.contains_rect(editor.canvas.screen(area, bounds)));
+        let layer = editor.canvas.screen(area, bounds);
+        assert!(area.contains_rect(layer));
+        assert!(area.center().distance(layer.center()) < 0.01);
         assert!(
             !window
                 .commands

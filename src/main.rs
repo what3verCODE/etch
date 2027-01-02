@@ -4,7 +4,6 @@ mod open;
 mod team;
 
 use etch_core::protocol::{Actor, ThreadLink};
-use etch_desktop::Measurement;
 use std::{env, ffi::OsString, path::PathBuf, process::ExitCode};
 
 fn main() -> ExitCode {
@@ -18,7 +17,6 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), String> {
-    let started = std::time::Instant::now();
     let mut profile = env::var_os("ETCH_PROFILE").map(PathBuf::from);
     let mut role = None;
     let mut mode = "";
@@ -41,8 +39,6 @@ fn run() -> Result<(), String> {
             }
             Some("--role") => role = Some(parse_role(args.next().as_deref())?),
             Some("--benchmark") => open.benchmark = true,
-            Some("--measure") => open.measure(Measurement::Navigation(started))?,
-            Some("--measure-open") => open.measure(Measurement::Open(started))?,
             Some("--document") if open.document.is_none() => open.document = Some(id(args.next())?),
             Some("--page") if open.page.is_none() => open.page = Some(id(args.next())?),
             Some("--layer") if open.layer.is_none() => open.layer = Some(id(args.next())?),

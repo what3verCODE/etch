@@ -2,7 +2,7 @@ use etch_core::{
     document::Document,
     protocol::{Action, Actor, ThreadLink, Write},
 };
-use etch_desktop::{Focus, Measurement, WorkspaceLink};
+use etch_desktop::{Focus, WorkspaceLink};
 use std::{fs, path::PathBuf};
 
 pub enum Link {
@@ -39,7 +39,6 @@ pub struct Open {
     pub benchmark: bool,
     pub page: Option<String>,
     pub layer: Option<String>,
-    pub measurement: Option<Measurement>,
 }
 
 impl Open {
@@ -50,23 +49,11 @@ impl Open {
             && self.link.is_none()
             && self.layer.is_none()
             && !self.benchmark
-            && self.measurement.is_none()
-    }
-
-    pub const fn measure(&mut self, mode: Measurement) -> Result<(), &'static str> {
-        if self.measurement.is_some() {
-            return Err("select one measurement mode");
-        }
-        self.measurement = Some(mode);
-        Ok(())
     }
 
     pub fn launch(mut self, profile: PathBuf, actor: Actor) -> Result<(), String> {
         let resume = self.is_empty();
         if let Some(path) = self.file.take() {
-            if self.measurement.is_some() {
-                return Err("measurement requires a saved document".into());
-            }
             if !self.is_empty() {
                 return Err("select one file or document to open".into());
             }
@@ -78,10 +65,8 @@ impl Open {
             benchmark,
             page,
             layer,
-            measurement,
             file: _,
         } = self;
-        let navigation = matches!(measurement, Some(Measurement::Navigation(_)));
         if [requested.is_some(), link.is_some(), benchmark]
             .into_iter()
             .filter(|v| *v)
@@ -96,19 +81,14 @@ impl Open {
         if (layer.is_some() || page.is_some()) && requested.is_none() {
             return Err("--page and --layer require --document ID".into());
         }
-        if navigation && (link.is_some() || (requested.is_some() && layer.is_none())) {
-            return Err("use --measure with --benchmark or --document ID --layer ID".into());
-        }
         let last = profile.join("last-document");
         let mut client = etch_server::connect(profile.clone(), actor)?;
         let identity = client.identity()?;
         let documents = client.list()?;
-        if !identity.role.can_inspect()
-            && (layer.is_some() || page.is_some() || link.is_some() || measurement.is_some())
-        {
+        if !identity.role.can_inspect() && (layer.is_some() || page.is_some() || link.is_some()) {
             return Err("forbidden: presentation only".into());
         }
-        let mut id = if benchmark || (navigation && requested.is_none()) {
+        let mut id = if benchmark {
             if !documents.iter().any(|d| d.id == "benchmark") {
                 client.write(Write {
                     document: "benchmark".into(),
@@ -145,7 +125,6 @@ impl Open {
             id.as_deref(),
             identity,
             last,
-            measurement,
             focus,
             invitations(profile),
         )
@@ -166,7 +145,6 @@ impl Open {
             None,
             identity,
             profile.join("last-document"),
-            None,
             Focus::Import(path),
             invitations(profile),
         )

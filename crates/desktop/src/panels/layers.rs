@@ -410,11 +410,6 @@ impl Editor {
 
     fn layer_label(&mut self, ui: &Ui, label: Rect, item: &Item, scene: &Scene, page: &Page) {
         let layer = &item.layer;
-        if let Some(route) = &mut self.route
-            && ui.clip_rect().contains(label.center())
-        {
-            route.layer(&layer.id, label.center());
-        }
         let response = ui.interact(
             label,
             ui.make_persistent_id("layer"),

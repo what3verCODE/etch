@@ -207,12 +207,6 @@ impl Editor {
         let response = ui.interact(rect, ui.make_persistent_id(&page.id), sense);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &page.name));
         let active = index == self.page;
-        if !active
-            && let Some(route) = &mut self.route
-            && ui.clip_rect().contains(rect.center())
-        {
-            route.page(&page.id, rect.center());
-        }
         let colors = self.colors;
         if active || response.hovered() {
             ui.painter().rect_filled(

@@ -141,11 +141,6 @@ impl Editor {
             Rect::NOTHING
         };
         self.adjust_camera(area, scene, ui.ctx().pointer_hover_pos());
-        if let Some(route) = &mut self.route
-            && let Some(camera) = route.position(area.size())
-        {
-            self.canvas.camera = camera;
-        }
         let response = ui.interact(
             area,
             ui.scope_id().with("viewport"),
@@ -157,7 +152,6 @@ impl Editor {
         if !picking
             && !placing
             && !editing_grid
-            && self.route.is_none()
             && !self.connection_pointer(ui, &response, page, scene, toolbar)
         {
             self.pointer(ui, &response, page, scene, toolbar);

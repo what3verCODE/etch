@@ -66,25 +66,21 @@ impl WorkspaceLink {
             .iter()
             .position(|page| page.id == self.page)
             .ok_or("page not found")?;
-        let Some((first, other)) = self.boards.split_first() else {
+        if self.boards.is_empty() {
             return Ok(Destination::Page(self.page));
-        };
+        }
         let scene = &view.scenes[index];
-        let bounds = |id: &str| {
-            scene
+        for id in &self.boards {
+            if !scene
                 .get(id)
-                .filter(|item| matches!(item.layer.kind, Kind::Board { .. }))
-                .map(|item| item.bounds)
-                .ok_or("board not found on this page")
-        };
-        let mut area = bounds(first)?;
-        for id in other {
-            area = area.union(bounds(id)?);
+                .is_some_and(|item| matches!(item.layer.kind, Kind::Board { .. }))
+            {
+                return Err("board not found on this page".into());
+            }
         }
         Ok(Destination::Selection {
             page: self.page,
             ids: self.boards,
-            center: area.center(),
         })
     }
 }
@@ -146,11 +142,7 @@ pub enum Destination {
     Resume(String),
     Import(std::path::PathBuf),
     Page(String),
-    Selection {
-        page: String,
-        ids: Vec<String>,
-        center: (f32, f32),
-    },
+    Selection { page: String, ids: Vec<String> },
     Discussion(Box<Thread>),
 }
 
@@ -172,16 +164,14 @@ impl Focus {
                 link.lookup(&view.state)?.clone(),
             ))),
             Self::Layer(id) => {
-                let (index, item) = view
+                let index = view
                     .scenes
                     .iter()
-                    .enumerate()
-                    .find_map(|(index, scene)| scene.get(&id).map(|item| (index, item)))
+                    .position(|scene| scene.get(&id).is_some())
                     .ok_or("layer not found")?;
                 Ok(Destination::Selection {
                     page: view.state.document.pages[index].id.clone(),
                     ids: vec![id],
-                    center: item.bounds.center(),
                 })
             }
         }
@@ -189,30 +179,17 @@ impl Focus {
 }
 
 impl Destination {
-    pub(super) const fn center(&self) -> (f32, f32) {
-        match self {
-            Self::Selection { center, .. } => *center,
-            Self::Document
-            | Self::Resume(_)
-            | Self::Page(_)
-            | Self::Discussion(_)
-            | Self::Import(_) => (4160., 2560.),
-        }
-    }
-
-    pub(super) fn show(self, editor: &mut Editor, navigation: bool, ctx: &eframe::egui::Context) {
+    pub(super) fn show(self, editor: &mut Editor, ctx: &eframe::egui::Context) {
         match self {
             Self::Document => (),
             Self::Resume(id) => editor.send(crate::Command::Open(id)),
             Self::Import(path) => editor.import_file(ctx, path, false),
             Self::Page(id) => editor.go_to(&id),
             Self::Discussion(thread) => editor.visit(&thread),
-            Self::Selection { page, ids, .. } => {
+            Self::Selection { page, ids } => {
                 editor.go_to(&page);
-                if !navigation {
-                    editor.canvas.selection = ids;
-                    editor.zoom = Some(Zoom::Selected);
-                }
+                editor.canvas.selection = ids;
+                editor.zoom = Some(Zoom::Selected);
             }
         }
     }

@@ -17,8 +17,6 @@ pub const HELP: &str =
   LINK                                open a copied etch:// page, board or comment link
   FILE.etch | FILE.penpot             preview in a window before creating a copy
   --benchmark                         open the 10,100-layer scene
-  --measure                           run the route on --benchmark or --document ID --layer ID
-  --measure-open                      report startup timings and close without editing
   mcp                                 run an MCP stdio client
   serve                               start the local document service
   import FILE.penpot [--file ID]      preview the import or list files when a choice is required
