@@ -1502,10 +1502,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("directory");
         let target = dir.path().join("gradient.png");
         request.save(&doc, &target, None).expect("png");
-        let pdf = dir.path().join("gradient.pdf");
-        request.save(&doc, &pdf, None).expect("pdf");
-        let vector = std::fs::read(pdf).expect("pdf data");
-        assert!(vector.windows(9).any(|w| w == b"/ShadingT"));
         let raster = resvg::tiny_skia::Pixmap::load_png(target).expect("raster");
         assert!(raster.pixel(6, 2).expect("left").red() > 220);
         assert!(raster.pixel(94, 2).expect("right").blue() > 220);

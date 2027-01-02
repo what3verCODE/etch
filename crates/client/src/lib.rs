@@ -26,7 +26,6 @@ pub struct Export {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Output {
     Portable,
-    Pages,
     Presets,
     Image {
         format: Format,

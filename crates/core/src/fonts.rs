@@ -1,5 +1,6 @@
 //! Typeface lookup shared by background scene projection and export.
 use fontdb::Database;
+use read_fonts::{FileRef, TableProvider as _, types::Version16Dot16};
 use std::collections::HashSet;
 use std::{
     fs,
@@ -95,9 +96,30 @@ pub struct Typeface {
 /// # Errors
 /// Отклоняет неподдерживаемые форматы и повреждённые или чрезмерно большие коллекции.
 pub fn validate(data: &[u8]) -> Result<Vec<Typeface>, String> {
-    let count = ttf_parser::fonts_in_collection(data).unwrap_or(1);
-    if !(1..=64).contains(&count) || !(0..count).all(|i| ttf_parser::Face::parse(data, i).is_ok()) {
-        return Err("Ожидается шрифт TTF, OTF или TTC (до 64 начертаний)".into());
+    const INVALID: &str = "Ожидается шрифт TTF, OTF или TTC (до 64 начертаний)";
+    let file = FileRef::new(data).map_err(|_| INVALID)?;
+    let count = match &file {
+        FileRef::Font(_) => 1,
+        FileRef::Collection(collection) => collection.len(),
+    };
+    if !(1..=64).contains(&count) {
+        return Err(INVALID.into());
+    }
+    for font in file.fonts() {
+        let font = font.map_err(|_| INVALID)?;
+        let head = font.head().map_err(|_| INVALID)?;
+        let maxp = font.maxp().map_err(|_| INVALID)?;
+        if font.hhea().is_err()
+            || !(16..=16384).contains(&head.units_per_em())
+            || !matches!(head.index_to_loc_format(), 0 | 1)
+            || !matches!(
+                maxp.version(),
+                Version16Dot16::VERSION_0_5 | Version16Dot16::VERSION_1_0
+            )
+            || maxp.num_glyphs() == 0
+        {
+            return Err(INVALID.into());
+        }
     }
     let mut db = Database::new();
     db.load_font_data(data.to_vec());
@@ -196,8 +218,9 @@ mod tests {
                 .expect("bundled family");
             assert_eq!(
                 db.with_face_data(face.id, |bytes, i| {
-                    let font = ttf_parser::Face::parse(bytes, i).expect("valid font");
-                    "Привет".chars().all(|c| font.glyph_index(c).is_some())
+                    let font = read_fonts::FontRef::from_index(bytes, i).expect("valid font");
+                    let cmap = font.cmap().expect("character map");
+                    "Привет".chars().all(|c| cmap.map_codepoint(c).is_some())
                 }),
                 Some(true)
             );
@@ -208,6 +231,32 @@ mod tests {
     fn upload_rejects_malformed_files_and_unbounded_collections() {
         assert!(validate(b"not a font").is_err());
         assert!(validate(b"ttcf\0\x01\0\0\xff\xff\xff\xff").is_err());
-        validate(epaint_default_fonts::UBUNTU_LIGHT).expect("valid font");
+        let faces = validate(epaint_default_fonts::UBUNTU_LIGHT).expect("valid font");
+        assert_eq!(faces.len(), 1);
+        assert_eq!(faces[0].family, "Ubuntu");
+        assert!(!faces[0].italic);
+    }
+
+    #[test]
+    fn upload_rejects_invalid_metrics_even_if_the_font_has_a_name() {
+        let bytes = epaint_default_fonts::UBUNTU_LIGHT;
+        let font = read_fonts::FontRef::new(bytes).expect("bundled font");
+        for (table, offset, value) in [
+            (b"head", 18, 15_u16),
+            (b"head", 50, 2),
+            (b"maxp", 0, 3),
+            (b"maxp", 4, 0),
+        ] {
+            let record = font
+                .table_directory()
+                .table_records()
+                .iter()
+                .find(|r| r.tag() == read_fonts::types::Tag::new(table))
+                .expect("required table");
+            let pos = record.offset() as usize + offset;
+            let mut damaged = bytes.to_vec();
+            damaged[pos..pos + 2].copy_from_slice(&value.to_be_bytes());
+            assert!(validate(&damaged).is_err(), "{table:?} at {offset}");
+        }
     }
 }

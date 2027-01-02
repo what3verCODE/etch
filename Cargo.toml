@@ -36,7 +36,7 @@ dirs = "7.0.0"
 eframe = { version = "0.38.1", default-features = false }
 filtra_types = "0.1.1"
 epaint_default_fonts = "0.38.1"
-ttf-parser = "0.25.1"
+read-fonts = "0.47.0"
 fontdb = "0.24.0"
 harfrust = "0.16.2"
 image = { version = "0.25.10", default-features = false }
@@ -45,9 +45,6 @@ linesweeper = "0.5.0"
 lyon_tessellation = "1.0"
 num-traits = "0.2.19"
 svgtypes = "0.16.2"
-# Типы Chunk и Ref передаются напрямую из svg2pdf 0.13.
-pdf-writer = "0.12.1"
-svg2pdf = { version = "0.13.0", default-features = false }
 flate2 = { version = "1.2.0", default-features = false }
 postgres = "0.19.15"
 resvg = { version = "0.51.0", default-features = false }

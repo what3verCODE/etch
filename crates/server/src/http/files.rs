@@ -88,7 +88,6 @@ pub(super) async fn export(
                 ..
             } => format.extension(),
             Output::Portable => "etch",
-            Output::Pages => "pdf",
             _ => "zip",
         };
         let path = folder.path().join(format!("export.{extension}"));
@@ -100,9 +99,6 @@ pub(super) async fn export(
         match job.output {
             Output::Portable => {
                 portable::save(document, &path)?;
-            }
-            Output::Pages => {
-                export(etch_exchange::Size::Scale(1.)).save_multipage(document, &path)?;
             }
             Output::Presets => {
                 etch_exchange::save_presets(document, &job.page, &job.layers, &path)?;

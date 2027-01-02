@@ -976,11 +976,6 @@ mod tests {
                 );
             }
             assert_eq!(png.pixel(0, 0).expect("corner").alpha(), 0);
-            let bytes = super::super::output::pdf_source(&svg).expect("vector PDF");
-            let rendered = svg2pdf::to_pdf(&bytes.0, bytes.1, svg2pdf::PageOptions::default())
-                .expect("encode");
-            let pdf = String::from_utf8_lossy(&rendered);
-            assert!(pdf.contains("/MediaBox [0 0 60 44]") && !pdf.contains("/Subtype /Image"));
         }
     }
 }

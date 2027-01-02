@@ -95,7 +95,6 @@ fn saved_layer_presets_export_both_the_page_and_an_explicit_selection_from_a_por
         &["--quality", "90"],
         &["--suffix", "-a"],
         &["--format", "svg"],
-        &["--multipage"],
         &["--layer", "board"],
     ] {
         let attempt = run("invalid.zip", flags);

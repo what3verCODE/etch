@@ -12,7 +12,6 @@ use std::{path::PathBuf, sync::Arc};
 enum Mode {
     Combined,
     Zip,
-    Pages,
     Presets,
 }
 
@@ -112,18 +111,6 @@ impl Form {
             size: Size::Scale(1.),
             focus_path: true,
             error: None,
-        }
-    }
-
-    pub(super) fn boards(editor: &Editor) -> Self {
-        let current = &editor.view.state.document.pages[editor.page];
-        let layers = etch_exchange::board_ids(current, &editor.canvas.selection);
-        Self {
-            mode: Mode::Pages,
-            format: Format::Pdf,
-            choices: layers.clone(),
-            layers,
-            ..Self::new(editor)
         }
     }
 
@@ -263,7 +250,7 @@ impl Form {
                         self.report = None;
                         if selected {
                             self.layers.push(id.clone());
-                            if matches!(self.mode, Mode::Pages | Mode::Presets) {
+                            if self.mode == Mode::Presets {
                                 let chosen: std::collections::HashSet<_> =
                                     self.layers.iter().collect();
                                 self.layers = self
@@ -283,10 +270,6 @@ impl Form {
     }
 
     fn formats(&mut self, ui: &mut Ui) {
-        if self.mode == Mode::Pages {
-            ui.label("Каждая доска займёт отдельную страницу в порядке списка.");
-            return;
-        }
         let old_format = self.format;
         let old_mode = self.mode;
         if self.choices.len() > 1 {
@@ -302,7 +285,6 @@ impl Form {
                 (Format::Jpeg, "JPG"),
                 (Format::Webp, "WEBP"),
                 (Format::Svg, "SVG"),
-                (Format::Pdf, "PDF"),
             ] {
                 ui.selectable_value(&mut self.format, format, text);
             }
@@ -401,7 +383,7 @@ impl Form {
     const fn extension(&self) -> &'static str {
         match self.mode {
             Mode::Zip | Mode::Presets => "zip",
-            Mode::Combined | Mode::Pages => self.format.extension(),
+            Mode::Combined => self.format.extension(),
         }
     }
 
@@ -411,7 +393,6 @@ impl Form {
 
     pub(super) fn show(&mut self, ui: &mut Ui, scene: &Scene, revision: u64) -> Option<PathBuf> {
         ui.heading(match self.choices.len() {
-            _ if self.mode == Mode::Pages => "Доски в PDF",
             _ if self.mode == Mode::Presets => "По настройкам слоёв",
             0 => "Экспорт страницы",
             1 => "Экспорт слоя",
@@ -425,7 +406,7 @@ impl Form {
             self.formats(ui);
             self.sizing(ui, scene);
         }
-        if self.choices.len() > 1 || matches!(self.mode, Mode::Pages | Mode::Presets) {
+        if self.choices.len() > 1 || self.mode == Mode::Presets {
             self.objects(ui, scene);
         }
         ui.separator();
@@ -465,12 +446,7 @@ impl Form {
                 .layers
                 .iter()
                 .all(|id| self.dimensions(scene, std::slice::from_ref(id)).is_ok());
-            let kind = if self.mode == Mode::Pages {
-                "PDF"
-            } else {
-                "ZIP"
-            };
-            format!("{action} {kind} · {}", self.layers.len())
+            format!("{action} ZIP · {}", self.layers.len())
         } else if let Ok([w, h]) = self.dimensions(scene, &self.layers)
             && valid
         {
@@ -497,7 +473,7 @@ impl Form {
         if path.extension().is_none() {
             return path.set_extension(self.extension()).then_some(path);
         }
-        if matches!(self.mode, Mode::Pages | Mode::Presets) {
+        if self.mode == Mode::Presets {
             return path
                 .extension()?
                 .eq_ignore_ascii_case(self.extension())
@@ -532,7 +508,6 @@ impl Editor {
                     suffix: (form.mode == Mode::Zip).then_some(form.suffix),
                 },
                 Mode::Presets => Output::Presets,
-                Mode::Pages => Output::Pages,
             };
             self.download(ctx, service, dest, form.page, form.layers, output);
             return;
@@ -555,7 +530,6 @@ impl Editor {
                 Mode::Presets => {
                     etch_exchange::save_presets(&snapshot.document, &form.page, &form.layers, &dest)
                 }
-                Mode::Pages => export.save_multipage(&snapshot.document, &dest),
                 Mode::Combined => export.save(&snapshot.document, &dest, form.quality()),
             };
             if let Err(message) = saved {

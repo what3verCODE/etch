@@ -6,8 +6,8 @@ mod render;
 pub use destination::write_new;
 pub use etch_core::fonts;
 pub use render::{
-    ArchiveNames, EffectPreview, Export, Format, Region, Size, board_ids, effect_preview,
-    preset_layers, save_presets,
+    ArchiveNames, EffectPreview, Export, Format, Region, Size, effect_preview, preset_layers,
+    save_presets,
 };
 pub mod penpot;
 pub mod portable;

@@ -191,7 +191,7 @@ mod tests {
     }
 
     #[test]
-    fn import_keeps_all_five_export_formats_in_order_through_a_portable_copy() {
+    fn import_reports_unknown_format_and_keeps_supported_export_formats_in_order() {
         let input = archive(
             1,
             &["a", "b"],
@@ -200,26 +200,21 @@ mod tests {
                 {"type":"jpeg","scale":0.75,"suffix":"-папка"},
                 {"type":"webp","scale":1,"suffix":""},
                 {"type":"svg","scale":1,"suffix":"-вектор"},
-                {"type":"pdf","scale":1,"suffix":""}
+                {"type":"gif","scale":1,"suffix":""}
             ]}),
         );
         let preview = read(input, None).expect("penpot");
         assert_eq!(
             preview.report.issues.len(),
-            0,
+            1,
             "{:?}",
             preview.report.issues
         );
+        assert!(preview.report.issues[0].reason.contains("№5"));
         let presets = &preview.document.layer("a").expect("shape").exports;
         assert_eq!(
             presets.iter().map(|p| p.format).collect::<Vec<_>>(),
-            [
-                Format::Png,
-                Format::Jpeg,
-                Format::Webp,
-                Format::Svg,
-                Format::Pdf
-            ]
+            [Format::Png, Format::Jpeg, Format::Webp, Format::Svg,]
         );
         assert_eq!(presets[0].suffix, "@2x");
         assert_eq!(presets[1].size, Size::Scale(0.75));

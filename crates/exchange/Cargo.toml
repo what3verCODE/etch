@@ -22,8 +22,6 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 simplecss.workspace = true
 svgtypes.workspace = true
-pdf-writer.workspace = true
-svg2pdf = { workspace = true, features = ["text", "image", "filters"] }
 tempfile.workspace = true
 uuid.workspace = true
 webp-lossy.workspace = true

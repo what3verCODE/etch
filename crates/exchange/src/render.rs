@@ -7,13 +7,11 @@ use etch_core::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-mod book;
 mod effects;
 mod fills;
 mod output;
 mod strokes;
 mod typography;
-pub use book::board_ids;
 pub use effects::{EffectPreview, effect_preview};
 pub use etch_core::exports::{Format, Size};
 pub use output::{ArchiveNames, preset_layers, save_presets};
@@ -147,7 +145,7 @@ impl Export<'_> {
     }
 }
 
-// Resolve and validate the whole batch before allocating the first raster or PDF page.
+// Resolve and validate the whole batch before allocating the first raster.
 fn targets<'a>(
     scene: &'a Scene,
     ids: &[String],
@@ -1680,7 +1678,7 @@ mod tests {
             ("bad.jpg", 0),
             ("bad.webp", 101),
             ("bad.png", 50),
-            ("bad.pdf", 90),
+            ("bad.svg", 90),
         ] {
             assert!(
                 export
@@ -1807,42 +1805,6 @@ mod tests {
             let pixel = image.pixel(10, 10).expect("layer");
             assert_eq!([pixel.red(), pixel.green(), pixel.blue()][i], 255);
         }
-    }
-
-    #[test]
-    fn pdf_embeds_text_and_the_original_raster_on_a_sized_vector_page() {
-        use etch_core::media::{Fit, Raster};
-        let mut doc = crate::studio();
-        let mut image = tiny_skia::Pixmap::new(4, 3).expect("image");
-        image.fill(tiny_skia::Color::from_rgba8(241, 150, 85, 255));
-        let raster = Raster::from_bytes(&image.encode_png().expect("png")).expect("image");
-        doc.images.insert("photo".into(), Arc::new(raster));
-        doc.pages[0].layers.push(Arc::new(Layer::new(
-            "picture",
-            "Picture",
-            Kind::Image {
-                asset: "photo".into(),
-                fit: Fit::Contain,
-            },
-            Bounds::new(160., 50., 64., 48.),
-            "#FFFFFF",
-        )));
-        let export = Export {
-            page: "posters",
-            layers: &["headline".into(), "picture".into()],
-            size: Size::Exact(217, 93),
-        };
-        let dir = tempfile::tempdir().expect("directory");
-        let path = dir.path().join("poster.PDF");
-        export.save(&doc, &path, None).expect("save");
-        let bytes = std::fs::read(path).expect("read");
-        let pdf = String::from_utf8_lossy(&bytes);
-        assert!(pdf.starts_with("%PDF-") && pdf.trim_end().ends_with("%%EOF"));
-        assert!(pdf.contains("/MediaBox [0 0 217 93]"));
-        assert!(pdf.contains("/FontFile") && pdf.contains("/ToUnicode"));
-        assert!(pdf.contains("/Subtype /Image"));
-        assert!(pdf.contains("/Width 4") && pdf.contains("/Height 3"));
-        assert!(!pdf.contains("/Width 217"));
     }
 
     #[test]

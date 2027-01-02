@@ -12,7 +12,7 @@ mod svg;
 use crate::{After, Editor, Zoom};
 use eframe::egui::{self, Context, Key, Ui};
 use etch_core::{
-    document::{Document, Kind},
+    document::Document,
     edit::Operation,
     media::{self, Raster},
     protocol::Action,
@@ -175,15 +175,6 @@ impl Editor {
             }
             if ui.button("Скопировать SVG").clicked() {
                 self.copy_svg(ui.ctx(), self.page, self.canvas.selection.clone());
-            }
-            if self.actor.can_inspect()
-                && self.view.state.document.pages[self.page]
-                    .layers
-                    .iter()
-                    .any(|layer| !layer.hidden && matches!(layer.kind, Kind::Board { .. }))
-                && ui.button("Доски в PDF…").clicked()
-            {
-                self.dialog = Some(Dialog::Export(Box::new(export::Form::boards(self))));
             }
             if self.actor.can_inspect()
                 && ui

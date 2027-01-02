@@ -1,5 +1,5 @@
 use crate::destination::write_new;
-use std::{collections::HashMap, io::Write, path::Path, sync::Arc};
+use std::{collections::HashMap, io::Write, path::Path};
 
 use super::{Drawing, Export, Format};
 use etch_core::{
@@ -24,7 +24,6 @@ pub(super) fn encode(format: Format, svg: String, quality: Option<u8>) -> Result
             quality.unwrap_or(Format::DEFAULT_JPEG_QUALITY),
         ),
         Format::Webp => webp(raster(&svg)?, quality),
-        Format::Pdf => pdf(&svg),
     }
 }
 
@@ -365,83 +364,10 @@ fn filter_limit(width: f32, height: f32, passes: f32, spread: f32) -> f32 {
     surfaces.min(samples).min(8192. / width.max(height))
 }
 
-fn pdf_filter_scale(group: &svg2pdf::usvg::Group, oversampling: f32) -> Result<f32, String> {
-    use svg2pdf::usvg::{Node, filter::Kind};
-    let mut limit = f32::INFINITY;
-    for filter in group.filters() {
-        // svg2pdf allocates the filter surface in local units before the page
-        // transform. A small PDF of a large board must not allocate the original.
-        let bounds = group
-            .layer_bounding_box()
-            .transform(group.transform())
-            .ok_or("invalid PDF filter bounds")?;
-        let (sx, sy) = group.abs_transform().get_scale();
-        let mut passes = 2.;
-        let mut spread = 0.;
-        for primitive in filter.primitives() {
-            passes += 1.;
-            if let Kind::Morphology(op) = primitive.kind() {
-                spread += op.radius_x().get() + op.radius_y().get();
-            }
-        }
-        let safe = filter_limit(bounds.width(), bounds.height(), passes, spread);
-        limit = limit.min(safe).min(oversampling * sx.max(sy));
-    }
-    for node in group.children() {
-        if let Node::Group(child) = node {
-            limit = limit.min(pdf_filter_scale(child, oversampling)?);
-        }
-    }
-    Ok(limit)
-}
-
-pub(super) fn pdf_source(
-    svg: &str,
-) -> Result<(svg2pdf::usvg::Tree, svg2pdf::ConversionOptions), String> {
-    use svg2pdf::{ConversionOptions, usvg as pdf_svg};
-
-    // svg2pdf uses an earlier fontdb. Reuse Etch's font sources, including profile fonts.
-    let fonts = {
-        use pdf_svg::fontdb::{Database, Source};
-        use usvg::fontdb::Source as Original;
-        let mut db = Database::new();
-        for face in crate::fonts::database()
-            .faces()
-            .filter(|face| face.index == 0)
-        {
-            let source = match &face.source {
-                Original::File(path) => Source::File(path.clone()),
-                Original::SharedFile(_, data) | Original::Binary(data) => {
-                    Source::Binary(Arc::clone(data))
-                }
-            };
-            db.load_font_source(source);
-        }
-        Arc::new(db)
-    };
-    let options = pdf_svg::Options {
-        fontdb: fonts,
-        ..pdf_svg::Options::default()
-    };
-    let tree =
-        pdf_svg::Tree::from_str(svg, &options).map_err(|e| format!("parsing SVG for PDF: {e}"))?;
-    let mut conversion = ConversionOptions::default();
-    let scale = pdf_filter_scale(tree.root(), conversion.raster_scale)?;
-    if scale.is_finite() {
-        conversion.raster_scale = scale;
-    }
-    Ok((tree, conversion))
-}
-
-fn pdf(svg: &str) -> Result<Vec<u8>, String> {
-    let (tree, conversion) = pdf_source(svg)?;
-    svg2pdf::to_pdf(&tree, conversion, svg2pdf::PageOptions::default())
-        .map_err(|e| format!("encoding PDF: {e}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn saved_presets_share_an_archive_in_paint_and_preset_order_without_overwriting_names() {
@@ -467,7 +393,7 @@ mod tests {
                     {"format":"png","size":{"exact":[8,9]},"suffix":"-x"},
                     {"format":"jpeg","quality":82},
                     {"format":"webp","quality":75},
-                    {"format":"pdf"}
+                    {"format":"svg"}
                 ]))
                 .expect("multiple settings"),
                 "b" => vec![],
@@ -492,7 +418,7 @@ mod tests {
             "Icon (2)-x.png",
             "Icon.jpg",
             "Icon.webp",
-            "Icon.pdf",
+            "Icon.svg",
             "icon (3)-x.png",
             "icon-свет.svg",
         ]
@@ -506,7 +432,7 @@ mod tests {
             match index {
                 2 => assert!(data.starts_with(&[255, 216])),
                 3 => assert_eq!(&data[8..12], b"WEBP"),
-                4 => assert!(data.starts_with(b"%PDF-")),
+                4 => assert!(String::from_utf8_lossy(&data).contains("<svg")),
                 6 => assert!(
                     String::from_utf8(data)
                         .expect("svg")
@@ -612,7 +538,7 @@ mod tests {
     /// У штатного Papyrus в macOS нет кириллицы. Раньше она становилась курсивом даже в прямом начертании.
     #[cfg(target_os = "macos")]
     #[test]
-    fn cyrillic_missing_from_a_latin_face_uses_the_same_regular_glyphs_in_png_pdf_and_layout() {
+    fn cyrillic_missing_from_a_latin_face_uses_the_same_regular_glyphs_in_png_and_layout() {
         use etch_core::document::{Layer, Page};
         use etch_core::text::Typesetter;
         let source = ["Papyrus", "Futura", "Zapfino"]
@@ -652,22 +578,14 @@ mod tests {
             assert!(svg.contains(family), "{svg}");
             let raster = drawing.export(&export, Format::Png).expect("raster layout");
             let png = png(&raster).expect("image");
-            let vector = drawing.export(&export, Format::Pdf).expect("print layout");
-            let pdf = pdf(&vector).expect("print");
-            let names = String::from_utf8_lossy(&pdf)
-                .lines()
-                .filter(|line| line.contains("/BaseFont"))
-                .collect::<String>();
-            assert_ne!(names, "");
-            (advance, png, names)
+            (advance, png)
         };
-        let (width, rendered, fonts) = draw(source);
-        let (reference, expected, actual) = draw(replacement);
+        let (width, rendered) = draw(source);
+        let (reference, expected) = draw(replacement);
         assert!(
             rendered == expected,
             "unexpected substitute in raster output"
         );
-        assert_eq!(fonts, actual);
         assert!((width - reference).abs() < 0.01, "{width}, {reference}");
     }
 
@@ -737,7 +655,7 @@ mod tests {
 
     /// В экспорте видны и верхняя, и нижняя строка, даже если исходная рамка ниже текста.
     #[test]
-    fn fixed_text_overflow_is_visible_in_svg_png_and_pdf_but_respects_the_parent_clip() {
+    fn fixed_text_overflow_is_visible_in_svg_and_png_but_respects_the_parent_clip() {
         use etch_core::document::{Kind, Layer, Page};
         let kind = serde_json::from_value(serde_json::json!({
             "type":"text","text":"Заказ\nДрузья","size":20,"line_height":1.5,
@@ -774,22 +692,15 @@ mod tests {
             let svg = export.svg(&doc).expect("svg");
             let pixels = drawing.export(&export, Format::Png).expect("raster layout");
             let bitmap = tiny_skia::Pixmap::decode_png(&png(&pixels).expect("png")).expect("image");
-            let vector = drawing.export(&export, Format::Pdf).expect("print layout");
-            let pdf = pdf(&vector).expect("pdf");
-            (svg, bitmap, pdf)
+            (svg, bitmap)
         };
         let blue = |p: &tiny_skia::PremultipliedColorU8| p.blue() > 90 && p.red() < 50;
-        let (svg, png, pdf) = render("label");
+        let (svg, png) = render("label");
         assert!(svg.contains("Друзья"));
         assert_eq!(png.height(), 60, "{svg}");
         assert!(png.pixels().iter().any(blue));
         assert!(png.pixels().iter().any(|p| p.red() > 90 && p.blue() < 50));
-        assert!(String::from_utf8_lossy(&pdf).contains(&format!(
-            "/MediaBox [0 0 {} {}]",
-            png.width(),
-            png.height()
-        )));
-        let (_, board, _) = render("card");
+        let (_, board) = render("card");
         assert_eq!(board.height(), 30);
         assert!(board.pixels().iter().all(|p| !blue(p)));
     }
@@ -954,13 +865,10 @@ mod tests {
         assert_eq!(line(90), None, "{svg}");
         let strike = line(180).expect("strike");
         assert!(strike < underline, "{svg}");
-        let bytes = pdf(&svg).expect("PDF");
-        let content = String::from_utf8_lossy(&bytes);
-        assert!(content.contains("/Font") && !content.contains("/Subtype /Image"));
     }
 
     #[test]
-    fn inline_font_and_fill_runs_survive_svg_raster_and_vector_pdf_export() {
+    fn inline_font_and_fill_runs_survive_svg_and_raster_export() {
         use etch_core::{
             document::{Bounds, Page},
             edit::Operation,
@@ -1016,9 +924,6 @@ mod tests {
                 .iter()
                 .any(|p| p.green() > 200 && p.red() < 10)
         );
-        let bytes = pdf(&svg).expect("PDF");
-        let content = String::from_utf8_lossy(&bytes);
-        assert!(content.contains("/Font") && !content.contains("/Subtype /Image"));
     }
 
     #[test]
@@ -1031,22 +936,5 @@ mod tests {
         </svg>"#;
         let error = png(svg).expect_err("oversized filter");
         assert!(error.contains("filter"), "{error}");
-    }
-
-    #[test]
-    fn pdf_scales_filtered_groups_to_the_requested_page_not_the_design_units() {
-        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" viewBox="0 0 200 100">
-            <defs><filter id="soft" filterUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">
-                <feGaussianBlur stdDeviation="1"/>
-            </filter></defs>
-            <g filter="url(#soft)"><rect x="10" y="10" width="80" height="80" fill="red"/></g>
-            <circle cx="150" cy="50" r="25" fill="blue"/>
-        </svg>"#;
-        let bytes = pdf(svg).expect("filtered PDF");
-        let content = String::from_utf8_lossy(&bytes);
-        assert!(content.contains("/MediaBox [0 0 40 20]"));
-        assert!(content.contains("/Subtype /Image"));
-        assert!(content.contains("/Width 30") && content.contains("/Height 30"));
-        assert!(!content.contains("/Width 150"));
     }
 }

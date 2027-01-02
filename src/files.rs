@@ -28,13 +28,11 @@ pub const HELP: &str =
   export OUT.zip --document ID --page ID --presets [--layer ID ...]
   export OUT --document ID --page ID [--layer ID ...]
          [--scale N | --width PX [--height PX] | --height PX] [--quality 1..100]
-         [--format png|jpg|webp|svg|pdf [--suffix TEXT]]
-         [--multipage]                one top-level board per PDF page
-    Use .png, .jpg, .jpeg, .webp, .svg or .pdf for a page or combined selection.
+         [--format png|jpg|webp|svg [--suffix TEXT]]
+    Use .png, .jpg, .jpeg, .webp or .svg for a page or combined selection.
     Repeat --layer for multiple objects. Use OUT.zip with --format for separate files.
     --presets uses saved export settings from selected layers or all visible layers on the page.
-    Omit size, format, suffix, quality and --multipage when using --presets.
-    For --multipage, omit --layer for all visible boards or list board IDs in page order.
+    Omit size, format, suffix and quality when using --presets.
     One dimension preserves proportions. JPEG defaults to quality 95, WebP to lossless.";
 
 pub fn run(
@@ -219,7 +217,6 @@ fn export(
     {
         return export_copy(path, args, profile, actor);
     }
-    let mut multipage = false;
     let mut presets = false;
     let mut document = None;
     let mut page = None;
@@ -235,7 +232,6 @@ fn export(
             Some("--document") => document = Some(value(args.next())?),
             Some("--page") => page = Some(value(args.next())?),
             Some("--layer") => layers.push(value(args.next())?),
-            Some("--multipage") if !multipage => multipage = true,
             Some("--presets") if !presets => presets = true,
             Some("--width") => width = Some(dimension(args.next())?),
             Some("--height") => height = Some(dimension(args.next())?),
@@ -266,15 +262,16 @@ fn export(
         if !archive {
             return Err("--presets requires a .zip destination".into());
         }
-        if multipage
-            || scale.is_some()
+        if scale.is_some()
             || width.is_some()
             || height.is_some()
             || quality.is_some()
             || suffix.is_some()
             || format.is_some()
         {
-            return Err("--presets cannot be combined with manual size, format, quality, suffix or --multipage".into());
+            return Err(
+                "--presets cannot be combined with manual size, format, quality or suffix".into(),
+            );
         }
         let document = read_for_export(profile, actor, &document)?;
         return etch_exchange::save_presets(&document, export.page, export.layers, path);
@@ -293,13 +290,8 @@ fn export(
     if quality.is_some() && !format.supports_quality() {
         return Err("--quality is only available for JPEG and WebP".into());
     }
-    if multipage && (archive || format != Format::Pdf) {
-        return Err("--multipage requires a .pdf destination".into());
-    }
     let document = read_for_export(profile, actor, &document)?;
-    if multipage {
-        export.save_multipage(&document, path)
-    } else if archive {
+    if archive {
         export.save_zip(
             &document,
             path,

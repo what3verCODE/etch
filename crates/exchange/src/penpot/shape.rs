@@ -719,7 +719,7 @@ mod tests {
     }
 
     #[test]
-    fn stacked_fill_gradients_use_distinct_coordinates_on_canvas_and_in_vector_pdf() {
+    fn stacked_fill_gradients_use_distinct_coordinates_on_canvas() {
         use crate::{Export, Size, effect_preview};
         use resvg::tiny_skia;
         let input = archive(
@@ -758,12 +758,6 @@ mod tests {
             right.red() < 5 && right.green() < 10 && right.blue() > 120,
             "{right:?} from {svg}"
         );
-        let pdf = dir.path().join("swatch.pdf");
-        selected.save(&doc, &pdf, None).expect("PDF");
-        let bytes = std::fs::read(pdf).expect("read PDF");
-        let source = String::from_utf8_lossy(&bytes);
-        assert!(source.contains("/ShadingType 2") && source.contains("/ShadingType 3"));
-        assert!(!source.contains("/Subtype /Image"));
         let canvas =
             effect_preview(&doc, doc.layer("a").expect("swatch"), 70 * 24).expect("texture");
         assert_eq!(canvas.size, [70, 24]);

@@ -281,7 +281,7 @@ fn isolated_layer_exports_keep_alpha_and_read_the_requested_version() {
 
     for (field, value) in [
         ("mode", json!("unknown")),
-        ("format", json!("pdf")),
+        ("format", json!("gif")),
         ("layer", json!(null)),
         ("layer", json!("absent")),
         ("bounds", json!({"x":0,"y":0,"width":20,"height":10})),
@@ -3234,7 +3234,7 @@ fn export_presets_round_trip_without_changing_canvas_pixels_or_losing_undo() {
     ]);
     let change = json!({"document":"studio","base":0,"key":"export","label":"Добавить варианты экспорта","operations":[
         {"op":"set","id":"a","fields":{"exports":presets}},
-        {"op":"set","id":"board","fields":{"exports":[{"format":"pdf"}]}}
+        {"op":"set","id":"board","fields":{"exports":[{"format":"svg"}]}}
     ]});
     let mut bad = change.clone();
     bad["key"] = json!("unsafe");
@@ -3246,7 +3246,7 @@ fn export_presets_round_trip_without_changing_canvas_pixels_or_losing_undo() {
     assert_eq!(after["layers"][0]["exports"], presets);
     assert_eq!(
         after["layers"][1]["exports"],
-        json!([{"format":"pdf","size":{"scale":1.0}}])
+        json!([{"format":"svg","size":{"scale":1.0}}])
     );
     assert_eq!(reader.call("get_image", image), png);
     agent.ok(

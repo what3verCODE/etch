@@ -8285,41 +8285,6 @@ mod tests {
         }
 
         #[test]
-        fn the_pdf_dialog_filters_visible_top_level_boards_and_saves_only_checked_pages() {
-            use eframe::egui;
-            let mut window = Window::new();
-            window.editor.go_to("posters");
-            window.draw(vec![]);
-            window.button("Доски в PDF…");
-            window.draw(vec![]);
-            assert!(window.controls.contains_key("Сохранить PDF · 2"));
-            assert!(window.controls.contains_key("01  /  Афиша"));
-            assert!(window.controls.contains_key("02  /  Событие"));
-            assert!(window.ctx.egui_wants_keyboard_input());
-            let path = std::env::temp_dir().join(format!("etch-{}.pdf", new_id()));
-            window.draw(vec![egui::Event::Text(path.to_string_lossy().into_owned())]);
-            window.button("Снять выбор");
-            window.draw(vec![]);
-            assert!(window.controls.contains_key("Сохранить PDF · 0"));
-            window.button("Сохранить PDF · 0");
-            assert!(matches!(window.editor.dialog, Some(Dialog::Export(_))));
-            assert!(!path.exists());
-            window.button("02  /  Событие");
-            window.draw(vec![]);
-            assert!(window.controls.contains_key("Сохранить PDF · 1"));
-            window.button("Сохранить PDF · 1");
-            wait(&mut window);
-            assert!(path.exists(), "PDF file should be published");
-            let source = Fixture(path);
-            let bytes = fs::read(&source.0).expect("PDF");
-            assert_eq!(
-                String::from_utf8_lossy(&bytes).matches("/MediaBox").count(),
-                1
-            );
-            assert!(window.editor.pending.is_none());
-        }
-
-        #[test]
         fn opening_a_multi_document_archive_requires_a_choice_before_review_and_write() {
             let source = archive(&["alpha", "beta"], false);
             let mut window = Window::new();

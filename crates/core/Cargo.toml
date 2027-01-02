@@ -12,7 +12,7 @@ workspace = true
 base64.workspace = true
 flate2 = { workspace = true, features = ["zlib-rs"] }
 epaint_default_fonts.workspace = true
-ttf-parser.workspace = true
+read-fonts.workspace = true
 fontdb.workspace = true
 harfrust.workspace = true
 image = { workspace = true, features = ["png", "jpeg", "webp"] }

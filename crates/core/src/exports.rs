@@ -13,7 +13,6 @@ pub enum Format {
     Jpeg,
     Webp,
     Svg,
-    Pdf,
 }
 
 impl std::str::FromStr for Format {
@@ -25,8 +24,7 @@ impl std::str::FromStr for Format {
             "jpg" | "jpeg" => Ok(Self::Jpeg),
             "webp" => Ok(Self::Webp),
             "svg" => Ok(Self::Svg),
-            "pdf" => Ok(Self::Pdf),
-            _ => Err("expected .png, .jpg, .jpeg, .webp, .svg or .pdf".into()),
+            _ => Err("expected .png, .jpg, .jpeg, .webp, or .svg".into()),
         }
     }
 }
@@ -41,7 +39,6 @@ impl Format {
             Self::Jpeg => "jpg",
             Self::Webp => "webp",
             Self::Svg => "svg",
-            Self::Pdf => "pdf",
         }
     }
 
@@ -211,13 +208,13 @@ mod tests {
         let doc = Document::starter();
         for bad in [
             json!({"format":"svg","suffix":"../private"}),
-            json!({"format":"pdf","suffix":"bad\\name"}),
+            json!({"format":"png","suffix":"bad\\name"}),
             json!({"format":"webp","suffix":"bad\nname"}),
-            json!({"format":"pdf","suffix":"И".repeat(25)}),
+            json!({"format":"png","suffix":"И".repeat(25)}),
             json!({"format":"jpeg","quality":0}),
             json!({"format":"webp","quality":101}),
             json!({"format":"png","quality":85}),
-            json!({"format":"pdf","size":{"scale":0}}),
+            json!({"format":"png","size":{"scale":0}}),
             json!({"format":"png","size":{"width":8193}}),
             json!({"format":"jpeg","size":{"height":0}}),
             json!({"format":"png","size":{"exact":[8192,2049]}}),
@@ -301,7 +298,7 @@ mod tests {
             {"format":"png","size":{"scale":2.0},"suffix":"@2x"},
             {"format":"jpeg","size":{"width":128},"quality":83,"suffix":"-печать"},
             {"format":"webp","size":{"height":32}},
-            {"format":"pdf","size":{"exact":[400,320]}},
+            {"format":"png","size":{"exact":[400,320]}},
             {"format":"svg","size":{"scale":1.0}}
         ]);
         assert_eq!(projected(&doc, "a"), Value::Null);

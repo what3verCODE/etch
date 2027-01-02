@@ -272,16 +272,7 @@ mod tests {
     fn choosing_a_save_destination_fills_in_the_extension_without_performing_a_write() {
         let ctx = Context::default();
         let mut path = Field::empty();
-        for extension in [
-            "png",
-            "jpg",
-            "webp",
-            "svg",
-            "pdf",
-            "zip",
-            "etch",
-            "etchinvite",
-        ] {
+        for extension in ["png", "jpg", "webp", "svg", "zip", "etch", "etchinvite"] {
             let target = Target::Save(extension);
             let name =
                 std::env::temp_dir().join(format!("Афиша {}", etch_core::document::new_id()));
@@ -303,7 +294,7 @@ mod tests {
         assert!(!finish(&mut path, target));
         assert_eq!(path.input(), "last.png");
         path.start(&ctx, target, |_, _| Some("other.png".into()));
-        assert!(!finish(&mut path, Target::Save("pdf")));
+        assert!(!finish(&mut path, Target::Save("svg")));
         assert_eq!(path.input(), "last.png");
     }
 

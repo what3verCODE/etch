@@ -161,7 +161,6 @@ impl Controls<'_> {
                 (Format::Jpeg, "JPEG"),
                 (Format::Webp, "WebP"),
                 (Format::Svg, "SVG"),
-                (Format::Pdf, "PDF"),
             ],
         );
         self.quality(ui, preset);
