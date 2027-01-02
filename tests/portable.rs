@@ -1,4 +1,6 @@
 //! Move just one document between occupied profiles without copying account data.
+#[path = "support/profile.rs"]
+mod profile;
 use serde_json::Value;
 use std::{
     fs,
@@ -32,7 +34,7 @@ fn succeeded(output: &Output) -> Vec<Value> {
 
 #[test]
 fn saved_layer_presets_export_both_the_page_and_an_explicit_selection_from_a_portable_copy() {
-    use etch_core::{document::Document, edit::Operation};
+    use etch_core::edit::Operation;
     let changes: Vec<Operation> = serde_json::from_value(serde_json::json!([
         {"op":"set","id":"a","fields":{"exports":[
             {"format":"png","size":{"width":128},"suffix":"-small"},
@@ -41,10 +43,7 @@ fn saved_layer_presets_export_both_the_page_and_an_explicit_selection_from_a_por
         {"op":"set","id":"b","fields":{"exports":[{"format":"svg"}]}}
     ]))
     .expect("preset edits");
-    let doc = Document::starter()
-        .apply(&changes)
-        .expect("edited")
-        .document;
+    let doc = profile::studio().apply(&changes).expect("edited").document;
     let dir = tempfile::tempdir().expect("folder");
     let path = dir.path();
     etch_exchange::portable::save(&doc, &path.join("prepared.etch")).expect("save");
@@ -143,6 +142,7 @@ fn an_external_library_becomes_local_only_after_explicit_confirmation() {
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("--accept-losses"));
     assert!(!path.join("destination").exists());
+    profile::prepare(&path.join("destination"));
     let saved = succeeded(&etch(
         path,
         "destination",
@@ -171,6 +171,9 @@ fn an_external_library_becomes_local_only_after_explicit_confirmation() {
 fn a_new_copy_of_every_page_opens_alongside_existing_documents() {
     let dir = tempfile::tempdir().expect("sandbox");
     let path = dir.path();
+    for profile in ["from", "to"] {
+        profile::prepare(&path.join(profile));
+    }
     let export = |profile, file, id| etch(path, profile, &["export", file, "--document", id]);
     let read = |file: &str| -> Value {
         serde_json::from_slice(&fs::read(path.join(file)).expect("saved")).expect("format")

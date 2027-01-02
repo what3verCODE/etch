@@ -1,9 +1,12 @@
 //! Export the starter document through the real launcher in an isolated profile.
+#[path = "support/profile.rs"]
+mod profile;
 use std::{fs, process::Command};
 
 #[test]
 fn multipage_pdf_exports_each_top_level_board_without_overwriting_earlier_results() {
     let dir = tempfile::tempdir().expect("folder");
+    profile::prepare(&dir.path().join("profile"));
     let run = |file: &str, flags: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_etch"))
             .env_remove("ETCH_DATABASE_URL")
@@ -59,6 +62,7 @@ fn multipage_pdf_exports_each_top_level_board_without_overwriting_earlier_result
 #[test]
 fn repeatable_layer_option_exports_one_selection_or_a_zip_of_sized_assets() {
     let dir = tempfile::tempdir().expect("directory");
+    profile::prepare(&dir.path().join("profile"));
     let run = |file: &str, flags: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_etch"))
             .env_remove("ETCH_DATABASE_URL")

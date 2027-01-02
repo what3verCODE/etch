@@ -1,4 +1,6 @@
 //! Exercise the real launcher, service, and stdio adapter in a disposable profile.
+#[path = "support/profile.rs"]
+mod profile;
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -8,6 +10,12 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+fn test_profile() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("profile");
+    profile::prepare(dir.path());
+    dir
+}
 
 struct Peer {
     child: Child,
@@ -106,7 +114,7 @@ impl Drop for Peer {
 
 #[test]
 fn the_agent_can_toggle_a_transparent_hotspot_without_changing_the_image() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     agent.initialize();
     let target = json!({"document":"studio","page":"sample","layer_ids":["a"]});
@@ -144,7 +152,7 @@ fn the_agent_can_toggle_a_transparent_hotspot_without_changing_the_image() {
 #[test]
 fn the_agent_can_hide_an_outline_without_disturbing_lower_lines_or_the_layer_opacity() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     let mut viewer = Peer::start(dir.path(), "viewer");
     agent.initialize();
@@ -207,7 +215,7 @@ fn the_agent_can_hide_an_outline_without_disturbing_lower_lines_or_the_layer_opa
 #[test]
 fn isolated_layer_exports_keep_alpha_and_read_the_requested_version() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     let mut viewer = Peer::start(dir.path(), "viewer");
     agent.initialize();
@@ -301,7 +309,7 @@ fn isolated_layer_exports_keep_alpha_and_read_the_requested_version() {
 #[test]
 fn the_agent_can_change_a_lower_paint_without_losing_the_top_or_the_original_image() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     let mut viewer = Peer::start(dir.path(), "viewer");
     agent.initialize();
@@ -370,7 +378,7 @@ fn the_agent_can_change_a_lower_paint_without_losing_the_top_or_the_original_ima
 fn one_cross_client_undo_recovers_all_swatches_after_an_atomic_opacity_change() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     let mut designer = Peer::start(dir.path(), "designer");
     agent.initialize();
@@ -443,7 +451,7 @@ fn one_cross_client_undo_recovers_all_swatches_after_an_atomic_opacity_change() 
 #[test]
 fn an_agent_can_place_a_multiline_label_at_the_bottom_and_restore_its_center() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     let mut viewer = Peer::start(dir.path(), "viewer");
     agent.initialize();
@@ -518,7 +526,7 @@ fn an_agent_can_place_a_multiline_label_at_the_bottom_and_restore_its_center() {
 
 #[test]
 fn text_ranges_over_mcp_are_atomic_readable_reversible_and_grapheme_safe() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut peer = Peer::start(dir.path(), "agent");
     peer.initialize();
     let subject = json!({"document":"studio","page":"posters","layer_ids":["print-a"]});
@@ -583,7 +591,7 @@ fn text_ranges_over_mcp_are_atomic_readable_reversible_and_grapheme_safe() {
 
 #[test]
 fn a_viewer_flag_preserves_navigation_and_can_be_reset_or_undone_over_mcp() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut peer = Peer::start(dir.path(), "agent");
     peer.initialize();
     let subject = json!({"document":"studio","page":"posters"});
@@ -643,7 +651,7 @@ fn a_viewer_flag_preserves_navigation_and_can_be_reset_or_undone_over_mcp() {
 
 #[test]
 fn applying_constraints_over_mcp_updates_the_scene_and_the_same_undo_restores_the_original() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut peer = Peer::start(dir.path(), "agent");
     peer.initialize();
     let tools = peer.rpc("tools/list", json!({}));
@@ -697,7 +705,7 @@ fn applying_constraints_over_mcp_updates_the_scene_and_the_same_undo_restores_th
 /// Снимок справочника остаётся независимым от правок потребителя и ограничений на запись.
 #[test]
 fn an_imported_token_source_switches_once_and_only_in_the_authorized_document() {
-    let mut document = etch_core::document::Document::starter();
+    let mut document = profile::studio();
     let local = document.tokens.as_ref().clone();
     let mut provider = local.clone();
     provider.active = "Коралл".into();
@@ -711,7 +719,7 @@ fn an_imported_token_source_switches_once_and_only_in_the_authorized_document() 
             )
             .expect("sources"),
     );
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     std::sync::Arc::make_mut(&mut document.external_libraries).insert(
         "missing".into(),
         etch_core::library::ExternalLibrary {
@@ -790,7 +798,7 @@ fn an_imported_token_source_switches_once_and_only_in_the_authorized_document() 
 /// Общий набор активируется один раз. Порядок тем в запросе не меняет порядок применения.
 #[test]
 fn an_agent_selects_one_theme_per_group_in_an_atomic_reversible_request() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut peer = Peer::start(dir.path(), "agent");
     let mut viewer = Peer::start(dir.path(), "viewer");
     peer.initialize();
@@ -863,7 +871,7 @@ fn an_agent_selects_one_theme_per_group_in_an_atomic_reversible_request() {
 /// Выключение последнего набора не меняет видимый результат и не редактирует палитры.
 #[test]
 fn manual_token_set_selection_keeps_the_last_value_and_is_undoable() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut peer = Peer::start(dir.path(), "agent");
     let mut viewer = Peer::start(dir.path(), "viewer");
     peer.initialize();
@@ -947,7 +955,7 @@ fn manual_token_set_selection_keeps_the_last_value_and_is_undoable() {
 /// Дубликат появляется у наблюдателя целиком и возвращается с теми же ID после повтора.
 #[test]
 fn duplicate_layers_preserves_links_and_replays_the_same_children_once() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut peer = Peer::start(dir.path(), "agent");
     let mut viewer = Peer::start(dir.path(), "viewer");
     peer.initialize();
@@ -1014,7 +1022,7 @@ fn duplicate_layers_preserves_links_and_replays_the_same_children_once() {
 
 #[test]
 fn page_copy_and_order_replay_once_with_stable_layer_ids_and_original_threads() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut peer = Peer::start(dir.path(), "agent");
     peer.initialize();
     let tools = peer.rpc("tools/list", json!({}));
@@ -1065,7 +1073,7 @@ fn page_copy_and_order_replay_once_with_stable_layer_ids_and_original_threads() 
 fn a_crop_roundtrips_over_mcp_and_undo_restores_the_original_preview() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use resvg::tiny_skia::{Pixmap, PremultipliedColorU8};
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     agent.initialize();
     let tools = agent.rpc("tools/list", json!({}));
@@ -1165,7 +1173,7 @@ fn card_document(agent: &mut Peer) {
 /// Нет необходимости строить геометрию каждой страницы при поиске названия или унаследованного текста.
 #[test]
 fn finding_layers_across_pages_uses_inherited_values_and_guards_paging() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     agent.initialize();
     card_document(&mut agent);
@@ -1231,7 +1239,7 @@ fn finding_layers_across_pages_uses_inherited_values_and_guards_paging() {
 /// Проверяем цепочку, переход к исходнику и локальную правку подписи.
 #[test]
 fn inspecting_a_nested_component_shows_its_text_owner_before_and_after_a_local_edit() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     let mut viewer = Peer::start(dir.path(), "viewer");
     agent.initialize();
@@ -1273,7 +1281,7 @@ fn inspecting_a_nested_component_shows_its_text_owner_before_and_after_a_local_e
 /// У верхнего отступа и промежутка в панели разные владельцы до передачи в оригинал.
 #[test]
 fn inspecting_a_nested_wrapper_shows_independent_gap_padding_and_direction_owners() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     let mut designer = Peer::start(dir.path(), "designer");
     agent.initialize();
@@ -1323,7 +1331,7 @@ fn inspecting_a_nested_wrapper_shows_independent_gap_padding_and_direction_owner
 /// Проверяем владельцев ширины и локального отступа до передачи правки в карточку и после отмены.
 #[test]
 fn inspecting_a_nested_item_keeps_the_margin_and_max_width_owners_separate_when_published() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     let mut designer = Peer::start(dir.path(), "designer");
     agent.initialize();
@@ -1378,7 +1386,7 @@ fn inspecting_a_nested_item_keeps_the_margin_and_max_width_owners_separate_when_
 /// При изменении основного компонента локальные свойства переходят к его вложенному слою.
 #[test]
 fn the_agent_can_update_the_main_component_from_a_copy_and_undo_the_update() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     let mut designer = Peer::start(dir.path(), "designer");
     agent.initialize();
@@ -1433,7 +1441,7 @@ fn photo(width: u32) -> String {
 /// Те же четыре пары размеров, что принимает importImage в Penpot.
 #[test]
 fn importing_a_photo_uses_original_dimensions_or_the_requested_side_and_undoes_in_one_step() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     let mut reader = Peer::start(dir.path(), "viewer");
     agent.initialize();
@@ -1487,7 +1495,7 @@ fn importing_a_photo_uses_original_dimensions_or_the_requested_side_and_undoes_i
 /// Сверено с createShapeFromSvg в Penpot 2.19.6 без последующего изменения координат.
 #[test]
 fn importing_svg_keeps_the_center_at_the_parent_origin_until_the_designer_moves_it() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     agent.initialize();
     let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="32"><path d="M4 16L18 26L44 4" stroke="#146aef" stroke-width="4" fill="none"/></svg>"##;
@@ -1510,7 +1518,7 @@ fn importing_svg_keeps_the_center_at_the_parent_origin_until_the_designer_moves_
 /// Вставленный SVG остаётся редактируемым после перезапуска, в том числе при повторе запроса.
 #[test]
 fn importing_svg_from_a_message_preserves_the_path_and_the_embedded_image_across_a_retry() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let image = photo(20);
     let svg = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="32"><g><path d="M4 16L18 26L44 4" stroke="#146aef" stroke-width="4" fill="none"/><image href="data:image/png;base64,{image}" width="20" height="10"/></g></svg>"##
@@ -1583,7 +1591,7 @@ fn importing_svg_from_a_message_preserves_the_path_and_the_embedded_image_across
 /// Нельзя потерять часть значка или перезаписать слой при ошибке импорта.
 #[test]
 fn malformed_or_lossy_imports_reject_the_whole_change() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     agent.initialize();
     let before = agent.ok(
@@ -1617,7 +1625,7 @@ fn malformed_or_lossy_imports_reject_the_whole_change() {
 /// Унаследованная верхняя фотография доступна в режиме fill. Обе находятся по источнику.
 #[test]
 fn the_agent_finds_both_photos_and_can_remove_only_the_top_one_in_a_copy() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     agent.initialize();
     agent.ok("apply_change",json!({"document":"studio","key":"photos","base":0,"label":"Pictures","operations":[
@@ -1682,7 +1690,7 @@ fn the_agent_finds_both_photos_and_can_remove_only_the_top_one_in_a_copy() {
 /// После смены ресурса в оригинале поиск находит новый файл и на страницах экземпляров.
 #[test]
 fn finding_image_uses_respects_inherited_and_local_replacements() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut viewer = Peer::start(dir.path(), "agent");
     viewer.initialize();
     viewer.ok("apply_change",json!({"document":"studio","key":"photos","base":0,"label":"Symbols","operations":[
@@ -1725,7 +1733,7 @@ fn finding_image_uses_respects_inherited_and_local_replacements() {
 /// Источник заливки другого слоя можно проверить до замены, а затем вернуть прежний снимок.
 #[test]
 fn the_agent_can_preview_another_layers_image_and_replace_a_single_cropped_layer() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     let mut viewer = Peer::start(dir.path(), "viewer");
     agent.initialize();
@@ -1801,7 +1809,7 @@ fn the_agent_can_preview_another_layers_image_and_replace_a_single_cropped_layer
 
 #[test]
 fn independent_corner_radii_remain_visible_to_mcp_across_scalar_edits_and_replay() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut peer = Peer::start(dir.path(), "agent");
     peer.initialize();
     let subject = json!({"document":"studio","page":"sample","layer_ids":["a"]});
@@ -1838,7 +1846,7 @@ fn independent_corner_radii_remain_visible_to_mcp_across_scalar_edits_and_replay
 
 #[test]
 fn simultaneous_clients_share_edits_and_a_viewer_cannot_mutate() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     let mut viewer = Peer::start(dir.path(), "viewer");
     agent.initialize();
@@ -1869,7 +1877,7 @@ fn simultaneous_clients_share_edits_and_a_viewer_cannot_mutate() {
 #[test]
 fn editing_without_a_window_changes_rendered_pixels_comments_and_history_independently() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     agent.initialize();
     let tools = agent.rpc("tools/list", json!({}));
@@ -1915,7 +1923,7 @@ fn editing_without_a_window_changes_rendered_pixels_comments_and_history_indepen
 #[test]
 fn desktop_observer_notices_an_agent_commit_and_a_duplicate_does_not_advance_the_cursor() {
     use etch_core::protocol::{Actor, Reply, Request};
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     agent.initialize();
     let mut desktop = etch_server::connect(dir.path().into(), Actor::Designer).expect("desktop");
@@ -1953,7 +1961,7 @@ fn desktop_observer_notices_an_agent_commit_and_a_duplicate_does_not_advance_the
 
 #[test]
 fn the_agent_can_bind_two_stroke_sides_switch_the_theme_and_undo_without_a_window() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     let mut viewer = Peer::start(dir.path(), "viewer");
     agent.initialize();
@@ -2008,7 +2016,7 @@ fn the_agent_can_bind_two_stroke_sides_switch_the_theme_and_undo_without_a_windo
 
 #[test]
 fn layout_moves_the_comment_and_unmanaged_coordinates_cannot_mask_a_failed_edit() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     agent.initialize();
     let tokens = agent.ok("get_tokens", json!({"document":"studio"}));
@@ -2040,7 +2048,7 @@ fn layout_moves_the_comment_and_unmanaged_coordinates_cannot_mask_a_failed_edit(
 
 #[test]
 fn vector_nodes_round_trip_through_ordinary_design_history() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut peer = Peer::start(dir.path(), "agent");
     peer.initialize();
     let target = json!({"document":"studio","layer":"triangle"});
@@ -2074,7 +2082,7 @@ fn vector_nodes_round_trip_through_ordinary_design_history() {
 
 #[test]
 fn restoring_a_named_version_is_visible_to_a_second_client_and_does_not_remove_comments() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut editor = Peer::start(dir.path(), "designer");
     let mut viewer = Peer::start(dir.path(), "viewer");
     editor.initialize();
@@ -2134,7 +2142,7 @@ fn restoring_a_named_version_is_visible_to_a_second_client_and_does_not_remove_c
 
 #[test]
 fn link_an_external_component_and_accept_only_the_requested_library_revision() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut peer = Peer::start(dir.path(), "designer");
     peer.initialize();
     peer.ok(
@@ -2202,7 +2210,7 @@ fn link_an_external_component_and_accept_only_the_requested_library_revision() {
 
 #[test]
 fn copied_thread_link_follows_the_original_layer_across_pages_and_reports_orphans() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut guest = Peer::start(dir.path(), "commenter");
     let mut peer = Peer::start(dir.path(), "agent");
     guest.initialize();
@@ -2250,7 +2258,7 @@ fn copied_thread_link_follows_the_original_layer_across_pages_and_reports_orphan
 
 #[test]
 fn the_agent_can_select_a_project_and_retry_without_creating_a_second_document() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     agent.initialize();
     for args in [vec!["init", "Studio"], vec!["project", "design", "Cards"]] {
@@ -2303,7 +2311,7 @@ fn the_agent_can_select_a_project_and_retry_without_creating_a_second_document()
 
 #[test]
 fn a_comment_limits_the_price_edit_to_its_own_board_and_the_undo_restores_the_image() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut designer = Peer::start(dir.path(), "designer");
     let mut agent = Peer::start(dir.path(), "agent");
     designer.initialize();
@@ -2388,7 +2396,7 @@ fn a_comment_limits_the_price_edit_to_its_own_board_and_the_undo_restores_the_im
 
 #[test]
 fn context_search_handles_nested_text_page_space_and_stale_or_ambiguous_targets() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut editor = Peer::start(dir.path(), "designer");
     let mut agent = Peer::start(dir.path(), "agent");
     editor.initialize();
@@ -2462,7 +2470,7 @@ fn context_search_handles_nested_text_page_space_and_stale_or_ambiguous_targets(
 
 #[test]
 fn through_mcp_a_reply_can_be_corrected_and_its_thread_moved_without_losing_the_link() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut guest = Peer::start(dir.path(), "commenter");
     let mut agent = Peer::start(dir.path(), "agent");
     let mut reader = Peer::start(dir.path(), "viewer");
@@ -2525,7 +2533,7 @@ fn through_mcp_a_reply_can_be_corrected_and_its_thread_moved_without_losing_the_
 
 #[test]
 fn board_grids_round_trip_through_mcp_without_affecting_the_export() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut peer = Peer::start(dir.path(), "agent");
     peer.initialize();
     let target = json!({"document":"studio","page":"sample","layer_ids":["board"]});
@@ -2557,7 +2565,7 @@ fn board_grids_round_trip_through_mcp_without_affecting_the_export() {
 
 #[test]
 fn joining_and_separating_curves_through_mcp_preserves_both_handles_and_history() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut peer = Peer::start(dir.path(), "agent");
     peer.initialize();
     let target = json!({"document":"studio","layer":"curve"});
@@ -2616,7 +2624,7 @@ fn joining_and_separating_curves_through_mcp_preserves_both_handles_and_history(
 
 #[test]
 fn pinning_a_footer_in_a_prototype_changes_only_the_viewer_behavior() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut peer = Peer::start(dir.path(), "agent");
     peer.initialize();
     let target = json!({"document":"studio","page":"sample","layer_ids":["b"]});
@@ -2641,7 +2649,7 @@ fn pinning_a_footer_in_a_prototype_changes_only_the_viewer_behavior() {
 
 #[test]
 fn same_page_images_follow_a_remote_edit_a_version_preview_and_a_switch_of_documents() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut viewer = Peer::start(dir.path(), "viewer");
     let mut agent = Peer::start(dir.path(), "agent");
     viewer.initialize();
@@ -2695,7 +2703,7 @@ fn same_page_images_follow_a_remote_edit_a_version_preview_and_a_switch_of_docum
 /// Незавершённое действие доступно для последующей настройки без фиктивного ID.
 #[test]
 fn unassigned_actions_survive_cross_client_undo_and_reject_dangling_targets() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     let mut viewer = Peer::start(dir.path(), "viewer");
     let mut designer = Peer::start(dir.path(), "designer");
@@ -2761,7 +2769,7 @@ fn unassigned_actions_survive_cross_client_undo_and_reject_dangling_targets() {
 
 #[test]
 fn prototype_urls_preserve_fragments_and_reject_non_web_actions_in_the_whole_transaction() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut peer = Peer::start(dir.path(), "designer");
     peer.initialize();
     let target = json!({"document":"studio","layer_ids":["a"]});
@@ -2788,7 +2796,7 @@ fn prototype_urls_preserve_fragments_and_reject_non_web_actions_in_the_whole_tra
 /// Участие учитывает ответы и локального автора, фильтры применяются до разбиения на страницы.
 #[test]
 fn comment_participation_includes_replies_and_filters_before_pagination() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut guest = Peer::start(dir.path(), "commenter");
     let mut agent = Peer::start(dir.path(), "agent");
     let mut viewer = Peer::start(dir.path(), "viewer");
@@ -2848,7 +2856,7 @@ fn comment_participation_includes_replies_and_filters_before_pagination() {
 
 #[test]
 fn comment_search_paginates_current_pages_and_rejects_an_outdated_cursor_even_after_only_a_reply() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut guest = Peer::start(dir.path(), "commenter");
     let mut peer = Peer::start(dir.path(), "agent");
     guest.initialize();
@@ -2947,7 +2955,7 @@ fn comment_search_paginates_current_pages_and_rejects_an_outdated_cursor_even_af
 
 #[test]
 fn comment_search_rejects_bad_filters_even_when_there_are_no_threads() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut peer = Peer::start(dir.path(), "viewer");
     peer.initialize();
     for (field, invalid) in [
@@ -2964,7 +2972,7 @@ fn comment_search_rejects_bad_filters_even_when_there_are_no_threads() {
 
 #[test]
 fn endpoint_markers_and_temporary_interactions_are_editable_in_one_agent_transaction() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     let mut observer = Peer::start(dir.path(), "viewer");
     agent.initialize();
@@ -3037,7 +3045,7 @@ fn endpoint_markers_and_temporary_interactions_are_editable_in_one_agent_transac
 
 #[test]
 fn comment_positions_stay_on_the_right_page_for_repeated_moved_and_orphaned_anchors() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     agent.initialize();
     for (number, id) in ["a", "b", "a", "board", "price1", "listing", "event"]
@@ -3092,7 +3100,7 @@ fn comment_positions_stay_on_the_right_page_for_repeated_moved_and_orphaned_anch
 
 #[test]
 fn guarded_reads_reject_mixed_geometry_keep_comment_updates_and_check_the_requested_version() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut viewer = Peer::start(dir.path(), "viewer");
     let mut agent = Peer::start(dir.path(), "agent");
     viewer.initialize();
@@ -3148,7 +3156,7 @@ fn guarded_reads_reject_mixed_geometry_keep_comment_updates_and_check_the_reques
 
 #[test]
 fn an_agent_can_tell_ancestor_locks_and_hidden_layers_from_clipped_paint() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut peer = Peer::start(dir.path(), "agent");
     peer.initialize();
     let ids = json!({"document":"studio","layer_ids":["a","b"]});
@@ -3208,7 +3216,7 @@ fn an_agent_can_tell_ancestor_locks_and_hidden_layers_from_clipped_paint() {
 
 #[test]
 fn export_presets_round_trip_without_changing_canvas_pixels_or_losing_undo() {
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     let mut reader = Peer::start(dir.path(), "viewer");
     reader.initialize();
@@ -3254,7 +3262,7 @@ fn export_presets_round_trip_without_changing_canvas_pixels_or_losing_undo() {
 #[test]
 fn the_agent_can_change_three_sides_and_undo_without_accepting_invalid_paints() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = test_profile();
     let mut agent = Peer::start(dir.path(), "agent");
     let mut viewer = Peer::start(dir.path(), "viewer");
     agent.initialize();

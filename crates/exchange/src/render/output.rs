@@ -275,11 +275,9 @@ fn raster_filter_scale(group: &usvg::Group) -> f32 {
 }
 
 pub(super) fn render_raster(svg: &str, preview: bool) -> Result<tiny_skia::Pixmap, String> {
-    static FONTS: std::sync::LazyLock<usvg::FontdbResolver> = std::sync::LazyLock::new(|| {
-        usvg::FontdbResolver::new(|| Arc::clone(crate::fonts::database()))
-    });
+    let fonts = usvg::FontdbResolver::new(crate::fonts::database);
     let resolvers = usvg::Resolvers {
-        font: &*FONTS,
+        font: &fonts,
         ..usvg::Resolvers::default()
     };
     // Холст использует линейную фильтрацию. Бикубическая размывает даже неизменённую ось.
@@ -400,12 +398,10 @@ fn pdf_filter_scale(group: &svg2pdf::usvg::Group, oversampling: f32) -> Result<f
 pub(super) fn pdf_source(
     svg: &str,
 ) -> Result<(svg2pdf::usvg::Tree, svg2pdf::ConversionOptions), String> {
-    use std::sync::OnceLock;
     use svg2pdf::{ConversionOptions, usvg as pdf_svg};
 
     // svg2pdf uses an earlier fontdb. Reuse Etch's font sources, including profile fonts.
-    static FONTS: OnceLock<Arc<pdf_svg::fontdb::Database>> = OnceLock::new();
-    let fonts = FONTS.get_or_init(|| {
+    let fonts = {
         use pdf_svg::fontdb::{Database, Source};
         use usvg::fontdb::Source as Original;
         let mut db = Database::new();
@@ -422,9 +418,9 @@ pub(super) fn pdf_source(
             db.load_font_source(source);
         }
         Arc::new(db)
-    });
+    };
     let options = pdf_svg::Options {
-        fontdb: Arc::clone(fonts),
+        fontdb: fonts,
         ..pdf_svg::Options::default()
     };
     let tree =
@@ -547,7 +543,7 @@ mod tests {
             ]}
         }))
         .expect("scale is independent of geometry");
-        let doc = Document::starter().apply(&[edit]).expect("marked").document;
+        let doc = crate::studio().apply(&[edit]).expect("marked").document;
         let page = &doc.pages[1].id;
         let dir = tempfile::tempdir().expect("folder");
         let path = dir.path().join("assets.zip");
@@ -563,7 +559,7 @@ mod tests {
                 0
             );
         }
-        let blank = Document::starter();
+        let blank = crate::studio();
         let error = save_presets(&blank, page, &[], &path).expect_err("no presets");
         assert!(error.contains("no layers with export presets"), "{error}");
         assert!(!path.exists());
@@ -918,10 +914,7 @@ mod tests {
             }
         }))
         .expect("line decoration");
-        let doc = Document::starter()
-            .apply(&[edit])
-            .expect("formatted")
-            .document;
+        let doc = crate::studio().apply(&[edit]).expect("formatted").document;
         let mut layer = doc.layer("print-a").expect("label").clone();
         layer.bounds = Bounds::new(0., 0., 270., 70.);
         layer.remember_lines(
@@ -980,10 +973,7 @@ mod tests {
             {"start":5,"end":8,"style":{"fill":"#00FF00"}}
         ]}}))
         .expect("inline styles");
-        let doc = Document::starter()
-            .apply(&[edit])
-            .expect("formatted")
-            .document;
+        let doc = crate::studio().apply(&[edit]).expect("formatted").document;
         let mut layer = doc.layer("print-a").expect("label").clone();
         layer.bounds = Bounds::new(0., 0., 240., 140.);
         let mut page = Page::new("one", "Title");

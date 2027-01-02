@@ -16,7 +16,6 @@ pub mod media;
 pub mod protocol;
 pub mod prototype;
 pub mod scene;
-mod starter;
 pub mod stroke;
 pub mod team;
 pub mod text;

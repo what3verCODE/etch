@@ -8,7 +8,7 @@ use std::{
     sync::OnceLock,
 };
 
-type Variants = BTreeMap<&'static str, BTreeSet<(u16, bool)>>;
+type Variants = BTreeMap<String, BTreeSet<(u16, bool)>>;
 
 /// Собирает названия и доступные начертания один раз после загрузки профиля.
 fn families() -> &'static Variants {
@@ -22,7 +22,7 @@ fn families() -> &'static Variants {
             for (name, _) in &face.families {
                 if !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control) {
                     families
-                        .entry(name.as_str())
+                        .entry(name.clone())
                         .or_default()
                         .insert((face.weight.0, face.style != fontdb::Style::Normal));
                 }
@@ -47,7 +47,7 @@ fn font_list(ui: &mut Ui, current: &str) -> Option<String> {
     search.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), label));
     let filter = query.trim().to_lowercase();
     let names = std::iter::once("")
-        .chain(families().keys().copied())
+        .chain(families().keys().map(String::as_str))
         .filter(|name| filter.is_empty() || title(name).to_lowercase().contains(&filter))
         .collect::<Vec<_>>();
     let mut next = None;

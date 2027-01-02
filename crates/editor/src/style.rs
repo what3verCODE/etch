@@ -137,12 +137,19 @@ fn fonts(requests: &BTreeSet<(String, u16, bool)>) -> Result<FontDefinitions, St
         "DejaVu Sans",
         "Liberation Sans",
         "Noto Sans",
+        "Ubuntu",
     ];
     let normal =
         load(&sans, Weight::NORMAL).ok_or("Установи системный шрифт с поддержкой кириллицы")?;
     let bold = load(&sans, Weight::BOLD).unwrap_or_else(|| Arc::clone(&normal));
     let mono = load(
-        &["Cascadia Mono", "Consolas", "Menlo", "DejaVu Sans Mono"],
+        &[
+            "Cascadia Mono",
+            "Consolas",
+            "Menlo",
+            "DejaVu Sans Mono",
+            "Hack",
+        ],
         Weight::NORMAL,
     )
     .unwrap_or_else(|| Arc::clone(&normal));

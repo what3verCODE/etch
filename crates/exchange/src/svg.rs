@@ -675,10 +675,7 @@ mod tests {
             }
         }))
         .expect("line");
-        let doc = Document::starter()
-            .apply(&[edit])
-            .expect("formatted")
-            .document;
+        let doc = crate::studio().apply(&[edit]).expect("formatted").document;
         let mut layer = doc.layer("print-a").expect("label").clone();
         layer.bounds = Bounds::new(0., 0., 250., 75.);
         layer.remember_lines(vec![PositionedLine {

@@ -7,8 +7,8 @@ use crate::{
     team::{Session, digest},
 };
 use etch_core::{
-    document::{Document, new_id},
-    protocol::{Action, Actor, Hello, Reply, Request, VERSION, Write},
+    document::new_id,
+    protocol::{Actor, Hello, Reply, Request, VERSION},
     transport::{self, read_packet, write_packet},
 };
 use serde::{Deserialize, Serialize};
@@ -312,19 +312,7 @@ pub fn start(
     let _lock = exclusive(profile)?;
     let path = profile.join("service.json");
     clear_endpoint(&path)?;
-    let mut backend = Server::open(profile, postgres)?;
-    if backend.documents.is_empty() {
-        let document = Document::starter();
-        let write = Write {
-            document: document.id.clone(),
-            key: "starter".into(),
-            action: Action::Create {
-                document,
-                project: None,
-            },
-        };
-        backend.write(Actor::Designer, &write)?;
-    }
+    let backend = Server::open(profile, postgres)?;
     let listener =
         TcpListener::bind((Ipv4Addr::LOCALHOST, port.unwrap_or_default())).map_err(io_error)?;
     listener.set_nonblocking(true).map_err(io_error)?;

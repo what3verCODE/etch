@@ -1,5 +1,6 @@
 mod comments;
 mod context;
+mod fonts;
 mod image;
 mod import;
 mod layers;
@@ -196,9 +197,24 @@ fn tool<T: JsonSchema>(name: &str, description: &str, read_only: bool) -> Value 
     "annotations":{"readOnlyHint":read_only,"idempotentHint":true,"openWorldHint":false}})
 }
 
-pub fn catalog() -> Vec<Value> {
+pub fn catalog(remote: bool) -> Vec<Value> {
     let mut tools = read_tools();
     tools.extend(write_tools());
+    if remote {
+        tools.push(tool::<Empty>(
+            "list_fonts",
+            "List uploaded team fonts by file ID, family, weight and italic.",
+            true,
+        ));
+        let mut add = tool::<fonts::Add>(
+            "add_font",
+            "Install one licensed font for all projects on this Etch server. Supply a Google Fonts specimen URL, a direct fonts.gstatic.com or raw.githubusercontent.com link, or base64 TTF/OTF/TTC. Returns file ID and faces. Use apply_change separately to style selected text.",
+            false,
+        );
+        add["annotations"]["openWorldHint"] = json!(true);
+        add["annotations"]["idempotentHint"] = json!(false);
+        tools.push(add);
+    }
     tools
 }
 
@@ -356,6 +372,8 @@ fn parse<T: DeserializeOwned>(args: Value) -> Result<T, String> {
 pub fn call(session: &mut super::Session, name: &str, args: Value) -> Result<Value, String> {
     let identity = super::inspect(&mut session.client)?;
     let value = match name {
+        "list_fonts" if args == json!({}) => fonts::list(session)?,
+        "add_font" if identity.role.can_edit() => fonts::add(session, parse(args)?)?,
         "get_image" => return image::read(session, parse(args)?),
         "list_documents" => {
             if !args.as_object().is_some_and(serde_json::Map::is_empty) {

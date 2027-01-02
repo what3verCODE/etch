@@ -35,6 +35,7 @@ fn font(family: &str, weight: u16, italic: bool) -> Option<Font> {
         "DejaVu Sans",
         "Liberation Sans",
         "Noto Sans",
+        "Ubuntu",
     ]
     .map(Family::Name);
     let id = database.query(&Query {

@@ -1,9 +1,12 @@
 //! Fail closed on ambiguous document targets and invalid deep links.
+#[path = "support/profile.rs"]
+mod profile;
 use std::process::Command;
 
 #[test]
 fn missing_layer_never_retargets_or_overwrites_the_last_good_document() {
     let dir = tempfile::tempdir().expect("profile");
+    profile::prepare(dir.path());
     let last = dir.path().join("last-document");
     std::fs::write(&last, "previous").expect("remember document");
     for (args, message) in [

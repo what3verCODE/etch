@@ -620,8 +620,7 @@ mod tests {
     use std::sync::Arc;
 
     fn heading() -> (View, Context, Rect, Canvas) {
-        let view =
-            View::build(Arc::new(Snapshot::new(Document::starter())), None).expect("starter");
+        let view = View::build(Arc::new(Snapshot::new(crate::studio())), None).expect("starter");
         let ctx = Context::default();
         ctx.set_fonts(view.fonts.definitions.clone());
         let scene = &view.scenes[0];
@@ -712,7 +711,7 @@ mod tests {
                 "style":{"family":"Missing heading face","weight":700,"size":21,
                 "fill":"#0000FF","fill_opacity":1.0}}]}}))
             .expect("mixed text");
-        let doc = Document::starter()
+        let doc = crate::studio()
             .apply(&[change])
             .expect("formatted")
             .document;

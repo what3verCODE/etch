@@ -7,53 +7,11 @@ use etch_core::{
     transport::MAX_JSON,
 };
 use etch_exchange::{penpot, portable, svg};
-use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fmt::Write as _, fs, io::Cursor};
+use std::{fs, io::Cursor};
 
-pub(super) type Fonts = BTreeMap<String, Bytes>;
-type Failure = (StatusCode, String);
+pub(super) type Failure = (StatusCode, String);
 
-/// Идентификаторы зависят от содержимого. Клиент не может указать путь чтения.
-pub(super) fn fonts(profile: &std::path::Path) -> Result<Fonts, String> {
-    let mut result = Fonts::new();
-    for entry in fs::read_dir(profile.join("fonts")).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        if !entry.file_type().map_err(|e| e.to_string())?.is_file() {
-            continue;
-        }
-        let path = entry.path();
-        if !path.extension().is_some_and(|ext| {
-            ["ttf", "otf", "ttc"]
-                .iter()
-                .any(|e| ext.eq_ignore_ascii_case(e))
-        }) {
-            continue;
-        }
-        let data = fs::read(path).map_err(|e| e.to_string())?;
-        let mut id = String::with_capacity(64);
-        for byte in Sha256::digest(&data) {
-            write!(id, "{byte:02x}").map_err(|e| e.to_string())?;
-        }
-        result.insert(id, data.into());
-    }
-    if result.is_empty() {
-        return Err("Нет шрифтов в профиле сервиса".into());
-    }
-    Ok(result)
-}
-
-pub(super) async fn list(State(service): State<Service>) -> axum::Json<Vec<String>> {
-    axum::Json(service.fonts.keys().cloned().collect())
-}
-
-pub(super) async fn font(
-    State(service): State<Service>,
-    Path(id): Path<String>,
-) -> Result<Bytes, StatusCode> {
-    service.fonts.get(&id).cloned().ok_or(StatusCode::NOT_FOUND)
-}
-
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, Failure> {
     tokio::task::spawn_blocking(work)

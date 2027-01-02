@@ -23,7 +23,7 @@ pub fn attributes(
     };
     write!(
         svg,
-        r#" font-style="{slant}" text-decoration="{}" font-size="{}" font-weight="{}" letter-spacing="{}" font-family="{family}Segoe UI, Arial, Helvetica, DejaVu Sans, sans-serif""#,
+        r#" font-style="{slant}" text-decoration="{}" font-size="{}" font-weight="{}" letter-spacing="{}" font-family="{family}Segoe UI, Arial, Helvetica, DejaVu Sans, Liberation Sans, Noto Sans, Ubuntu, sans-serif""#,
         decoration(underline),
         style.size,
         style.weight,

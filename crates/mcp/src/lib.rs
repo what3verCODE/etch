@@ -169,7 +169,7 @@ fn dispatch(session: &mut Session, phase: &mut Phase, request: &Value) -> Option
         }
         "ping" => json!({}),
         _ if *phase != Phase::Ready => return Some(error(id, -32002, "Initialize Etch first")),
-        "tools/list" => json!({"tools":tools::catalog()}),
+        "tools/list" => json!({"tools":tools::catalog(session.client.service().is_some())}),
         "tools/call" => {
             let Some(name) = params["name"].as_str() else {
                 return Some(error(id, -32602, "Missing tool name"));

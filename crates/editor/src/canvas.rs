@@ -478,7 +478,7 @@ mod tests {
 
     #[test]
     fn snapping_keeps_fractional_guide_positions_and_can_be_bypassed() {
-        let doc = Document::starter();
+        let doc = crate::studio();
         let scene = Scene::new(&doc.pages[1]);
         let guide = Guide {
             id: "g".into(),
@@ -519,7 +519,7 @@ mod tests {
 
     #[test]
     fn dragging_in_a_turned_board_follows_the_pointer_instead_of_the_local_axes() {
-        let doc = etch_core::document::Document::starter();
+        let doc = crate::studio();
         let data =
             serde_json::json!([{"op":"set","id":"board","fields":{"transform":{"rotation":90}}}]);
         let ops = serde_json::from_value::<Vec<Operation>>(data).expect("angle");
@@ -766,7 +766,7 @@ mod tests {
 
     #[test]
     fn drag_is_a_local_preview_until_release_and_escape_discards_it() {
-        let doc = Document::starter();
+        let doc = crate::studio();
         let scene = Scene::new(&doc.pages[1]);
         let mut canvas = Canvas::default();
         canvas.camera.zoom = 0.75;

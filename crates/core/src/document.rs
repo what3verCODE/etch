@@ -595,6 +595,11 @@ pub struct ArchivedComponent {
 }
 
 impl Document {
+    #[cfg(test)]
+    pub(crate) fn starter() -> Self {
+        serde_json::from_str(include_str!("../tests/fixtures/studio.json")).expect("studio fixture")
+    }
+
     #[must_use]
     pub fn new(id: &str, name: &str, pages: Vec<Page>) -> Self {
         Self {

@@ -8,12 +8,51 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-static FONTS: OnceLock<Arc<Database>> = OnceLock::new();
+struct Catalog {
+    db: Arc<Database>,
+    families: HashSet<String>,
+}
+
+impl Catalog {
+    fn new(db: Database) -> Self {
+        let families = db
+            .faces()
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+            .collect();
+        Self {
+            db: Arc::new(db),
+            families,
+        }
+    }
+}
+
+static FONTS: OnceLock<std::sync::RwLock<Catalog>> = OnceLock::new();
+
+fn catalog() -> &'static std::sync::RwLock<Catalog> {
+    FONTS.get_or_init(|| std::sync::RwLock::new(Catalog::new(system())))
+}
+
+fn bundled(db: &mut Database) {
+    for data in [
+        epaint_default_fonts::UBUNTU_LIGHT,
+        epaint_default_fonts::HACK_REGULAR,
+    ] {
+        db.load_font_data(data.to_vec());
+    }
+}
 
 fn system() -> Database {
     let mut db = Database::new();
+    #[cfg(not(target_arch = "wasm32"))]
     db.load_system_fonts();
+    bundled(&mut db);
     db
+}
+
+fn initialize(db: Database) -> Result<(), String> {
+    FONTS
+        .set(std::sync::RwLock::new(Catalog::new(db)))
+        .map_err(|_| "typefaces already in use".into())
 }
 
 /// Register extra local typefaces before opening the first window or MCP session.
@@ -41,32 +80,80 @@ pub fn load_profile(profile: &Path) -> Result<(), String> {
                 .map_err(|e| format!("cannot load typeface: {e}"))?;
         }
     }
-    FONTS
-        .set(Arc::new(db))
-        .map_err(|_| "typefaces already in use".into())
+    initialize(db)
 }
 
-/// Устанавливает полученные от сервиса шрифты до первого построения сцены.
+#[derive(serde::Serialize)]
+pub struct Typeface {
+    family: String,
+    weight: u16,
+    italic: bool,
+}
+
+/// Проверяет файл до сохранения на сервере и до разбора таблицы коллекции.
+///
+/// # Errors
+/// Отклоняет неподдерживаемые форматы и повреждённые или чрезмерно большие коллекции.
+pub fn validate(data: &[u8]) -> Result<Vec<Typeface>, String> {
+    let count = ttf_parser::fonts_in_collection(data).unwrap_or(1);
+    if !(1..=64).contains(&count) || !(0..count).all(|i| ttf_parser::Face::parse(data, i).is_ok()) {
+        return Err("Ожидается шрифт TTF, OTF или TTC (до 64 начертаний)".into());
+    }
+    let mut db = Database::new();
+    db.load_font_data(data.to_vec());
+    if db.len() != count as usize {
+        return Err("Не удалось прочитать названия начертаний".into());
+    }
+    Ok(db
+        .faces()
+        .map(|face| Typeface {
+            family: face.families[0].0.clone(),
+            weight: face.weight.0,
+            italic: face.style != fontdb::Style::Normal,
+        })
+        .collect())
+}
+
+/// Сервер добавляет уже проверенный файл без изменения текущих снимков рендера.
+pub fn register(data: Vec<u8>) {
+    let mut fonts = catalog()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if fonts.db.faces().any(|face| {
+        matches!(&face.source,
+        fontdb::Source::Binary(bytes) if bytes.as_ref().as_ref() == data)
+    }) {
+        return;
+    }
+    let mut db = (*fonts.db).clone();
+    db.load_font_data(data);
+    *fonts = Catalog::new(db);
+}
+
+/// Общие файлы загружаются первыми, затем локальные и встроенные.
 ///
 /// # Errors
 /// Отклоняет повторную инициализацию или повреждённые шрифты.
 pub fn install(files: Vec<Vec<u8>>) -> Result<(), String> {
     let mut db = Database::new();
     for file in files {
-        let before = db.len();
+        validate(&file)?;
         db.load_font_data(file);
-        if db.len() == before {
-            return Err("Не удалось прочитать шрифт проекта".into());
-        }
     }
-    FONTS
-        .set(Arc::new(db))
-        .map_err(|_| "typefaces already in use".into())
+    #[cfg(not(target_arch = "wasm32"))]
+    db.load_system_fonts();
+    bundled(&mut db);
+    initialize(db)
 }
 
 #[must_use]
-pub fn database() -> &'static Arc<Database> {
-    FONTS.get_or_init(|| Arc::new(system()))
+pub fn database() -> Arc<Database> {
+    Arc::clone(
+        &catalog()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .db,
+    )
 }
 
 /// Для недостающего глифа Penpot сначала использует Noto Sans. Остальные варианты есть в стеке окна.
@@ -79,6 +166,7 @@ pub fn fallback_family() -> Option<&'static str> {
         "Helvetica",
         "DejaVu Sans",
         "Liberation Sans",
+        "Ubuntu",
     ]
     .into_iter()
     .find(|family| available(family))
@@ -86,13 +174,40 @@ pub fn fallback_family() -> Option<&'static str> {
 
 #[must_use]
 pub fn available(family: &str) -> bool {
-    static FAMILIES: OnceLock<HashSet<&'static str>> = OnceLock::new();
-    FAMILIES
-        .get_or_init(|| {
-            database()
-                .faces()
-                .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str()))
-                .collect()
-        })
+    catalog()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .families
         .contains(family)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn built_in_fonts_cover_cyrillic_without_system_or_project_files() {
+        let mut db = Database::new();
+        bundled(&mut db);
+        for family in ["Ubuntu", "Hack"] {
+            let face = db
+                .faces()
+                .find(|f| f.families.iter().any(|(name, _)| name == family))
+                .expect("bundled family");
+            assert_eq!(
+                db.with_face_data(face.id, |bytes, i| {
+                    let font = ttf_parser::Face::parse(bytes, i).expect("valid font");
+                    "Привет".chars().all(|c| font.glyph_index(c).is_some())
+                }),
+                Some(true)
+            );
+        }
+    }
+
+    #[test]
+    fn upload_rejects_malformed_files_and_unbounded_collections() {
+        assert!(validate(b"not a font").is_err());
+        assert!(validate(b"ttcf\0\x01\0\0\xff\xff\xff\xff").is_err());
+        validate(epaint_default_fonts::UBUNTU_LIGHT).expect("valid font");
+    }
 }

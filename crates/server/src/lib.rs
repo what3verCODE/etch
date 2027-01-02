@@ -685,6 +685,12 @@ fn message(author: &Identity, text: &str) -> Result<Comment, String> {
 }
 
 #[cfg(test)]
+fn studio() -> etch_core::document::Document {
+    serde_json::from_str(include_str!("../../core/tests/fixtures/studio.json"))
+        .expect("studio fixture")
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use etch_core::{

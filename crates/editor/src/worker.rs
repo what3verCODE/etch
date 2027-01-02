@@ -2155,7 +2155,7 @@ mod tests {
         }
 
         fn show(window: &mut Window, id: &str, fresh: bool, delete_sample: bool) {
-            let mut doc = super::Document::starter();
+            let mut doc = crate::studio();
             doc.id = id.into();
             if delete_sample {
                 doc.pages.retain(|page| page.id != "sample");
@@ -17035,7 +17035,7 @@ mod tests {
                 commands: Arc::new(sender),
                 events,
             };
-            let state = Arc::new(Snapshot::new(Document::starter()));
+            let state = Arc::new(Snapshot::new(crate::studio()));
             let view = Arc::new(View::build(state, None).expect("system fonts"));
             ctx.set_fonts(view.fonts.definitions.clone());
             let editor = Editor::new(worker, view, &ctx, Actor::Designer);
@@ -19713,7 +19713,7 @@ mod tests {
         }
 
         /// Подбирает установленный курсив из системных семейств, используемых в Etch.
-        fn installed_italic() -> (&'static str, fontdb::ID) {
+        fn installed_italic() -> (String, fontdb::ID) {
             let db = etch_exchange::fonts::database();
             [
                 "Arial",
@@ -19737,7 +19737,7 @@ mod tests {
                 })?;
                 let face = db.face(id)?;
                 (face.style != fontdb::Style::Normal && face.weight == fontdb::Weight::NORMAL)
-                    .then_some((family, id))
+                    .then(|| (family.to_owned(), id))
             })
             .expect("installed italic font")
         }
@@ -19853,7 +19853,7 @@ mod tests {
                 if fragment {
                     let bold = etch_exchange::fonts::database()
                         .query(&fontdb::Query {
-                            families: &[fontdb::Family::Name(family)],
+                            families: &[fontdb::Family::Name(&family)],
                             weight: fontdb::Weight::BOLD,
                             ..fontdb::Query::default()
                         })
@@ -20678,19 +20678,20 @@ mod tests {
         }
 
         /// Выбирает доступное семейство из списка по неполному имени с изменённым регистром.
-        fn search_font(window: &mut Window) -> &'static str {
+        fn search_font(window: &mut Window) -> String {
             let family = etch_exchange::fonts::database()
                 .faces()
                 .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str()))
                 .find(|name| {
                     name.len() > 5 && name.chars().all(|c| c.is_ascii_alphabetic() || c == ' ')
                 })
-                .expect("installed family");
+                .expect("installed family")
+                .to_owned();
             window.draw(vec![]);
             window.button("Найти шрифт");
             window.draw(vec![eframe::egui::Event::Text(family.to_uppercase())]);
             window.draw(vec![]);
-            window.button(family);
+            window.button(&family);
             family
         }
 
@@ -20721,9 +20722,9 @@ mod tests {
                 window.button("Шрифт");
                 window.draw(vec![]);
                 window.button("Найти шрифт");
-                window.draw(vec![eframe::egui::Event::Text(family.to_owned())]);
+                window.draw(vec![eframe::egui::Event::Text(family.clone())]);
                 window.draw(vec![]);
-                window.button(family);
+                window.button(&family);
                 if fragment {
                     window.press(Key::Escape);
                 }
@@ -20735,7 +20736,7 @@ mod tests {
                 let base = layer.text_style().expect("text");
                 assert_eq!(
                     base.family,
-                    if fragment { "Archive Family" } else { family }
+                    if fragment { "Archive Family" } else { &family }
                 );
                 let [run] = ranges(&window) else {
                     panic!("one price")
@@ -20764,7 +20765,7 @@ mod tests {
                 panic!("one range")
             };
             assert_eq!((run.start, run.end), (5, 7));
-            assert_eq!(run.style.family.as_deref(), Some(family));
+            assert_eq!(run.style.family.as_deref(), Some(family.as_str()));
             let base = |window: &Window| {
                 window.editor.view.scenes[0]
                     .get("headline")
@@ -23179,7 +23180,7 @@ mod tests {
             {"op":"set","id":"a","fields":{"x":-40,"width":200,"height":120,"fill":"#4A2D18"}}]);
         let ops =
             serde_json::from_value::<Vec<etch_core::edit::Operation>>(data).expect("transform");
-        let applied = Document::starter().apply(&ops).expect("rotate");
+        let applied = crate::studio().apply(&ops).expect("rotate");
         let scene = Scene::new(&applied.document.pages[1]);
         let item = scene.get("a").expect("child");
         let frame = scene.get("board").expect("parent");
@@ -23225,7 +23226,7 @@ mod tests {
         ]);
         let ops =
             serde_json::from_value::<Vec<etch_core::edit::Operation>>(data).expect("interactions");
-        let applied = Document::starter().apply(&ops).expect("nested flow");
+        let applied = crate::studio().apply(&ops).expect("nested flow");
         let state = Arc::new(Snapshot::new(applied.document));
         window.editor.view = Arc::new(View::build(state, None).expect("snapshot"));
         window.click(1571., 23.);
@@ -23534,7 +23535,7 @@ mod tests {
         ]);
         let ops =
             serde_json::from_value::<Vec<etch_core::edit::Operation>>(data).expect("interactions");
-        let applied = Document::starter().apply(&ops).expect("valid links");
+        let applied = crate::studio().apply(&ops).expect("valid links");
         let state = Arc::new(Snapshot::new(applied.document));
         window.editor.view = Arc::new(View::build(state, None).expect("view"));
         window.click(1571., 23.);
@@ -26836,7 +26837,7 @@ mod tests {
         fn open() -> Window {
             let mut window = Window::new();
             window.size = vec2(940., 640.);
-            let mut document = Document::starter();
+            let mut document = crate::studio();
             document.pages.push(components(166));
             show(&mut window, document);
             window.chord(Key::I, Modifiers::ALT);
@@ -27606,7 +27607,7 @@ mod tests {
             window.chord(Key::I, Modifiers::ALT);
             assert!(window.controls.contains_key(SOURCE));
             category(&mut window, "Компоненты");
-            let mut other = Document::starter();
+            let mut other = crate::studio();
             other.id = "new-studio".into();
             show(&mut window, other);
             assert!(!window.controls.contains_key("Очистить поиск ресурсов"));
@@ -27982,7 +27983,7 @@ mod tests {
         #[test]
         fn many_linked_documents_leave_space_for_assets_and_keep_the_last_link_reachable() {
             use etch_core::library::{Mode, sync};
-            let mut document = Document::starter();
+            let mut document = crate::studio();
             for n in 0..18 {
                 let source = Document::new(
                     &format!("pack-{n}"),
@@ -28161,8 +28162,7 @@ mod tests {
         mod placement {
             use super::super::{Action, Command, Write, inspect_frame};
             use super::{
-                Actor, Arc, Bounds, Document, Event, Key, Modifiers, Window, components,
-                no_token_write, show,
+                Actor, Arc, Bounds, Event, Key, Modifiers, Window, components, no_token_write, show,
             };
             use eframe::egui::{self, CursorIcon, Pos2, vec2};
             use etch_core::{
@@ -28177,7 +28177,7 @@ mod tests {
             fn open() -> Window {
                 let mut window = Window::new();
                 window.size = vec2(940., 640.);
-                let mut document = Document::starter();
+                let mut document = crate::studio();
                 let mut source = components(1);
                 let main = Arc::make_mut(&mut source.layers[0]);
                 main.transform.rotation = -17.;
@@ -28536,7 +28536,7 @@ mod tests {
                             .expect("downgrade"),
                         3 => window.draw(vec![egui::Event::PointerGone]),
                         _ => {
-                            let mut next = Document::starter();
+                            let mut next = crate::studio();
                             next.id = "other".into();
                             next.pages.push(components(1));
                             show(&mut window, next);
@@ -28655,7 +28655,7 @@ mod tests {
 
             fn ticket() -> (Window, Pos2, Pos2) {
                 let mut window = Window::new();
-                let mut document = Document::starter();
+                let mut document = crate::studio();
                 let original = serde_json::from_value(json!({
                     "id":"ticket", "name":"Купить билет", "component":{"type":"main","id":"button"},
                     "kind":{"type":"board","children":[]},
@@ -28932,7 +28932,7 @@ mod tests {
     /// Файл переключает источник и возвращает свою тему без редактирования общей палитры.
     #[test]
     fn token_source_picker_keeps_the_local_theme_and_protects_external_tokens() {
-        let mut document = etch_core::document::Document::starter();
+        let mut document = crate::studio();
         let local = document.tokens.as_ref().clone();
         let mut provider = local.clone();
         provider.active = "Коралл".into();

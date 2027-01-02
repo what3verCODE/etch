@@ -130,7 +130,6 @@ impl Shared {
 mod tests {
     use super::*;
     use etch_core::{
-        document::Document,
         edit::Operation,
         protocol::{Action, Actor, ProjectLocation, Reply, Write},
         team::{Access, Management, Member, Scope},
@@ -170,7 +169,7 @@ mod tests {
     fn paused(path: &Path) -> (Shared, mpsc::Receiver<()>, mpsc::Sender<()>) {
         let mut server = Server::open(path, None).expect("start");
         for id in ["large", "hot"] {
-            let mut document = Document::starter();
+            let mut document = crate::studio();
             document.id = id.into();
             let request = Write {
                 document: id.into(),

@@ -205,7 +205,7 @@ mod tests {
         }));
         page.layers.push(Arc::new(main));
         let source = Document::new("foreign", "Brand", vec![page]);
-        let linked = library::sync(&Document::starter(), &source, 7, library::Mode::Link)
+        let linked = library::sync(&crate::studio(), &source, 7, library::Mode::Link)
             .expect("link")
             .document;
         let component = library::linked(&linked)
@@ -266,7 +266,7 @@ mod tests {
 
     #[test]
     fn malformed_files_unknown_versions_and_unexpected_account_information_are_rejected() {
-        let valid = json!({"type":FORMAT,"version":VERSION,"document":Document::starter()});
+        let valid = json!({"type":FORMAT,"version":VERSION,"document":crate::studio()});
         for (field, bad) in [
             ("version", json!(2)),
             ("type", json!("other")),

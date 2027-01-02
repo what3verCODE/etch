@@ -12,9 +12,8 @@ USER 10001:10001
 ENTRYPOINT ["etch-mcp"]
 
 FROM docker.io/library/debian:bookworm-slim AS backend
-RUN apt-get update && apt-get install -y --no-install-recommends fonts-dejavu-core curl && \
-    mkdir -p /data/fonts && cp /usr/share/fonts/truetype/dejavu/DejaVuSans*.ttf /data/fonts/ && \
-    chown -R 10001:10001 /data
+RUN apt-get update && apt-get install -y --no-install-recommends curl && \
+    rm -rf /var/lib/apt/lists/* && install -d -o 10001 -g 10001 /data
 WORKDIR /app
 COPY --from=build /src/target/release/etch-server /usr/local/bin/etch-server
 ENV ETCH_PROFILE=/data

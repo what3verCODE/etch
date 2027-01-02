@@ -1,5 +1,6 @@
 //! Граница браузерного прототипа. Роль определяет сервер по ключу подключения.
 mod files;
+mod fonts;
 use crate::team::digest;
 use axum::{
     Router,
@@ -25,7 +26,7 @@ struct Service {
     profile: std::path::PathBuf,
     verifier: [u8; 32],
     agent: [u8; 32],
-    fonts: Arc<files::Fonts>,
+    fonts: Arc<fonts::Shared>,
 }
 
 impl Service {
@@ -64,8 +65,9 @@ pub fn serve_web(profile: &Path, database: &str, token: &str, agent: &str) -> Re
         profile: profile.to_owned(),
         verifier: digest(token),
         agent: digest(agent),
-        fonts: Arc::new(files::fonts(profile)?),
+        fonts: Arc::new(fonts::load(profile)?),
     };
+    state.fonts.install()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -86,8 +88,13 @@ pub fn serve_web(profile: &Path, database: &str, token: &str, agent: &str) -> Re
 
 fn router(service: Service) -> Router {
     Router::new()
-        .route("/api/fonts", post(files::list))
-        .route("/api/fonts/{id}", post(files::font))
+        .route("/api/fonts", post(fonts::list))
+        .route("/api/fonts/catalog", post(fonts::catalog))
+        .route(
+            "/api/fonts/upload",
+            post(fonts::upload).layer(DefaultBodyLimit::max(fonts::MAX_FILE)),
+        )
+        .route("/api/fonts/{id}", post(fonts::download))
         .route("/api/import/{kind}", post(files::import))
         .route("/api/export", post(files::export))
         .layer(DefaultBodyLimit::max(MAX_JSON as usize))
@@ -223,8 +230,34 @@ mod tests {
             let server = runtime.spawn(async move { axum::serve(listener, router(state)).await });
             let wrong = Remote::new(&url, new_id()).expect("url");
             assert!(wrong.post("fonts", &[]).is_err());
+            assert!(
+                wrong
+                    .post("fonts/upload", epaint_default_fonts::HACK_REGULAR)
+                    .is_err()
+            );
             assert!(Client::remote(wrong).is_err());
-            let mut mcp = Client::remote(Remote::new(&url, agent).expect("url")).expect("MCP");
+            let designer = Remote::new(&url, token.clone()).expect("url");
+            let agent = Remote::new(&url, agent).expect("url");
+            let font = epaint_default_fonts::HACK_REGULAR;
+            assert_eq!(designer.post("fonts", &[]).expect("empty"), b"[]");
+            assert!(designer.post("fonts/upload", b"invalid").is_err());
+            assert!(!profile.join("fonts").exists());
+            let id =
+                String::from_utf8(agent.post("fonts/upload", font).expect("upload")).expect("id");
+            assert_eq!(
+                designer.post("fonts/upload", font).expect("duplicate"),
+                id.as_bytes()
+            );
+            assert_eq!(agent.post(&format!("fonts/{id}"), &[]).expect("read"), font);
+            assert_eq!(
+                designer.post("fonts", &[]).expect("list"),
+                format!(r#"["{id}"]"#).as_bytes()
+            );
+            let catalog: serde_json::Value =
+                serde_json::from_slice(&agent.post("fonts/catalog", &[]).expect("catalog"))
+                    .expect("json");
+            assert_eq!(catalog[&id][0]["family"], "Hack");
+            let mut mcp = Client::remote(agent).expect("MCP");
             assert_eq!(mcp.identity().expect("role").role, Actor::Agent);
             exercise(&url, token, profile);
             drop(mcp);
@@ -238,12 +271,19 @@ mod tests {
         let mut browser = Client::remote(service.clone()).expect("authenticated websocket");
         assert!(browser.request(Request::Manage(Management::List)).is_err());
         let mut observer = crate::connect(profile.to_owned(), Actor::Viewer).expect("observer");
-        let mut view = observer.read("studio").expect("starter");
+        assert_eq!(browser.list().expect("fresh catalog").len(), 0);
         let write = |action| Write {
             document: "studio".into(),
             key: new_id(),
             action,
         };
+        browser
+            .write(write(Action::Create {
+                document: crate::studio(),
+                project: None,
+            }))
+            .expect("create first document");
+        let mut view = observer.read("studio").expect("starter");
         let moved = browser
             .write(write(Action::Edit {
                 base: view.revision,

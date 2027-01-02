@@ -126,7 +126,7 @@ mod tests {
     #[test]
     fn failed_batches_identify_the_bad_layer_and_release_the_destination() {
         use super::super::Size;
-        let mut document = Document::starter();
+        let mut document = crate::studio();
         Arc::make_mut(&mut document.pages[0].layers[1])
             .bounds
             .height = 9_000.;
@@ -166,7 +166,7 @@ mod tests {
 
     #[test]
     fn the_board_picker_follows_page_order_and_only_narrows_for_visible_top_level_boards() {
-        let mut document = Document::starter();
+        let mut document = crate::studio();
         let page = &mut document.pages[0];
         assert_eq!(board_ids(page, &[]), ["listing", "event"]);
         assert_eq!(

@@ -1091,7 +1091,7 @@ mod tests {
 
     #[test]
     fn paint_boundaries_do_not_turn_parts_of_words_into_capitals() {
-        let doc = Document::starter()
+        let doc = crate::studio()
             .apply(&[serde_json::from_value(serde_json::json!({
                 "op":"set","id":"print-a",
                 "fields":{"text":"снова мы","width":200,"height":120,"size":22,
@@ -1669,7 +1669,7 @@ mod tests {
 
     #[test]
     fn invalid_sizes_and_quality_fail_without_creating_a_destination() {
-        let doc = Document::starter();
+        let doc = crate::studio();
         let dir = tempfile::tempdir().expect("directory");
         let mut export = Export {
             page: "sample",
@@ -1812,7 +1812,7 @@ mod tests {
     #[test]
     fn pdf_embeds_text_and_the_original_raster_on_a_sized_vector_page() {
         use etch_core::media::{Fit, Raster};
-        let mut doc = Document::starter();
+        let mut doc = crate::studio();
         let mut image = tiny_skia::Pixmap::new(4, 3).expect("image");
         image.fill(tiny_skia::Color::from_rgba8(241, 150, 85, 255));
         let raster = Raster::from_bytes(&image.encode_png().expect("png")).expect("image");
@@ -1899,7 +1899,7 @@ mod tests {
 
     #[test]
     fn selected_layers_share_one_scaled_viewbox_in_paint_order_without_their_board() {
-        let doc = Document::starter();
+        let doc = crate::studio();
         let layers = ["b".to_owned(), "a".to_owned()];
         let mut export = Export {
             page: "sample",
@@ -1963,7 +1963,7 @@ mod tests {
 
     #[test]
     fn horizontal_strokes_are_selectable_and_can_be_exported_on_their_own() {
-        let doc = Document::starter();
+        let doc = crate::studio();
         let data = serde_json::json!({"op":"insert","parent":"board","layer":{
             "id":"rule","name":"Line","kind":{"type":"path","path":{"d":"M0 0L100 0","view_box":{"x":0,"y":-0.005,"width":100,"height":0.01}}},
             "bounds":{"x":20,"y":34.995,"width":100,"height":0.01},"fill":"#FFFFFF","fill_opacity":0,
@@ -1992,7 +1992,7 @@ mod tests {
     fn saves_a_scaled_region_without_replacing_an_existing_file() {
         let dir = tempfile::tempdir().expect("directory");
         let path = dir.path().join("card.png");
-        let doc = Document::starter();
+        let doc = crate::studio();
         let mut region = Region {
             document: doc.id.clone(),
             page: "sample".into(),

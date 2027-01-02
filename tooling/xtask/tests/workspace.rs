@@ -124,6 +124,7 @@ fn production_dependencies_stay_in_their_process() {
                 "{package} depends on {name}"
             );
             if !matches!(package, "etch" | "etch-server") {
+                assert_ne!(name, "etch-server", "{package} embeds the backend");
                 assert!(!is_storage(name), "{package} depends on {name}");
             }
             if package != "etch" && !renders(package) {

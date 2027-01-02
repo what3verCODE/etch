@@ -1,4 +1,6 @@
 //! A team host and guest profiles are separate processes, including on one machine.
+#[path = "support/profile.rs"]
+mod profile;
 use etch_core::{
     edit::{Operation, Properties},
     protocol::{Action, Actor, Write},
@@ -27,6 +29,11 @@ fn etch(home: &Path) -> Command {
 }
 
 impl Host {
+    fn new(home: PathBuf) -> Self {
+        profile::prepare(&home);
+        Self::start(home, 0)
+    }
+
     fn start(home: PathBuf, port: u16) -> Self {
         let mut child = etch(&home)
             .args(["host", "--port", &port.to_string()])
@@ -104,7 +111,7 @@ fn parallel_auto_start_replaces_a_stale_endpoint_and_preserves_both_writers() {
     };
     let dir = tempfile::tempdir().expect("profile");
     let profile = dir.path();
-    let host = Host::start(profile.to_owned(), 0);
+    let host = Host::new(profile.to_owned());
     host.team(&["init", "Studio"]);
     drop(host);
     let path = profile.join("service.json");
@@ -160,7 +167,7 @@ fn parallel_auto_start_replaces_a_stale_endpoint_and_preserves_both_writers() {
 fn an_incompatible_running_server_is_not_replaced_and_a_failed_launch_reports_its_exit() {
     use std::fs;
     let dir = tempfile::tempdir().expect("profile");
-    let host = Host::start(dir.path().join("live"), 0);
+    let host = Host::new(dir.path().join("live"));
     let path = host.home.join("service.json");
     let original = fs::read(&path).expect("endpoint");
     let mut old: Value = serde_json::from_slice(&original).expect("description");
@@ -207,7 +214,7 @@ fn a_project_move_reaches_an_idle_client_without_changing_the_document_or_its_ve
     use std::sync::Arc;
 
     let dir = tempfile::tempdir().expect("profile");
-    let host = Host::start(dir.path().join("host"), 0);
+    let host = Host::new(dir.path().join("host"));
     host.team(&["init", "Studio"]);
     host.team(&["project", "design", "Витрина"]);
     host.team(&["project", "archive", "Архив"]);
@@ -322,7 +329,7 @@ fn presence_is_local_to_a_project_page_and_uses_the_connected_identity() {
 
     let dir = tempfile::tempdir().expect("profile");
     let path = dir.path();
-    let host = Host::start(path.join("host"), 0);
+    let host = Host::new(path.join("host"));
     host.team(&["init", "Studio"]);
     host.team(&["project", "design", "Design"]);
     host.team(&["move", "studio", "design"]);
@@ -386,7 +393,7 @@ fn cursor_packets_bound_large_selections_and_a_restarted_host_requires_a_fresh_r
     use std::sync::Arc;
 
     let dir = tempfile::tempdir().expect("profile");
-    let host = Host::start(dir.path().join("host"), 0);
+    let host = Host::new(dir.path().join("host"));
     host.team(&["init", "Studio"]);
     host.team(&["project", "design", "Design"]);
     let mut owner = etch_server::connect(host.home.clone(), Actor::Designer).expect("owner");
@@ -458,7 +465,7 @@ fn cursor_packets_bound_large_selections_and_a_restarted_host_requires_a_fresh_r
 fn an_empty_project_omits_drafts_and_sees_only_its_own_newly_assigned_documents() {
     use etch_core::protocol::ProjectLocation;
     let dir = tempfile::tempdir().expect("profile");
-    let host = Host::start(dir.path().join("host"), 0);
+    let host = Host::new(dir.path().join("host"));
     host.team(&["init", "Studio"]);
     let file = dir.path().join("draft.etchinvite");
     let denied = etch(&host.home)
@@ -505,7 +512,7 @@ fn a_project_title_is_shared_with_its_members_but_not_with_single_document_guest
 
     let dir = tempfile::tempdir().expect("profile");
     let path = dir.path();
-    let host = Host::start(path.join("host"), 0);
+    let host = Host::new(path.join("host"));
     host.team(&["init", "Studio"]);
     host.team(&["project", "design", "Дизайн"]);
     host.team(&["project", "archive", "Закрытые макеты"]);
@@ -603,7 +610,7 @@ fn a_delayed_team_confirmation_cannot_revoke_a_new_direct_grant_or_change_a_newe
     use std::sync::Arc;
     let dir = tempfile::tempdir().expect("fixture");
     let path = dir.path();
-    let host = Host::start(path.join("host"), 0);
+    let host = Host::new(path.join("host"));
     host.team(&["init", "Studio"]);
     host.team(&["project", "design", "Design"]);
     host.team(&["project", "archive", "Archive"]);
@@ -671,7 +678,7 @@ fn guarded_invitations_leave_no_file_or_grant_when_the_project_list_changed() {
 
     let dir = tempfile::tempdir().expect("fixture");
     let path = dir.path();
-    let host = Host::start(path.join("host"), 0);
+    let host = Host::new(path.join("host"));
     host.team(&["init", "Studio"]);
     host.team(&["project", "design", "Design"]);
     host.team(&["move", "studio", "design"]);
@@ -720,7 +727,7 @@ fn guarded_invitations_leave_no_file_or_grant_when_the_project_list_changed() {
 fn competing_members_keep_one_revision_and_retry_only_the_losing_edit_after_restart() {
     let dir = tempfile::tempdir().expect("profile");
     let home = dir.path().join("host");
-    let host = Host::start(home.clone(), 0);
+    let host = Host::new(home.clone());
     host.team(&["init", "Studio"]);
     host.team(&["project", "design", "Design"]);
     host.team(&["move", "studio", "design"]);
@@ -781,7 +788,7 @@ fn competing_members_keep_one_revision_and_retry_only_the_losing_edit_after_rest
 fn active_guests_recheck_permissions_and_do_not_share_retry_keys_between_members() {
     let dir = tempfile::tempdir().expect("fixture");
     let path = dir.path();
-    let host = Host::start(path.join("host"), 0);
+    let host = Host::new(path.join("host"));
     host.team(&["init", "Studio"]);
     host.team(&["project", "design", "Design"]);
     host.team(&["project", "other", "Archive"]);
@@ -862,7 +869,7 @@ fn shared_document_links_never_expose_the_rest_of_a_project_or_administration() 
     };
     let dir = tempfile::tempdir().expect("profile");
     let path = dir.path();
-    let host = Host::start(path.join("host"), 0);
+    let host = Host::new(path.join("host"));
     host.team(&["init", "Studio"]);
     host.team(&["project", "design", "Design"]);
     host.team(&["project", "other", "Archive"]);
@@ -950,7 +957,7 @@ fn discussion_edits_distinguish_same_named_guests_and_follow_role_changes_and_re
     use etch_core::protocol::Anchor;
     let dir = tempfile::tempdir().expect("profile");
     let path = dir.path();
-    let host = Host::start(path.join("host"), 0);
+    let host = Host::new(path.join("host"));
     host.team(&["init", "Studio"]);
     host.team(&["project", "design", "Design"]);
     host.team(&["move", "studio", "design"]);
@@ -1034,7 +1041,7 @@ fn discussion_edits_distinguish_same_named_guests_and_follow_role_changes_and_re
 fn live_backup_restores_media_history_comments_and_members_to_a_clean_installation() {
     let dir = tempfile::tempdir().expect("profile");
     let path = dir.path();
-    let host = Host::start(path.join("host"), 0);
+    let host = Host::new(path.join("host"));
     host.team(&["init", "Studio"]);
     host.team(&["project", "design", "Design"]);
     host.team(&["move", "studio", "design"]);
@@ -1191,7 +1198,7 @@ fn populate(client: &mut etch_client::Client) -> (Write, etch_core::protocol::Re
 fn presentation_invitation_disallows_export_mcp_inspection_and_version_reads() {
     let dir = tempfile::tempdir().expect("fixture");
     let path = dir.path();
-    let host = Host::start(path.join("host"), 0);
+    let host = Host::new(path.join("host"));
     host.team(&["init", "Studio"]);
     host.team(&["project", "design", "Design"]);
     host.team(&["move", "studio", "design"]);
@@ -1279,7 +1286,7 @@ fn link_library(target: &str, source: &str, revision: u64) -> Write {
 fn libraries_require_both_permissions_but_disconnect_works_after_access_is_lost() {
     let dir = tempfile::tempdir().expect("fixture");
     let path = dir.path();
-    let host = Host::start(path.join("host"), 0);
+    let host = Host::new(path.join("host"));
     host.team(&["init", "Studio"]);
     host.team(&["project", "design", "Design"]);
     host.team(&["project", "private", "Private"]);
@@ -1335,7 +1342,7 @@ fn libraries_require_both_permissions_but_disconnect_works_after_access_is_lost(
 fn import_assigns_the_destination_project_atomically_and_guests_cannot_change_it() {
     let dir = tempfile::tempdir().expect("profile");
     let path = dir.path();
-    let host = Host::start(path.join("host"), 0);
+    let host = Host::new(path.join("host"));
     host.team(&["init", "Studio"]);
     host.team(&["project", "design", "Design"]);
     host.team(&["project", "other", "Archive"]);

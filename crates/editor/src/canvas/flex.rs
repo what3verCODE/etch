@@ -91,7 +91,7 @@ impl FlexDrop {
 #[cfg(test)]
 mod tests {
     use super::FlexDrop;
-    use etch_core::{document::Document, edit::Operation, scene::Scene};
+    use etch_core::{edit::Operation, scene::Scene};
     use serde_json::json;
 
     /// Сторона середины, ближайшая строка и пропущенные дети определяют индекс в дереве.
@@ -114,7 +114,7 @@ mod tests {
             }}));
         }
         let setup: Vec<Operation> = serde_json::from_value(json!(operations)).expect("fixture");
-        let doc = Document::starter().apply(&setup).expect("setup").document;
+        let doc = crate::studio().apply(&setup).expect("setup").document;
         let scene = Scene::for_document(&doc, &doc.pages[1]).expect("layout");
         let board = scene.get("board").expect("board");
         for (x, y, index) in [

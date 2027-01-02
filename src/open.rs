@@ -108,10 +108,10 @@ impl Open {
         } else if let Some(id) = requested {
             Some(id)
         } else {
-            let saved = etch_desktop::last_document(&last).unwrap_or_else(|| "studio".to_owned());
+            let saved = etch_desktop::last_document(&last);
             documents
                 .iter()
-                .find(|d| d.id == saved)
+                .find(|d| Some(&d.id) == saved.as_ref())
                 .or_else(|| documents.first())
                 .map(|doc| doc.id.clone())
         };

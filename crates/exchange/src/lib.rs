@@ -12,3 +12,9 @@ pub use render::{
 pub mod penpot;
 pub mod portable;
 pub mod svg;
+
+#[cfg(test)]
+fn studio() -> etch_core::document::Document {
+    serde_json::from_str(include_str!("../../core/tests/fixtures/studio.json"))
+        .expect("studio fixture")
+}

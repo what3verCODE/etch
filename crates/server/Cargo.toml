@@ -24,3 +24,6 @@ etch-client.workspace = true
 etch-exchange.workspace = true
 axum.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net"] }
+
+[dev-dependencies]
+epaint_default_fonts.workspace = true

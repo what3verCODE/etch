@@ -438,7 +438,7 @@ mod tests {
 
     #[test]
     fn separate_originals_combine_without_replacing_layers_or_losing_property_order() {
-        let doc = Document::starter();
+        let doc = crate::studio();
         let page = doc.pages.iter().find(|p| p.id == "sample").expect("sample");
         let scene = Scene::for_document(&doc, page).expect("scene");
         let items = ["a", "b"].map(|id| scene.get(id).expect("layer"));

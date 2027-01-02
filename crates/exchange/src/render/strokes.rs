@@ -879,7 +879,7 @@ mod tests {
     #[test]
     fn legacy_text_frame_strokes_and_stacked_strokes_on_rasters_keep_their_own_clip_geometry() {
         use etch_core::media::{Fit, Raster};
-        let mut doc=Document::starter().apply(&[serde_json::from_value(serde_json::json!({
+        let mut doc=crate::studio().apply(&[serde_json::from_value(serde_json::json!({
             "op":"set","id":"print-a","fields":{"width":42,"height":12,"stroke":{"color":"#00FF00","width":15,"alignment":"inner"}}
         })).expect("set text frame")]).expect("legacy frame").document;
         let mut image = tiny_skia::Pixmap::new(4, 3).expect("image");

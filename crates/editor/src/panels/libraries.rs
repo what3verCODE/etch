@@ -162,7 +162,7 @@ mod tests {
 
     #[test]
     fn catalog_offers_link_then_only_newer_revisions_of_another_document() {
-        let local = Document::starter();
+        let local = crate::studio();
         let mut main = Layer::new(
             "card",
             "Card",

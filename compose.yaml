@@ -20,6 +20,7 @@ services:
     container_name: etch_backend
     build:
       context: .
+      dockerfile: crates/server/Dockerfile
       target: backend
     depends_on:
       postgresql:
@@ -56,6 +57,7 @@ services:
     profiles: [tools]
     build:
       context: .
+      dockerfile: crates/server/Dockerfile
       target: mcp
     stdin_open: true
     environment:
