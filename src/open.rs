@@ -2,14 +2,40 @@ use etch_core::{
     document::Document,
     protocol::{Action, Actor, ThreadLink, Write},
 };
-use etch_desktop::{Focus, Measurement};
+use etch_desktop::{Focus, Measurement, WorkspaceLink};
 use std::{fs, path::PathBuf};
+
+pub enum Link {
+    Thread(ThreadLink),
+    Workspace(WorkspaceLink),
+}
+
+impl std::str::FromStr for Link {
+    type Err = String;
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        // У документа может быть корректный ID «thread». Тип определяет только структура конца пути.
+        if raw.rsplit('/').nth(1) == Some("thread") {
+            raw.parse().map(Self::Thread)
+        } else {
+            raw.parse().map(Self::Workspace)
+        }
+    }
+}
+
+impl Link {
+    fn document(&self) -> &str {
+        match self {
+            Self::Thread(link) => link.document(),
+            Self::Workspace(link) => link.document(),
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Open {
     pub document: Option<String>,
     pub file: Option<PathBuf>,
-    pub thread: Option<ThreadLink>,
+    pub link: Option<Link>,
     pub benchmark: bool,
     pub page: Option<String>,
     pub layer: Option<String>,
@@ -21,7 +47,7 @@ impl Open {
         self.document.is_none()
             && self.file.is_none()
             && self.page.is_none()
-            && self.thread.is_none()
+            && self.link.is_none()
             && self.layer.is_none()
             && !self.benchmark
             && self.measurement.is_none()
@@ -48,7 +74,7 @@ impl Open {
         }
         let Self {
             document: requested,
-            thread,
+            link,
             benchmark,
             page,
             layer,
@@ -56,13 +82,13 @@ impl Open {
             file: _,
         } = self;
         let navigation = matches!(measurement, Some(Measurement::Navigation(_)));
-        if [requested.is_some(), thread.is_some(), benchmark]
+        if [requested.is_some(), link.is_some(), benchmark]
             .into_iter()
             .filter(|v| *v)
             .count()
             > 1
         {
-            return Err("select one of --document ID, --thread LINK or --benchmark".into());
+            return Err("select one of --document ID, a link or --benchmark".into());
         }
         if layer.is_some() && page.is_some() {
             return Err("select one of --page ID or --layer ID".into());
@@ -70,7 +96,7 @@ impl Open {
         if (layer.is_some() || page.is_some()) && requested.is_none() {
             return Err("--page and --layer require --document ID".into());
         }
-        if navigation && (thread.is_some() || (requested.is_some() && layer.is_none())) {
+        if navigation && (link.is_some() || (requested.is_some() && layer.is_none())) {
             return Err("use --measure with --benchmark or --document ID --layer ID".into());
         }
         let last = profile.join("last-document");
@@ -78,7 +104,7 @@ impl Open {
         let identity = client.identity()?;
         let documents = client.list()?;
         if !identity.role.can_inspect()
-            && (layer.is_some() || page.is_some() || thread.is_some() || measurement.is_some())
+            && (layer.is_some() || page.is_some() || link.is_some() || measurement.is_some())
         {
             return Err("forbidden: presentation only".into());
         }
@@ -94,7 +120,7 @@ impl Open {
                 })?;
             }
             Some("benchmark".to_owned())
-        } else if let Some(address) = &thread {
+        } else if let Some(address) = &link {
             Some(address.document().to_owned())
         } else if let Some(id) = requested {
             Some(id)
@@ -106,8 +132,9 @@ impl Open {
                 .or_else(|| documents.first())
                 .map(|doc| doc.id.clone())
         };
-        let focus = match (thread, layer, page) {
-            (Some(link), _, _) => Focus::Thread(link),
+        let focus = match (link, layer, page) {
+            (Some(Link::Thread(address)), _, _) => Focus::Thread(address),
+            (Some(Link::Workspace(address)), _, _) => Focus::Workspace(address),
             (_, Some(id), _) => Focus::Layer(id),
             (_, _, Some(id)) => Focus::Page(id),
             _ if resume => id.take().map_or(Focus::Document, Focus::Resume),

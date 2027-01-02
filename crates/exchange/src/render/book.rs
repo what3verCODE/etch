@@ -72,7 +72,7 @@ impl Export<'_> {
             let mut children = Vec::with_capacity(ids.len());
             for (item, area) in targets {
                 let page = drawing
-                    .svg(area, self.size, &[item])
+                    .svg(area, self.size, &[item], Format::Pdf)
                     .and_then(|svg| append(&mut pdf, &mut next, pages, &svg))
                     .map_err(|why| format!("exporting board {}: {why}", item.layer.id))?;
                 children.push(page);

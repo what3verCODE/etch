@@ -32,7 +32,7 @@ impl Editor {
         let mut edits = vec![visibility(id, true)];
         let mut count = 0;
         let points_here =
-            |action: &Click| matches!(action,Click::Navigate{target,..} if target==id);
+            |action: &Click| matches!(action,Click::Navigate{target:Some(target),..} if target==id);
         for (page, scene) in self.view.state.document.pages.iter().zip(&self.view.scenes) {
             for item in &scene.items {
                 let layer = &item.layer;

@@ -2,46 +2,64 @@
 use super::{Element, Face, Import, InlineStyle, Space, Style, XML, paint};
 use etch_core::text::TextRange;
 
+#[derive(Clone, Default)]
+struct Span<'a> {
+    style: InlineStyle,
+    gradient: Option<&'a str>,
+}
+
 #[derive(Default)]
-pub(super) struct Content {
+pub(super) struct Content<'a> {
     pub text: String,
     pub ranges: Vec<TextRange>,
     pub origin: (f64, f64),
     count: usize,
     bytes: usize,
-    space: Option<InlineStyle>,
+    space: Option<Span<'a>>,
+    pub gradients: Vec<(std::ops::Range<usize>, &'a str)>,
 }
 
-impl Content {
-    fn push(&mut self, value: &str, style: &InlineStyle) {
+impl<'a> Content<'a> {
+    fn push(&mut self, value: &str, span: &Span<'a>) {
         let start = self.count;
         self.count += value.chars().count();
         self.text.push_str(value);
-        if *style == InlineStyle::default() {
+        if span.style == InlineStyle::default() && span.gradient.is_none() {
             return;
         }
+        let previous = self
+            .gradients
+            .last_mut()
+            .filter(|(range, _)| range.end == start);
         if let Some(last) = self.ranges.last_mut()
             && last.end == start
-            && last.style == *style
+            && last.style == span.style
+            && previous.as_ref().map(|(_, key)| *key) == span.gradient
         {
             last.end = self.count;
+            if let Some((range, _)) = previous {
+                range.end = self.count;
+            }
         } else {
             self.ranges.push(TextRange {
                 start,
                 end: self.count,
-                style: style.clone(),
+                style: span.style.clone(),
             });
+            if let Some(key) = span.gradient {
+                self.gradients.push((start..self.count, key));
+            }
         }
     }
 
-    fn word(&mut self, value: &str, style: &InlineStyle) {
+    fn word(&mut self, value: &str, style: &Span<'a>) {
         if let Some(space) = self.space.take() {
             self.push(" ", &space);
         }
         self.push(value, style);
     }
 
-    fn append(&mut self, value: &str, style: &InlineStyle, preserve: bool) -> Result<(), String> {
+    fn append(&mut self, value: &str, style: &Span<'a>, preserve: bool) -> Result<(), String> {
         self.bytes += value.len();
         if self.bytes > 65_536 {
             return Err("Текст SVG превышает 64 КиБ".into());
@@ -83,7 +101,7 @@ impl<'a> Import<'a> {
         space: Space,
         style: &Style<'a>,
         base: Face<'a>,
-    ) -> Result<Content, String> {
+    ) -> Result<Content<'a>, String> {
         let mut content = Content::default();
         let origin = self.report.origin(node, style, space, (0., 0.))?;
         self.append_text(
@@ -112,9 +130,15 @@ impl<'a> Import<'a> {
         node: Element<'a>,
         base: Face<'a>,
         current: &Context<'a, '_>,
-        content: &mut Content,
+        content: &mut Content<'a>,
     ) -> Result<(), String> {
-        let local = current.face.difference(base);
+        let local = Span {
+            style: current.face.difference(base),
+            gradient: current
+                .face
+                .gradient
+                .filter(|id| Some(*id) != base.gradient),
+        };
         let preserve =
             node.ancestors().find_map(|p| p.attribute((XML, "space"))) == Some("preserve");
         for child in node.children() {
@@ -145,15 +169,19 @@ impl<'a> Import<'a> {
                 && !content.text.is_empty()
             {
                 content.space = None;
-                content.append("\n", &InlineStyle::default(), true)?;
+                content.append("\n", &Span::default(), true)?;
             }
             let opacity = current.opacity * paint::opacity(style.get("opacity"))?;
             let mut face = Face::resolve(&style, space, opacity)?;
             self.check_family(child, face.family);
-            if face.color.is_none() && style.get("fill").is_some_and(|paint| paint != "none") {
+            if face.color.is_none()
+                && face.gradient.is_none()
+                && style.get("fill").is_some_and(|paint| paint != "none")
+            {
                 self.report
                     .warn(child, "Заливка tspan (fill) заменена родительской");
                 face.color = current.face.color;
+                face.gradient = current.face.gradient;
                 face.alpha = current.face.alpha;
             }
             if matches!(style.get("visibility"), Some("hidden" | "collapse")) {

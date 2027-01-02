@@ -2,6 +2,7 @@ mod clusters;
 mod editing;
 mod list;
 mod markers;
+mod viewer;
 
 use crate::{
     After, Editor, Rail, Tool,
@@ -181,9 +182,36 @@ impl Editor {
             .show(active, Target::Existing(thread.id.clone()), false);
     }
 
+    /// Меняет только статус обсуждения. Метка, открытая ветка и набранный ответ остаются на месте.
+    fn resolution(&mut self, ui: &mut Ui, thread: &Thread) {
+        let label = if thread.resolved {
+            "Снова открыть обсуждение"
+        } else {
+            "Отметить обсуждение решённым"
+        };
+        let mut resolved = thread.resolved;
+        let response = ui
+            .add_enabled(
+                self.pending.is_none(),
+                egui::Checkbox::without_text(&mut resolved),
+            )
+            .on_hover_text(label);
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::CheckBox, response.enabled(), resolved, label)
+        });
+        if response.changed() {
+            self.submit(
+                Action::Resolve {
+                    thread: thread.id.clone(),
+                    resolved,
+                },
+                After::Stay,
+            );
+        }
+    }
+
     pub(super) fn comments(&mut self, ui: &mut Ui, page: &Page) {
         let colors = self.colors;
-        let view = std::sync::Arc::clone(&self.view);
         let head = style::row(ui, 32.);
         ui.painter().text(
             head.left_center(),
@@ -196,7 +224,7 @@ impl Editor {
             .button(
                 ui,
                 slot(head, head.width() - 28., 2., 26., 26.),
-                "Закрыть",
+                "Закрыть панель комментариев",
                 false,
                 colors,
             )
@@ -208,6 +236,16 @@ impl Editor {
         if self.placement_prompt(ui) {
             return;
         }
+        if self.discussion.pages.contains_key(&page.id) {
+            self.thread_detail(ui, page, head, true);
+        } else {
+            self.thread_list(ui);
+        }
+    }
+
+    fn thread_detail(&mut self, ui: &mut Ui, page: &Page, head: egui::Rect, workspace: bool) {
+        let view = std::sync::Arc::clone(&self.view);
+        let colors = self.colors;
         let selected = self.discussion.pages.get_mut(&page.id);
         let thread = selected.as_ref().and_then(|draft| match &draft.target {
             Target::Existing(id) => view
@@ -240,22 +278,8 @@ impl Editor {
                         ui.ctx().copy_text(t.link(&view.state.document.id));
                         self.flash("Ссылка для Codex скопирована");
                     }
-                    if self.actor.can_comment()
-                        && ui
-                            .button(if t.resolved {
-                                "Открыть"
-                            } else {
-                                "Закрыть"
-                            })
-                            .clicked()
-                    {
-                        self.submit(
-                            Action::Resolve {
-                                thread: t.id.clone(),
-                                resolved: !t.resolved,
-                            },
-                            After::Stay,
-                        );
+                    if self.actor.can_comment() {
+                        self.resolution(ui, t);
                     }
                 }
             });
@@ -269,14 +293,14 @@ impl Editor {
                     };
                     ui.colored_label(colors.dim, missing);
                 }
-                self.relocate_button(ui, t);
-                self.messages(ui, t, thread_index, opening);
+                if workspace {
+                    self.relocate_button(ui, t);
+                }
+                self.messages(ui, t, thread_index, opening && workspace);
             } else {
                 ui.label("Новый комментарий");
             }
             self.composer(ui, page);
-        } else {
-            self.thread_list(ui);
         }
     }
 
@@ -328,7 +352,13 @@ impl Editor {
         }
         let ready = self.pending.is_none() && !draft.text.trim().is_empty();
         let send = ui
-            .add_enabled(ready, egui::Button::new("Отправить    Ctrl+Enter"))
+            .add_enabled(
+                ready,
+                egui::Button::new(format!(
+                    "Отправить    {}",
+                    style::shortcut(ui, egui::Modifiers::COMMAND, Key::Enter)
+                )),
+            )
             .clicked();
         if ready && (send || enter) {
             let text = draft.text.trim().to_owned();

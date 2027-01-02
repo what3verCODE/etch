@@ -24,12 +24,12 @@ fn shadow(source: &Value) -> Option<Shadow> {
     result.valid().then_some(result)
 }
 
-fn blur(source: &Value) -> Option<Blur> {
+fn blur(source: &Value, kind: &str) -> Option<Blur> {
     let result = Blur {
         radius: number(&source["value"])?,
         hidden: source.get("hidden").map_or(Some(false), Value::as_bool)?,
     };
-    (source["type"] == "layer-blur" && result.valid()).then_some(result)
+    (source["type"] == kind && result.valid()).then_some(result)
 }
 
 impl<R: std::io::Read + std::io::Seek> Tree<'_, R> {
@@ -44,6 +44,9 @@ impl<R: std::io::Read + std::io::Seek> Tree<'_, R> {
                     );
                     break;
                 }
+                if !value["color"]["refId"].is_null() {
+                    self.issue(id, "У тени сохранён цвет без связи с образцом");
+                }
                 if let Some(parsed) = shadow(value) {
                     effects.shadows.push(parsed);
                 } else {
@@ -54,11 +57,32 @@ impl<R: std::io::Read + std::io::Seek> Tree<'_, R> {
             self.issue(id, "Некорректный список теней");
         }
         if !source["blur"].is_null() {
-            effects.blur = blur(&source["blur"]);
+            effects.blur = blur(&source["blur"], "layer-blur");
             if effects.blur.is_none() {
                 self.issue(id, "Не удалось перенести размытие слоя");
             }
         }
+        let background = &source["backgroundBlur"];
+        if !background.is_null()
+            && background != false
+            && !background.as_array().is_some_and(Vec::is_empty)
+            && !background
+                .as_object()
+                .is_some_and(serde_json::Map::is_empty)
+        {
+            effects.background_blur = blur(background, "background-blur");
+            if effects.background_blur.is_none() {
+                self.issue(id, "Некорректное размытие фона");
+            }
+        }
+        if !source["blendMode"].is_null() {
+            if let Ok(mode) = serde::Deserialize::deserialize(&source["blendMode"]) {
+                effects.blend = mode;
+            } else {
+                self.issue(id, "Неизвестный режим наложения");
+            }
+        }
+        self.report.blurs += usize::from(effects.background_blur.is_some());
         self.report.shadows += effects.shadows.len();
         self.report.blurs += usize::from(effects.blur.is_some());
         effects
@@ -70,6 +94,38 @@ mod tests {
     use crate::penpot::{read, tests::archive};
     use etch_core::effects::{Blur, Shadow, Style};
     use serde_json::json;
+
+    #[test]
+    fn keeps_blend_and_both_blurs_on_reopen() {
+        let input = archive(
+            1,
+            &["a", "b"],
+            &json!({
+                "blendMode":"multiply", "blur":{"type":"layer-blur","value":3},
+                "backgroundBlur":{"type":"background-blur","value":8,"hidden":true}
+            }),
+        );
+        let preview = read(input, None).expect("import");
+        assert!(preview.report.issues.is_empty());
+        let bytes = serde_json::to_vec(&preview.document).expect("save");
+        let doc: etch_core::document::Document = serde_json::from_slice(&bytes).expect("open");
+        let effects = &doc.layer("a").expect("card").effects;
+        assert_eq!(effects.blend.css(), "multiply");
+        assert_eq!(
+            effects.background_blur,
+            Some(Blur {
+                radius: 8.,
+                hidden: true
+            })
+        );
+        assert_eq!(
+            effects.blur,
+            Some(Blur {
+                radius: 3.,
+                hidden: false
+            })
+        );
+    }
 
     #[test]
     fn imports_an_ordered_stack_with_independent_visibility_and_layer_blur() {
@@ -132,7 +188,7 @@ mod tests {
                      "color":{"color":"#000000","opacity":0.2}}
                 ],
                 "blur":{"type":"layer-blur","value":"oops"},
-                "backgroundBlur":{"type":"background-blur","value":2}
+                "backgroundBlur":{"type":"background-blur","value":-2}
             }),
         );
         let preview = read(input, None).expect("partial migration");

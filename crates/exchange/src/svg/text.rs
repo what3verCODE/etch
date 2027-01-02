@@ -10,7 +10,7 @@ use super::{
 use content::Content;
 use etch_core::{
     document::{Bounds, Kind, Layer},
-    text::{Align, Decoration, InlineStyle, PositionedLine, TextOptions},
+    text::{Align, Decoration, Direction, InlineStyle, PositionedLine, TextOptions},
 };
 use kurbo::Rect;
 use num_traits::ToPrimitive as _;
@@ -35,6 +35,7 @@ struct Face<'a> {
     italic: bool,
     decoration: Decoration,
     color: Option<svgtypes::Color>,
+    gradient: Option<&'a str>,
     alpha: f32,
 }
 
@@ -58,12 +59,15 @@ impl<'a> Face<'a> {
             Some("line-through") => Decoration::Strikethrough,
             _ => Decoration::None,
         };
-        let color = paint::solid(style, style.get("fill").unwrap_or("black"))
-            .ok()
-            .flatten();
-        let alpha = opacity
-            * paint::opacity(style.get("fill-opacity"))?
-            * color.map_or(0., |c| f32::from(c.alpha) / 255.);
+        let fill = style.get("fill").unwrap_or("black");
+        let (color, gradient, alpha) =
+            if let Ok(svgtypes::Paint::FuncIRI(id, _)) = svgtypes::Paint::from_str(fill) {
+                (None, Some(id), 1.)
+            } else {
+                let color = paint::solid(style, fill).ok().flatten();
+                (color, None, color.map_or(0., |c| f32::from(c.alpha) / 255.))
+            };
+        let alpha = opacity * paint::opacity(style.get("fill-opacity"))? * alpha;
         Ok(Self {
             family,
             size,
@@ -75,6 +79,7 @@ impl<'a> Face<'a> {
             italic: matches!(style.get("font-style"), Some("italic" | "oblique")),
             decoration,
             color,
+            gradient,
             alpha,
         })
     }
@@ -97,7 +102,7 @@ impl<'a> Face<'a> {
         }
     }
 
-    fn label(self, content: Content, align: Align) -> Kind {
+    fn label(self, content: Content<'_>, align: Align, direction: Direction) -> Kind {
         Kind::Text {
             text: content.text,
             ranges: content.ranges,
@@ -108,6 +113,7 @@ impl<'a> Face<'a> {
             tracking: self.tracking,
             options: TextOptions {
                 align,
+                direction,
                 decoration: self.decoration,
                 italic: self.italic,
                 ..TextOptions::default()
@@ -148,6 +154,50 @@ impl<'a> Import<'a> {
         }
     }
 
+    /// Для userSpaceOnUse нужны окончательные границы и преобразование текстового блока.
+    fn apply_gradients(
+        &mut self,
+        node: Element<'a>,
+        space: Space,
+        layer: &mut Layer,
+        keys: Vec<(std::ops::Range<usize>, &'a str)>,
+    ) {
+        if keys.is_empty() {
+            return;
+        }
+        let mut paints = keys
+            .into_iter()
+            .map(|(range, id)| (range, self.gradient(id, space, layer)))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .peekable();
+        let Kind::Text { ranges, .. } = &mut layer.kind else {
+            return;
+        };
+        for part in ranges.iter_mut() {
+            // При объединении частей графемы начало диапазона сдвигается вправо.
+            while paints
+                .next_if(|(range, _)| range.end <= part.start)
+                .is_some()
+            {}
+            if let Some((_, ink)) = paints.next_if(|(range, _)| range.contains(&part.start)) {
+                match ink {
+                    Ok(gradient) => {
+                        part.style.fill = gradient
+                            .ramp()
+                            .and_then(|r| r.stops.first())
+                            .map(|stop| stop.color.clone());
+                        part.style.gradient = gradient;
+                    }
+                    Err(reason) => self
+                        .report
+                        .warn(node, &format!("Заливка tspan (fill). {reason}")),
+                }
+            }
+        }
+        ranges.retain(|part| part.style != InlineStyle::default());
+    }
+
     pub(super) fn text(
         &mut self,
         node: Element<'a>,
@@ -158,7 +208,8 @@ impl<'a> Import<'a> {
         let base = Face::resolve(style, space, 1.)?;
         self.report.text_attributes(node, style);
         self.check_family(node, base.family);
-        let content = self.content(node, space, style, base)?;
+        let mut content = self.content(node, space, style, base)?;
+        let gradients = std::mem::take(&mut content.gradients);
         let text = &content.text;
         if text.is_empty() {
             return Ok(None);
@@ -172,9 +223,15 @@ impl<'a> Import<'a> {
             .filter_map(|r| r.style.size)
             .fold(base.size, f32::max);
         let em = space.em * f64::from(ascent) / f64::from(base.size);
-        let align = match style.get("text-anchor") {
-            Some("middle") => Align::Center,
-            Some("end") => Align::Right,
+        let direction = if style.get("direction") == Some("rtl") {
+            Direction::Rtl
+        } else {
+            Direction::Ltr
+        };
+        let align = match (style.get("text-anchor"), direction) {
+            (Some("middle"), _) => Align::Center,
+            (Some("end"), Direction::Rtl) => Align::Left,
+            (Some("end"), _) | (_, Direction::Rtl) => Align::Right,
             _ => Align::Left,
         };
         let lines = text
@@ -182,7 +239,7 @@ impl<'a> Import<'a> {
             .count()
             .to_f64()
             .ok_or("Недопустимое число строк")?;
-        let kind = base.label(content, align);
+        let kind = base.label(content, align, direction);
         let (kind, width) = if let Some(raw) = node.attribute("textLength") {
             (kind, length(raw, space.width, space.em)?)
         } else {
@@ -194,13 +251,14 @@ impl<'a> Import<'a> {
         };
         let height = em * 1.25 * lines;
         let left = match align {
-            Align::Left => x,
+            Align::Left | Align::Justify => x,
             Align::Center => x - width / 2.,
             Align::Right => x - width,
         };
         let top = y - em;
         let bounds = Rect::new(left, top, left + width, top + height);
         let mut layer = space.layer(bounds, kind, name)?;
+        self.apply_gradients(node, space, &mut layer, gradients);
         if let Kind::Text { text, .. } = &layer.kind
             && !text.contains('\n')
         {
@@ -218,5 +276,35 @@ impl<'a> Import<'a> {
             self.report.warn(node, "Наклон текста заменён поворотом");
         }
         Ok(Some(layer))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use etch_core::document::Kind;
+
+    /// Положение начала и конца SVG зависит от направления, в том числе унаследованного от группы.
+    #[test]
+    fn svg_direction_propagates_from_groups_and_flips_only_relative_anchors() {
+        use etch_core::text::{Align, Direction};
+        let source = r#"<svg width="200" height="100"><g direction="rtl">
+            <text x="150" y="20" textLength="100">SKU 12 — מחיר 34!</text>
+            <text x="10" y="40" textLength="100" text-anchor="end">מחיר 34</text>
+            <text x="10" y="60" textLength="100" style="direction:ltr">SKU 12</text>
+        </g></svg>"#;
+        let preview = crate::svg::read(source.as_bytes(), "Caption").expect("SVG");
+        let group = &preview.document.pages[0].layers[0].children()[0];
+        let labels = group.children();
+        assert_eq!(labels.len(), 3);
+        for (label, (direction, align)) in labels.iter().zip([
+            (Direction::Rtl, Align::Right),
+            (Direction::Rtl, Align::Left),
+            (Direction::Ltr, Align::Left),
+        ]) {
+            let Kind::Text { options, .. } = &label.kind else {
+                panic!("text")
+            };
+            assert_eq!((options.direction, options.align), (direction, align));
+        }
     }
 }

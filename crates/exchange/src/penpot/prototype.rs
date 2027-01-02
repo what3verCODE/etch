@@ -158,15 +158,25 @@ impl Resolver<'_> {
         let destination = action["destination"].as_str();
         let mut click = match action["actionType"].as_str() {
             Some("navigate" | "open-overlay" | "toggle-overlay") => {
-                let target = destination.unwrap_or_default();
-                let Some(page) = self.screens.get(target) else {
-                    self.issue(id, &format!("Не найдена доска перехода «{target}»"));
-                    return None;
+                let page = match &action["destination"] {
+                    // Penpot сохраняет действия ещё до выбора доски.
+                    Value::Null => None,
+                    Value::String(target) if valid_id(target) => {
+                        let Some(page) = self.screens.get(target) else {
+                            self.issue(id, &format!("Не найдена доска перехода «{target}»"));
+                            return None;
+                        };
+                        (page != self.page).then(|| page.clone())
+                    }
+                    _ => {
+                        self.issue(id, "Недопустимый идентификатор доски перехода");
+                        return None;
+                    }
                 };
-                let page = (page != self.page).then(|| page.clone());
+                let target = destination.map(str::to_owned);
                 if action["actionType"] == "navigate" {
                     Some(Click::Navigate {
-                        target: target.into(),
+                        target,
                         page,
                         preserve_scroll: action["preserveScroll"] == true,
                         animation: None,
@@ -176,13 +186,19 @@ impl Resolver<'_> {
                         self.issue(id, "Положение оверлея неизвестно, использован центр");
                         Placement::Center
                     });
-                    if !action["positionRelativeTo"].is_null() {
-                        self.issue(id, "Позиция оверлея рассчитана от начала доски");
-                    }
+                    let relative_to = match &action["positionRelativeTo"] {
+                        Value::String(anchor) if valid_id(anchor) => Some(anchor.clone()),
+                        Value::Null => None,
+                        _ => {
+                            self.issue(id, "Некорректная опора оверлея");
+                            None
+                        }
+                    };
                     Some(Click::OpenOverlay {
-                        target: target.into(),
+                        target,
                         page,
                         placement,
+                        relative_to,
                         background: action["backgroundOverlay"] == true,
                         close_outside: action["closeClickOutside"] == true,
                         toggle: action["actionType"] == "toggle-overlay",
@@ -241,18 +257,16 @@ impl Resolver<'_> {
             self.issue(id, "Неизвестный формат переходов");
             return;
         };
-        let mut used = std::collections::HashSet::new();
+
         for raw in actions {
             let Some(action) = self.action(id, raw) else {
                 continue;
             };
             let event = raw["eventType"].as_str().unwrap_or_default();
-            if !used.insert(event) {
-                self.issue(id, "Оставлено одно действие для каждого события");
-                continue;
-            }
+
             match event {
-                "click" => layer.click = action,
+                "click" if layer.click.is_none() => layer.click = action,
+                "click" => layer.interactions.push(Interaction::Click { action }),
                 "mouse-enter" => layer.interactions.push(Interaction::MouseEnter { action }),
                 "mouse-leave" => layer.interactions.push(Interaction::MouseLeave { action }),
                 "mouse-press" => layer.interactions.push(Interaction::MousePress { action }),
@@ -283,6 +297,86 @@ impl Resolver<'_> {
 mod tests {
     use crate::penpot::{read, tests::archive};
     use serde_json::json;
+
+    /// Пустая цель в Penpot оставляет заготовку перехода и все её параметры.
+    #[test]
+    fn unassigned_interactions_keep_their_trigger_and_settings_on_reopen() {
+        let input = archive(
+            1,
+            &["a", "b"],
+            &json!({"type":"frame","interactions":[
+                {"eventType":"after-delay","delay":600,"actionType":"navigate","preserveScroll":true,
+                    "animation":{"animationType":"dissolve","duration":350,"easing":"linear"}},
+                {"eventType":"click","actionType":"navigate","destination":null,"preserveScroll":false},
+                {"eventType":"mouse-enter","actionType":"open-overlay","overlayPosType":"center","backgroundOverlay":true,"closeClickOutside":true},
+                {"eventType":"mouse-leave","actionType":"toggle-overlay","overlayPosType":"top-left","backgroundOverlay":false,"closeClickOutside":false}
+            ]}),
+        );
+        let preview = read(input, None).expect("import");
+        assert_eq!(preview.report.interactions, 4);
+        assert!(
+            preview.report.issues.is_empty(),
+            "{:?}",
+            preview.report.issues
+        );
+        let saved = serde_json::to_vec(&preview.document).expect("save");
+        let doc: etch_core::document::Document = serde_json::from_slice(&saved).expect("reopen");
+        doc.validate().expect("drafts");
+        let layer = doc.layer("a").expect("board");
+        assert!(!layer.click.is_none());
+        assert_eq!(layer.click.target(), None);
+        assert_eq!(layer.interactions.len(), 3);
+        assert!(
+            layer
+                .interactions
+                .iter()
+                .all(|i| i.action().target().is_none())
+        );
+        let props = serde_json::to_value(layer).expect("actions");
+        assert_eq!(props["click"]["action"], "navigate");
+        let events = &props["interactions"];
+        assert_eq!(events[0]["event"], "after_delay");
+        assert_eq!(events[0]["delay_ms"], 600);
+        assert_eq!(events[0]["action"]["animation"]["duration_ms"], 350);
+        assert_eq!(events[0]["action"]["preserve_scroll"], true);
+        assert_eq!(events[1]["event"], "mouse_enter");
+        assert_eq!(events[1]["action"]["placement"]["type"], "center");
+        assert_eq!(events[1]["action"]["background"], true);
+        assert_eq!(events[1]["action"]["close_outside"], true);
+        assert_eq!(events[2]["event"], "mouse_leave");
+        assert_eq!(events[2]["action"]["action"], "open_overlay");
+        assert_eq!(events[2]["action"]["toggle"], true);
+        assert_eq!(events[2]["action"]["placement"]["type"], "top_left");
+        assert_eq!(events[2]["action"]["background"], false);
+        assert_eq!(events[2]["action"]["close_outside"], false);
+    }
+
+    /// Ссылка на несуществующую доску не равнозначна пустому выбору.
+    #[test]
+    fn malformed_or_missing_boards_still_report_broken_interactions() {
+        for target in [
+            json!("gone"),
+            json!(""),
+            json!(123),
+            json!({}),
+            json!("untrusted/name"),
+        ] {
+            let input = archive(
+                1,
+                &["a", "b"],
+                &json!({"interactions":[
+                    {"eventType":"click","actionType":"navigate","destination":target}
+                ]}),
+            );
+            let preview = read(input, None).expect("preview");
+            assert_eq!(preview.report.issues.len(), 1);
+            assert_eq!(preview.report.issues[0].layer.as_deref(), Some("a"));
+            if target == "untrusted/name" {
+                assert!(!preview.report.issues[0].reason.contains("untrusted/name"));
+            }
+            assert!(preview.document.layer("a").expect("layer").click.is_none());
+        }
+    }
 
     #[test]
     fn web_links_preserve_addresses_and_skip_unsupported_targets_without_echoing_them() {
@@ -411,7 +505,32 @@ mod tests {
     }
 
     #[test]
-    fn press_and_hover_keep_separate_overlay_actions_and_report_only_the_duplicate() {
+    fn reopening_preserves_a_relative_overlay_and_the_following_click_action() {
+        let source = archive(
+            1,
+            &["a", "b"],
+            &json!({"interactions":[
+                {"eventType":"click","actionType":"open-overlay","destination":"outer",
+                 "overlayPosType":"bottom-left","positionRelativeTo":"a"},
+                {"eventType":"click","actionType":"prev-screen"}
+            ]}),
+        );
+        let imported = read(source, None).expect("two click actions");
+        assert!(imported.report.issues.is_empty());
+        assert_eq!(imported.report.interactions, 2);
+        let saved = serde_json::to_vec(&imported.document).expect("save");
+        let doc: etch_core::document::Document = serde_json::from_slice(&saved).expect("open");
+        let layer = serde_json::to_value(doc.layer("a")).expect("layer");
+        assert_eq!(layer["click"]["relative_to"], "a");
+        assert_eq!(layer["click"]["target"], "outer");
+        assert_eq!(
+            layer["interactions"],
+            json!([{"event":"click","action":{"action":"back"}}])
+        );
+    }
+
+    #[test]
+    fn press_and_hover_keep_all_actions_in_source_order() {
         let source = archive(
             1,
             &["a", "b"],
@@ -426,9 +545,8 @@ mod tests {
             ]}),
         );
         let imported = read(source, None).expect("temporary overlays");
-        assert_eq!(imported.report.interactions, 3);
-        assert_eq!(imported.report.issues.len(), 1);
-        assert!(imported.report.issues[0].reason.contains("одно действие"));
+        assert_eq!(imported.report.interactions, 4);
+        assert!(imported.report.issues.is_empty());
         let layer = imported.document.layer("a").expect("layer");
         assert!(layer.click.is_none());
         assert_eq!(
@@ -439,7 +557,8 @@ mod tests {
                  "animation":{"duration_ms":180,"easing":"linear","effect":{"type":"dissolve"}}}},
                 {"event":"mouse_over","action":{"action":"open_overlay","target":"outer","toggle":true,
                  "placement":{"type":"center"},"background":true,"close_outside":false}},
-                {"event":"mouse_enter","action":{"action":"close_overlay","target":"outer"}}
+                {"event":"mouse_enter","action":{"action":"close_overlay","target":"outer"}},
+                {"event":"mouse_press","action":{"action":"back"}}
             ])
         );
     }

@@ -1,4 +1,8 @@
 mod corners;
+mod kind;
+mod validation;
+
+pub use validation::{ProjectionSources, ValidationCache};
 
 use crate::layout::{ItemLayout, Layout};
 use crate::media::{self, Fit, Raster};
@@ -11,6 +15,22 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub(crate) const MAX_IDENTIFIERS: usize = 200_000;
+const LARGE_DOCUMENT: usize = 4096;
+const MAX_STYLESHEET_BYTES: usize = 256 * 1024;
+
+pub(crate) type Screens = std::collections::HashMap<String, Arc<str>>;
+
+/// Идентификатор страницы хранится один раз для всех вложенных досок.
+fn index_screens(document: &Document) -> Arc<Screens> {
+    let mut screens = Screens::new();
+    for page in &document.pages {
+        let id = Arc::<str>::from(page.id.as_str());
+        for board in crate::prototype::boards(&page.layers) {
+            screens.insert(board.id.clone(), Arc::clone(&id));
+        }
+    }
+    Arc::new(screens)
+}
 
 #[must_use]
 pub fn new_id() -> String {
@@ -41,8 +61,11 @@ impl Bounds {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Kind {
-    /// An empty SVG definitions block has a layer ID and no visible paint.
-    SvgDefinitions,
+    /// Определения и исходный CSS хранятся как данные и не исполняются при отрисовке.
+    SvgDefinitions {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stylesheet: Option<Arc<str>>,
+    },
     Group {
         #[serde(default)]
         children: Vec<Arc<Layer>>,
@@ -158,7 +181,17 @@ impl Pattern {
 #[serde(default, deny_unknown_fields)]
 pub struct Stroke {
     pub color: String,
+    #[serde(skip_serializing_if = "crate::gradient::Gradient::is_none")]
+    pub gradient: crate::gradient::Gradient,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<Box<crate::stroke::Image>>,
+    /// Общая толщина, а в режиме отдельных сторон — толщина верхней стороны.
     pub width: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sides: Option<crate::stroke::Sides>,
+    /// У старых документов обводка текста была рамкой вокруг всего блока.
+    #[serde(skip_serializing_if = "is_default")]
+    pub glyphs: bool,
     pub opacity: f32,
     #[serde(skip_serializing_if = "is_default")]
     pub hidden: bool,
@@ -175,7 +208,11 @@ impl Default for Stroke {
     fn default() -> Self {
         Self {
             color: "#000000".into(),
+            gradient: crate::gradient::Gradient::None,
+            image: None,
             width: 0.,
+            sides: None,
+            glyphs: false,
             opacity: 1.,
             hidden: false,
             alignment: Alignment::Center,
@@ -194,17 +231,36 @@ impl Stroke {
     pub fn valid(&self) -> bool {
         rgb(&self.color).is_some()
             && (0.0..=1.).contains(&self.opacity)
-            && (0.0..=100_000.).contains(&self.width)
+            && self.widths().iter().all(|w| (0.0..=100_000.).contains(w))
+            && self.gradient.valid()
+            && self
+                .image
+                .as_ref()
+                .is_none_or(|image| self.gradient.is_none() && valid_id(&image.asset))
             && self.pattern.valid()
+    }
+
+    /// Сравнивает только свойства, которыми управляет цветовой токен.
+    #[must_use]
+    pub fn same_paint(&self, other: &Self) -> bool {
+        self.color == other.color && self.gradient == other.gradient && self.image == other.image
+    }
+
+    /// Показывает, используется ли сплошной цвет вместо градиента или изображения.
+    #[must_use]
+    pub const fn solid_color(&self) -> bool {
+        self.gradient.is_none() && self.image.is_none()
     }
 
     #[must_use]
     pub const fn visible(&self) -> bool {
-        !self.hidden && self.width > 0.
+        !self.hidden && self.has_width()
     }
 
     fn is_default(&self) -> bool {
         self.width == 0.
+            && self.sides.is_none()
+            && !self.glyphs
             && !self.hidden
             && self.opacity.to_bits() == 1.0_f32.to_bits()
             && self.alignment == Alignment::Center
@@ -212,6 +268,7 @@ impl Stroke {
             && self.cap_start.is_none()
             && self.cap_end.is_none()
             && self.pattern == Pattern::Solid
+            && self.solid_color()
             && self.color == "#000000"
     }
 
@@ -249,6 +306,8 @@ pub struct Layer {
     pub component: crate::component::Component,
     pub id: String,
     pub name: String,
+    #[serde(deserialize_with = "kind::read")]
+    #[schemars(with = "Kind")]
     pub kind: Kind,
     #[serde(
         default,
@@ -268,14 +327,22 @@ pub struct Layer {
     )]
     pub transform: crate::transform::Transform,
     pub fill: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fill_color_ref: String,
     #[serde(default, skip_serializing_if = "crate::gradient::Gradient::is_none")]
     pub gradient: crate::gradient::Gradient,
+    /// Изображение в основной заливке непрямоугольной фигуры или доски.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_image: Option<Box<media::Image>>,
     /// Ordered from immediately below the primary paint to the back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = crate::gradient::Fill::MAX_ADDITIONAL))]
     pub additional_fills: Vec<crate::gradient::Fill>,
     #[serde(default = "opaque")]
     pub fill_opacity: f32,
+    /// Явная прозрачная заливка принимает события даже при нулевой непрозрачности.
+    #[serde(default, skip_serializing_if = "crate::gradient::FillHit::is_visible")]
+    pub fill_hit: crate::gradient::FillHit,
     #[serde(default = "opaque")]
     pub opacity: f32,
     #[serde(default, skip_serializing_if = "Stroke::is_default")]
@@ -352,9 +419,12 @@ impl Layer {
             bounds,
             transform: crate::transform::Transform::default(),
             fill: fill.into(),
+            fill_color_ref: String::new(),
             gradient: crate::gradient::Gradient::None,
             opacity: 1.,
             fill_opacity: 1.,
+            fill_hit: crate::gradient::FillHit::Visible,
+            fill_image: None,
             additional_fills: Vec::new(),
             stroke: Stroke::default(),
             additional_strokes: Vec::new(),
@@ -454,14 +524,12 @@ impl Page {
     fn validate_links(
         &self,
         layers: &[Arc<Layer>],
-        screens: &std::collections::HashMap<&str, &str>,
+        screens: &Screens,
         images: &BTreeMap<String, Arc<Raster>>,
     ) -> Result<(), String> {
         for layer in layers {
             layer.validate_prototype(&self.id, screens)?;
-            if let Kind::Image { asset, .. } = &layer.kind
-                && !images.contains_key(asset)
-            {
+            if let Some(asset) = layer.image_assets().find(|id| !images.contains_key(*id)) {
                 return Err(format!("missing image {asset} on {}", layer.id));
             }
             self.validate_links(layer.children(), screens, images)?;
@@ -496,10 +564,34 @@ pub struct Document {
     pub images: BTreeMap<String, Arc<Raster>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub typographies: Arc<crate::text::Styles>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub colors: Arc<BTreeMap<String, NamedColor>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub deleted_components: BTreeMap<String, ArchivedComponent>,
     #[serde(default, skip_serializing_if = "Library::is_empty")]
     pub tokens: Arc<Library>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub external_libraries: Arc<BTreeMap<String, crate::library::ExternalLibrary>>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) retired: std::collections::BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NamedColor {
+    pub name: String,
+    pub color: String,
+    #[serde(default = "opaque")]
+    pub opacity: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ArchivedComponent {
+    pub layer: Arc<Layer>,
+    pub parent: String,
+    pub page: String,
+    pub index: usize,
 }
 
 impl Document {
@@ -512,7 +604,10 @@ impl Document {
             plugin_data: None,
             images: BTreeMap::new(),
             typographies: Arc::default(),
+            colors: Arc::default(),
+            deleted_components: BTreeMap::new(),
             tokens: Arc::default(),
+            external_libraries: Arc::default(),
             retired: std::collections::BTreeSet::new(),
         }
     }
@@ -636,6 +731,7 @@ impl Layer {
                 | Kind::Board { .. }
                 | Kind::Group { .. }
                 | Kind::Path { .. }
+                | Kind::Text { .. }
                 | Kind::Image { .. }
         )
     }
@@ -653,6 +749,20 @@ impl Layer {
         self.strokes().any(Stroke::visible)
     }
 
+    /// В неизменённой ветви поля уже проверены. Уникальность ID зависит и от остальных ветвей.
+    fn reserve_ids<'a>(&'a self, ids: &mut HashSet<&'a str>) -> Result<(), String> {
+        if !ids.insert(&self.id) {
+            return Err(format!("duplicate identifier {}", self.id));
+        }
+        if ids.len() > MAX_IDENTIFIERS {
+            return Err("document exceeds nesting or layer limit".into());
+        }
+        for child in self.children() {
+            child.reserve_ids(ids)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate<'a>(
         &'a self,
         ids: &mut HashSet<&'a str>,
@@ -661,6 +771,13 @@ impl Layer {
         validate_identity(ids, &self.id, &self.name)?;
         if !(-360_000.0..=360_000.).contains(&self.transform.rotation) {
             return Err(format!("invalid rotation for {}", self.id));
+        }
+        if let Kind::SvgDefinitions {
+            stylesheet: Some(text),
+        } = &self.kind
+            && text.len() > MAX_STYLESHEET_BYTES
+        {
+            return Err(format!("oversized SVG stylesheet for {}", self.id));
         }
         self.validate_layout()?;
         self.validate_exports()?;
@@ -715,8 +832,15 @@ impl Layer {
             .iter()
             .any(|value| !(0.0..=1.0).contains(value))
             || self.additional_strokes.len() > Stroke::MAX_ADDITIONAL
-            || (!self.additional_strokes.is_empty() && !self.supports_additional_strokes())
-            || !self.strokes().all(Stroke::valid)
+            || ((!self.additional_strokes.is_empty() || !self.stroke.solid_color())
+                && !self.supports_additional_strokes())
+            || (matches!(self.kind, Kind::Text { .. })
+                && self.additional_strokes.iter().any(|line| !line.glyphs))
+            || !self.strokes().all(|line| {
+                line.valid()
+                    && (line.sides.is_none() || self.supports_stroke_sides())
+                    && (!line.glyphs || matches!(self.kind, Kind::Text { .. }))
+            })
         {
             return Err(format!("invalid opacity or stroke for {}", self.id));
         }
@@ -728,10 +852,11 @@ impl Layer {
             weight,
             line_height,
             tracking,
-            ..
+            options,
         } = &self.kind
         {
             if text.len() > 65536
+                || !options.paragraphs.valid(text.bytes())
                 || !crate::text::valid_metrics(family, *size, *weight, *line_height, *tracking)
             {
                 return Err(format!("invalid text or font size for {}", self.id));
@@ -769,48 +894,102 @@ impl Document {
         Ok(saved)
     }
 
-    fn validated_ids(&self) -> Result<HashSet<&str>, String> {
-        let mut ids = HashSet::new();
-        validate_identity(&mut ids, &self.id, &self.name)?;
-        if !(1..=1024).contains(&self.pages.len()) {
-            return Err("expected 1 to 1024 pages".into());
-        }
+    /// Проверяет версию перед сохранением или воспроизведением очередного события.
+    ///
+    /// # Errors
+    /// Отклоняет те же ошибки документа, что и полная проверка.
+    pub fn validate_change(&self, cache: &mut ValidationCache) -> Result<(), String> {
+        self.validate_into(&mut HashSet::new(), Some(cache))
+    }
+
+    fn validate_resources<'a>(&'a self, ids: &mut HashSet<&'a str>) -> Result<(), String> {
         let mut size = 0;
+        for (id, paint) in self.colors.iter() {
+            validate_identity(ids, id, &paint.name)?;
+            if rgb(&paint.color).is_none() || !(0.0..=1.).contains(&paint.opacity) {
+                return Err(format!("invalid named color {id}"));
+            }
+        }
         for (id, style) in self.typographies.iter() {
-            validate_identity(&mut ids, id, &style.name)?;
+            validate_identity(ids, id, &style.name)?;
             if !style.valid() {
                 return Err(format!("invalid typography {id}"));
             }
         }
         let mut pixels = 0;
         for (id, image) in &self.images {
-            validate_identity(&mut ids, id, id)?;
+            validate_identity(ids, id, id)?;
             size += image.encoded().len();
             pixels += image.pixels();
             if size > media::MAX_BYTES * 4 / 3 || pixels > media::MAX_PIXELS {
                 return Err("document image budget exceeded (12 MiB, 32 MP)".into());
             }
         }
-        let screens = self
-            .pages
-            .iter()
-            .flat_map(|p| {
-                crate::prototype::boards(&p.layers).map(|l| (l.id.as_str(), p.id.as_str()))
-            })
-            .collect::<std::collections::HashMap<_, _>>();
+        for (id, entry) in &self.deleted_components {
+            if id != &entry.layer.id
+                || !valid_id(&entry.parent)
+                || !valid_id(&entry.page)
+                || entry
+                    .layer
+                    .component
+                    .definition()
+                    .is_none_or(|d| d.library.is_some())
+            {
+                return Err("invalid archived original".into());
+            }
+            entry.layer.validate(ids, 1)?;
+        }
+        Ok(())
+    }
+
+    /// Для восстановления версии нужны все ID, включая нетронутые ветви.
+    fn validated_ids(&self) -> Result<HashSet<&str>, String> {
+        let mut ids = HashSet::new();
+        self.validate_into(&mut ids, None)?;
+        Ok(ids)
+    }
+
+    /// Записывает в набор только идентификаторы, которые пришлось проверить на этом шаге.
+    fn validate_into<'a>(
+        &'a self,
+        ids: &mut HashSet<&'a str>,
+        cache: Option<&mut ValidationCache>,
+    ) -> Result<(), String> {
+        validate_identity(ids, &self.id, &self.name)?;
+        crate::library::validate_external(&self.external_libraries)?;
+        if !(1..=1024).contains(&self.pages.len()) {
+            return Err("expected 1 to 1024 pages".into());
+        }
+        self.validate_resources(ids)?;
         let tokens = self.tokens.resolve()?;
-        let components = crate::component::Components::collect(self)?;
-        for page in &self.pages {
-            validate_identity(&mut ids, &page.id, &page.name)?;
+        let index = validation::Index::new(self, cache.as_deref())?;
+        let capacity = cache.as_deref().map_or(0, ValidationCache::capacity);
+        if !index.unchanged_ids {
+            ids.reserve(capacity);
+        }
+        let screens = &index.screens;
+        for (page_index, page) in self.pages.iter().enumerate() {
+            validate_identity(ids, &page.id, &page.name)?;
             if rgb(&page.background).is_none() {
                 return Err("invalid page background".into());
             }
-            for layer in &page.layers {
-                layer.validate(&mut ids, 1)?;
+            for (position, root) in page.layers.iter().enumerate() {
+                // Проверка ссылок ниже по-прежнему учитывает общие компоненты, стили и токены.
+                if cache
+                    .as_deref()
+                    .is_some_and(|last| last.checked(page_index, root, position))
+                {
+                    // Если поменялась структура, проверяем уникальность во всех прежних ветвях.
+                    if !index.unchanged_ids {
+                        root.reserve_ids(ids)?;
+                    }
+                } else {
+                    root.validate(ids, 1)?;
+                }
             }
             for flow in &page.flows {
-                validate_identity(&mut ids, &flow.id, &flow.name)?;
-                if screens.get(flow.start.as_str()).copied() != Some(page.id.as_str()) {
+                validate_identity(ids, &flow.id, &flow.name)?;
+                if screens.get(flow.start.as_str()).map(AsRef::as_ref) != Some(page.id.as_str()) {
                     return Err(format!("invalid flow start {}", flow.start));
                 }
             }
@@ -818,41 +997,161 @@ impl Document {
                 return Err("too many guides on a page".into());
             }
             for guide in &page.guides {
-                validate_identity(&mut ids, &guide.id, "guide")?;
+                validate_identity(ids, &guide.id, "guide")?;
                 if !(0.0..=10_000_000.).contains(&guide.position.abs())
                     || guide.color.as_deref().is_some_and(|c| rgb(c).is_none())
-                    || guide
-                        .board
-                        .as_deref()
-                        .is_some_and(|id| screens.get(id).copied() != Some(page.id.as_str()))
+                    || guide.board.as_deref().is_some_and(|id| {
+                        screens.get(id).map(AsRef::as_ref) != Some(page.id.as_str())
+                    })
                 {
                     return Err(format!("invalid guide {}", guide.id));
                 }
             }
-            let projected = crate::scene::project(
-                &page.layers,
-                &tokens,
-                &components,
-                &self.typographies,
-                None,
-            )?;
-            page.validate_links(
-                projected.as_deref().unwrap_or(&page.layers),
-                &screens,
-                &self.images,
-            )?;
         }
+        let identifiers = if index.unchanged_ids {
+            capacity
+        } else {
+            ids.len()
+        };
+        self.validate_projections(identifiers, &tokens, &index)?;
         crate::library::validate(self)?;
         if self.retired.iter().any(|id| ids.contains(id.as_str())) {
             return Err("retired identifier reused".into());
         }
-        Ok(ids)
+        let (components, screens) = (index.components, index.screens);
+        if let Some(cache) = cache {
+            cache.remember(self, &components, identifiers, screens);
+        }
+        Ok(())
+    }
+
+    /// Проверяет связи после применения компонентов, типографики и токенов. Корни независимы.
+    fn validate_projections(
+        &self,
+        identifiers: usize,
+        tokens: &crate::tokens::Resolved,
+        index: &validation::Index<'_>,
+    ) -> Result<(), String> {
+        const MAX_WORKERS: usize = 4;
+        for entry in self.deleted_components.values() {
+            let page = self
+                .pages
+                .iter()
+                .find(|p| p.id == entry.page)
+                .unwrap_or(&self.pages[0]);
+            let resolved =
+                crate::scene::project_layer(&entry.layer, tokens, &index.components, self, None)?;
+            page.validate_links(
+                std::slice::from_ref(resolved.as_ref().unwrap_or(&entry.layer)),
+                &index.screens,
+                &self.images,
+            )?;
+        }
+        let roots = self.pages.iter().enumerate().flat_map(|(i, page)| {
+            page.layers
+                .iter()
+                .enumerate()
+                .filter_map(move |(j, root)| (!index.reusable(i, root, j)).then_some((page, root)))
+        });
+        let check = |(page, root): (&Page, &Arc<Layer>)| {
+            let projected =
+                crate::scene::project_layer(root, tokens, &index.components, self, None)?;
+            page.validate_links(
+                std::slice::from_ref(projected.as_ref().unwrap_or(root)),
+                &index.screens,
+                &self.images,
+            )
+        };
+        // Не создаём потоки для мелких правок в небольших документах.
+        if identifiers < LARGE_DOCUMENT {
+            return roots.into_iter().try_for_each(check);
+        }
+        let roots: Vec<_> = roots.collect();
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get().min(MAX_WORKERS).min(roots.len()));
+        if workers <= 1 {
+            return roots.into_iter().try_for_each(check);
+        }
+        // Перемежаем соседние доски, чтобы большие страницы не попадали целиком в один поток.
+        let validate = |start: usize| {
+            roots
+                .iter()
+                .copied()
+                .skip(start)
+                .step_by(workers)
+                .try_for_each(check)
+        };
+        std::thread::scope(|scope| {
+            let mut tasks = Vec::new();
+            for start in 1..workers {
+                tasks.push(
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || validate(start))
+                        .map_err(|why| format!("Не удалось запустить проверку документа. {why}"))?,
+                );
+            }
+            let mut result = validate(0);
+            for task in tasks {
+                result = result.and(
+                    task.join()
+                        .map_err(|_| "Поток проверки документа завершился аварийно")?,
+                );
+            }
+            result
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Размер исходного CSS ограничен в байтах UTF-8. Старые определения читаются без CSS.
+    #[test]
+    fn embedded_svg_stylesheets_round_trip_at_the_byte_limit_and_reject_one_more_byte() {
+        let old: Kind =
+            serde_json::from_str(r#"{"type":"svg_definitions"}"#).expect("old definitions");
+        assert_eq!(old, Kind::SvgDefinitions { stylesheet: None });
+        let mut page = Page::new("one", "One");
+        let text = "ё".repeat(131_072);
+        page.layers.push(Arc::new(Layer::new(
+            "style",
+            "Style",
+            Kind::SvgDefinitions {
+                stylesheet: Some(Arc::from(text.as_str())),
+            },
+            Bounds::new(0., 0., 1., 1.),
+            "#000000",
+        )));
+        let mut document = Document::new("file", "File", vec![page]);
+        let encoded = serde_json::to_vec(&document).expect("save");
+        let restored: Document = serde_json::from_slice(&encoded).expect("read");
+        restored.validate().expect("last byte within limit");
+        assert_eq!(restored, document);
+        Arc::make_mut(&mut document.pages[0].layers[0]).kind = Kind::SvgDefinitions {
+            stylesheet: Some(Arc::from(format!("{text}!"))),
+        };
+        assert_eq!(
+            document.validate().expect_err("one byte over limit"),
+            "oversized SVG stylesheet for style"
+        );
+    }
+
+    /// Нетронутый корень занимает тот же бюджет идентификаторов, что и при первом чтении.
+    #[test]
+    fn unchanged_layers_use_the_same_global_identifier_limit() {
+        let doc = Document::benchmark();
+        let layers = doc.pages[0].layers[0].children();
+        let occupied = (1..MAX_IDENTIFIERS)
+            .map(|i| format!("reserved-{i}"))
+            .collect::<Vec<_>>();
+        let mut ids = occupied.iter().map(String::as_str).collect::<HashSet<_>>();
+        layers[0]
+            .reserve_ids(&mut ids)
+            .expect("last available identifier");
+        assert_eq!(ids.len(), MAX_IDENTIFIERS);
+        assert!(layers[1].reserve_ids(&mut ids).is_err());
+    }
 
     #[test]
     fn rejects_invalid_geometry_names_and_reused_ids_before_opening_a_document() {
@@ -868,6 +1167,35 @@ mod tests {
         let same = doc.pages[0].layers[0].children()[0].clone();
         doc.pages[1].layers.push(same);
         assert!(doc.validate().is_err());
+    }
+
+    #[test]
+    fn large_documents_reject_invalid_links_in_every_batch_and_accept_a_corrected_target() {
+        let doc = Document::benchmark();
+        doc.validate().expect("valid");
+        for index in [0, 1, 2, 3, 99] {
+            let mut edited = doc.clone();
+            let board = Arc::make_mut(&mut edited.pages[0].layers[index]);
+            let id = board.id.clone();
+            board.click = Click::Navigate {
+                target: Some("missing".into()),
+                page: None,
+                preserve_scroll: false,
+                animation: None,
+            };
+            assert_eq!(
+                edited.validate().expect_err("invalid link"),
+                format!("invalid prototype action on layer {id}")
+            );
+            let board = Arc::make_mut(&mut edited.pages[0].layers[index]);
+            board.click = Click::Navigate {
+                target: Some("b5".into()),
+                page: None,
+                preserve_scroll: false,
+                animation: None,
+            };
+            edited.validate().expect("corrected link");
+        }
     }
 
     #[test]

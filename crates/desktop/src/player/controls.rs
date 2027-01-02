@@ -14,7 +14,17 @@ fn title<'a>(scenes: &'a [std::sync::Arc<Scene>], action: &Click) -> &'a str {
         Click::Back => "Назад",
         Click::OpenUrl { .. } => "Показать ссылку",
         Click::CloseOverlay { .. } => "Закрыть оверлей",
-        Click::Navigate { target, .. } | Click::OpenOverlay { target, .. } => scenes
+        Click::Navigate { target: None, .. } | Click::OpenOverlay { target: None, .. } => {
+            "Цель не выбрана"
+        }
+        Click::Navigate {
+            target: Some(target),
+            ..
+        }
+        | Click::OpenOverlay {
+            target: Some(target),
+            ..
+        } => scenes
             .iter()
             .find_map(|scene| scene.get(target))
             .map_or("Нет доски", |item| &item.layer.name),
@@ -73,9 +83,15 @@ impl Draft<'_> {
     }
 }
 
-pub(super) fn retarget(action: &mut Click, board: &str, page: Option<String>, overlay: bool) {
+/// При смене или снятии цели оставляет параметры действия и совместимые эффекты.
+pub(super) fn retarget(
+    action: &mut Click,
+    board: Option<&str>,
+    page: Option<String>,
+    overlay: bool,
+) {
     let animation = action.animation();
-    let target = board.to_owned();
+    let target = board.map(str::to_owned);
     match (action, overlay) {
         (
             Click::OpenOverlay {
@@ -101,6 +117,7 @@ pub(super) fn retarget(action: &mut Click, board: &str, page: Option<String>, ov
                 target,
                 page,
                 placement: Placement::Center,
+                relative_to: None,
                 close_outside: true,
                 background: true,
                 toggle: false,
@@ -116,6 +133,14 @@ pub(super) fn retarget(action: &mut Click, board: &str, page: Option<String>, ov
             }
         }
     }
+}
+
+/// Подсвечивает ровно один пункт нужного действия, включая вариант без цели.
+fn selected_target(action: &Click, board: Option<&str>, overlay: bool) -> bool {
+    matches!(
+        (action, overlay),
+        (Click::Navigate { .. }, false) | (Click::OpenOverlay { .. }, true)
+    ) && action.target() == board
 }
 
 fn action_menu(
@@ -146,6 +171,15 @@ fn action_menu(
                 },
                 "Закрыть оверлей",
             );
+            for (overlay, label) in [(false, "Переход без цели"), (true, "Оверлей без цели")]
+            {
+                if ui
+                    .selectable_label(selected_target(action, None, overlay), label)
+                    .clicked()
+                {
+                    retarget(action, None, None, overlay);
+                }
+            }
             for (overlay, caption) in [(false, "Перейти на доску"), (true, "Открыть оверлей")]
             {
                 ui.separator();
@@ -168,11 +202,7 @@ fn action_menu(
                         let nested = available.filter(|item| item.parent.is_some());
                         for (i, item) in roots.chain(nested).enumerate() {
                             let board = &item.layer;
-                            let selected = match action {
-                                Click::Navigate { target, .. } => !overlay && target == &board.id,
-                                Click::OpenOverlay { target, .. } => overlay && target == &board.id,
-                                _ => false,
-                            };
+                            let selected = selected_target(action, Some(&board.id), overlay);
                             let kind = if overlay {
                                 "Оверлей"
                             } else {
@@ -182,7 +212,7 @@ fn action_menu(
                             if ui.selectable_label(selected, label).clicked() && !selected {
                                 let parent =
                                     (target_page.id != page.id).then(|| target_page.id.clone());
-                                retarget(action, &board.id, parent, overlay);
+                                retarget(action, Some(&board.id), parent, overlay);
                             }
                         }
                     };
@@ -209,6 +239,7 @@ fn action_menu(
 fn action_options(ui: &mut Ui, action: &mut Click, draft: &mut Draft<'_>) {
     if let Click::OpenOverlay {
         placement,
+        relative_to,
         background,
         close_outside,
         toggle,
@@ -218,6 +249,33 @@ fn action_options(ui: &mut Ui, action: &mut Click, draft: &mut Draft<'_>) {
         ui.checkbox(toggle, "Переключать оверлей");
         ui.checkbox(background, "Затемнение");
         ui.checkbox(close_outside, "Закрывать по нажатию снаружи");
+        let scene = draft
+            .scenes
+            .iter()
+            .find(|scene| scene.get(draft.id).is_some());
+        let anchor = relative_to.as_deref().map_or("Доска", |id| {
+            scene
+                .and_then(|s| s.get(id))
+                .map_or("Опора не найдена", |item| {
+                    item.layer.name.as_str()
+                })
+        });
+        egui::ComboBox::from_label("Относительно")
+            .selected_text(anchor)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(relative_to, None, "Доска");
+                if let Some(scene) = scene {
+                    let mut current = scene.get(draft.id);
+                    while let Some(item) = current {
+                        ui.selectable_value(
+                            relative_to,
+                            Some(item.layer.id.clone()),
+                            &item.layer.name,
+                        );
+                        current = item.parent.map(|i| &scene.items[i]);
+                    }
+                }
+            });
         let choices = [
             (Placement::Center, "По центру"),
             (Placement::TopLeft, "Вверху слева"),
@@ -352,60 +410,87 @@ fn actions(
     page: &Page,
     draft: &mut Draft<'_>,
 ) -> Properties {
+    const DEFAULT_DELAY_MS: u32 = 600;
     let mut click = layer.click.clone();
     let event = "При щелчке";
     ui.label(event);
     action_menu(ui, event, &mut click, pages, page, draft);
     let mut interactions = layer.interactions.clone();
     for (trigger, title) in [
+        (Trigger::Click, "Ещё при щелчке"),
         (Trigger::Enter, "При наведении"),
         (Trigger::Leave, "При уходе указателя"),
         (Trigger::Timer, "После задержки"),
         (Trigger::Press, "На время нажатия"),
         (Trigger::Over, "На время наведения"),
     ] {
-        let position = interactions
+        let positions: Vec<_> = interactions
             .iter()
-            .position(|event| Trigger::event(event) == trigger);
-        let current = position.map(|i| &interactions[i]);
-        let mut action = current.map_or(Click::None, |e| e.action().clone());
-        let mut delay_ms = if let Some(Interaction::AfterDelay { delay_ms, .. }) = current {
-            *delay_ms
-        } else {
-            1000
-        };
-        ui.push_id(trigger, |ui| {
-            egui::CollapsingHeader::new(title)
-                .default_open(current.is_some())
-                .show(ui, |ui| {
-                    if trigger == Trigger::Timer && !action.is_none() {
-                        draft.number(ui, "Задержка, мс", &mut delay_ms);
-                    }
-                    if matches!(trigger, Trigger::Press|Trigger::Over) {
-                        ui.weak("Когда жест закончится, оверлей вернётся в прежнее состояние. Переход на другую доску сохранится.");
-                    }
-                    action_menu(ui, title, &mut action, pages, page, draft);
-                });
-        });
-        if action.is_none() {
-            if let Some(position) = position {
-                interactions.remove(position);
-            }
-        } else {
-            let event = match trigger {
-                Trigger::Enter => Interaction::MouseEnter { action },
-                Trigger::Leave => Interaction::MouseLeave { action },
-                Trigger::Timer => Interaction::AfterDelay { action, delay_ms },
-                Trigger::Press => Interaction::MousePress { action },
-                Trigger::Over => Interaction::MouseOver { action },
-                Trigger::Click => continue,
-            };
-            if let Some(position) = position {
-                interactions[position] = event;
+            .enumerate()
+            .filter_map(|(i, event)| (Trigger::event(event) == trigger).then_some(i))
+            .collect();
+        if trigger == Trigger::Click && click.is_none() && positions.is_empty() {
+            continue;
+        }
+        let mut removed = 0;
+        for (slot, position) in positions
+            .iter()
+            .copied()
+            .map(Some)
+            .chain(std::iter::once(None))
+            .enumerate()
+        {
+            let position = position.map(|i| i - removed);
+            let current = position.map(|i| &interactions[i]);
+            let mut action = current.map_or(Click::None, |e| e.action().clone());
+            let mut delay_ms = if let Some(Interaction::AfterDelay { delay_ms, .. }) = current {
+                *delay_ms
             } else {
-                interactions.push(event);
+                DEFAULT_DELAY_MS
+            };
+            ui.push_id((trigger, slot), |ui| {
+                let heading = if slot > 0 { format!("+ {title}") } else { title.to_owned() };
+                egui::CollapsingHeader::new(heading)
+                    .default_open(current.is_some())
+                    .show(ui, |ui| {
+                        if trigger == Trigger::Timer && !action.is_none() {
+                            draft.number(ui, "Задержка, мс", &mut delay_ms);
+                        }
+                        if matches!(trigger, Trigger::Press | Trigger::Over) {
+                            ui.weak("Когда жест закончится, оверлей вернётся в прежнее состояние. Переход на другую доску сохранится.");
+                        }
+                        action_menu(ui, title, &mut action, pages, page, draft);
+                    });
+            });
+            if action.is_none() {
+                if let Some(position) = position {
+                    interactions.remove(position);
+                    removed += 1;
+                }
+            } else {
+                let event = match trigger {
+                    Trigger::Enter => Interaction::MouseEnter { action },
+                    Trigger::Leave => Interaction::MouseLeave { action },
+                    Trigger::Timer => Interaction::AfterDelay { action, delay_ms },
+                    Trigger::Press => Interaction::MousePress { action },
+                    Trigger::Over => Interaction::MouseOver { action },
+                    Trigger::Click => Interaction::Click { action },
+                };
+                if let Some(position) = position {
+                    interactions[position] = event;
+                } else {
+                    interactions.push(event);
+                }
             }
         }
+    }
+    if !layer.click.is_none()
+        && click.is_none()
+        && let Some(i) = interactions
+            .iter()
+            .position(|e| matches!(e, Interaction::Click { .. }))
+    {
+        click = interactions.remove(i).action().clone();
     }
     Properties {
         click: (click != layer.click).then_some(click),

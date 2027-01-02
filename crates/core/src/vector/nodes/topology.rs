@@ -1,5 +1,11 @@
 use super::{Contour, NodeId, Nodes};
 
+#[derive(Clone, Copy)]
+enum Cut {
+    Nodes,
+    Segments,
+}
+
 impl Contour {
     fn reverse(&mut self) {
         self.nodes.reverse();
@@ -26,7 +32,7 @@ impl Contour {
         }
     }
 
-    fn separate(&self, cuts: &[NodeId], result: &mut Vec<Self>) {
+    fn separate(&self, cuts: &[NodeId], cut: Cut, result: &mut Vec<Self>) {
         if cuts.is_empty() || self.nodes.len() < 2 {
             result.push(self.clone());
             return;
@@ -46,7 +52,7 @@ impl Contour {
             let next = (index + 1) % count;
             if selected[index] {
                 piece.finish_piece(result);
-                if selected[next] {
+                if matches!(cut, Cut::Segments) || selected[next] {
                     continue;
                 }
             }
@@ -62,12 +68,34 @@ impl Contour {
 }
 
 impl Nodes {
-    pub(super) fn separate(&mut self, mut selected: &[NodeId]) -> Result<(), String> {
+    pub(super) fn separate(&mut self, selected: &[NodeId]) -> Result<(), String> {
+        self.cut(selected, Cut::Nodes)
+    }
+
+    /// Разрывает контуры только по выбранным рёбрам, оставляя участки между ними целыми.
+    ///
+    /// # Errors
+    /// Отказывает при неизвестном ребре или попытке удалить последний участок пути.
+    pub fn remove_segments(&mut self, mut starts: Vec<NodeId>) -> Result<(), String> {
+        if starts.iter().any(|&[part, index]| {
+            self.0
+                .get(part)
+                .and_then(|contour| contour.segment(index))
+                .is_none()
+        }) {
+            return Err("select existing path segments".into());
+        }
+        starts.sort_unstable();
+        starts.dedup();
+        self.cut(&starts, Cut::Segments)
+    }
+
+    fn cut(&mut self, mut selected: &[NodeId], cut: Cut) -> Result<(), String> {
         let mut result = Vec::new();
         for (index, contour) in self.0.iter().enumerate() {
             let end = selected.partition_point(|id| id[0] == index);
             let (cuts, remaining) = selected.split_at(end);
-            contour.separate(cuts, &mut result);
+            contour.separate(cuts, cut, &mut result);
             selected = remaining;
         }
         if !result.iter().any(|contour| contour.nodes.len() > 1) {

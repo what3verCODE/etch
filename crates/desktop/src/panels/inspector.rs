@@ -1,5 +1,6 @@
 mod caps;
 mod constraints;
+pub(super) use constraints::common;
 mod corners;
 mod effects;
 mod exports;
@@ -24,10 +25,19 @@ use std::{collections::HashMap, sync::Arc};
 
 #[derive(Default)]
 pub struct Inspector {
+    pub(super) swap: Option<Box<super::assets::SwapPicker>>,
     fields: HashMap<Id, Draft>,
     exclusion: Option<viewer::Exclusion>,
     corners: Option<(String, bool)>,
+    fragment: Option<(String, usize)>,
     swatches: HashMap<String, (u64, [u8; 3])>,
+}
+
+struct PaintFields<'a> {
+    inspector: &'a mut Inspector,
+    base: u64,
+    id: &'a str,
+    invalid: bool,
 }
 
 struct Draft {
@@ -35,6 +45,7 @@ struct Draft {
     original: String,
     base: u64,
     layers: Vec<Arc<Layer>>,
+    composition: Option<crate::text_edit::Composition<()>>,
 }
 
 impl Inspector {
@@ -105,15 +116,31 @@ impl Inspector {
             original: current.unwrap_or_default().into(),
             base: revision,
             layers: Vec::new(),
+            composition: None,
         });
-        let active = multiline && ui.memory(|memory| memory.has_focus(id));
-        let cancel =
-            active && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
-        let submit =
-            active && ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::Enter));
+        if multiline {
+            crate::text_edit::Composition::prepare(
+                &mut draft.composition,
+                ui,
+                id,
+                &mut draft.value,
+                &mut (),
+            );
+        }
+        if multiline && draft.composition.is_none() {
+            crate::text_edit::navigate(ui, id, &draft.value);
+        }
+        let submit = multiline
+            && draft.composition.is_none()
+            && ui.memory(|memory| memory.has_focus(id))
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
         let (input, role) = if multiline {
             (
                 TextEdit::multiline(&mut draft.value)
+                    .return_key(crate::text_edit::paragraph_key(
+                        ui,
+                        draft.composition.is_some(),
+                    ))
                     .desired_rows(1)
                     .event_filter(egui::EventFilter {
                         tab: false,
@@ -144,7 +171,7 @@ impl Inspector {
                 .max_height(144.)
                 .show(ui, |ui| ui.add(input))
                 .inner
-                .on_hover_text("Enter — новая строка · Ctrl+Enter — сохранить · Esc — отменить")
+                .on_hover_text("Enter — новая строка · Esc — завершить ввод")
         } else {
             ui.add(input).on_hover_text(key.1)
         };
@@ -152,9 +179,9 @@ impl Inspector {
         if !response.enabled() {
             return None;
         }
-        if cancel || submit {
+        if submit {
             response.surrender_focus();
-            return (submit && draft.original != draft.value).then_some(draft);
+            return (draft.original != draft.value).then_some(draft);
         }
         if response.has_focus() {
             if draft.layers.is_empty() {
@@ -239,9 +266,10 @@ impl Editor {
             ui.colored_label(self.colors.dim, reason);
             return;
         }
+        self.flatten_button(ui, scene, false);
         if let Some(item) = selected {
             self.layer_properties(ui, item, scene);
-            if !matches!(item.layer.kind, Kind::SvgDefinitions) {
+            if !matches!(item.layer.kind, Kind::SvgDefinitions { .. }) {
                 self.preset_controls(ui, item, scene);
             }
         } else {
@@ -253,7 +281,13 @@ impl Editor {
             for (icon, label) in [
                 (Icon::ArrowUp, "На слой выше"),
                 (Icon::ArrowDown, "На слой ниже"),
-                (Icon::Copy, "Дублировать   Ctrl+D"),
+                (
+                    Icon::Copy,
+                    &format!(
+                        "Дублировать   {}",
+                        crate::style::shortcut(ui, egui::Modifiers::COMMAND, Key::D)
+                    ),
+                ),
                 (Icon::Bin, "Удалить   Del"),
             ] {
                 let rect = ui.allocate_space(vec2(32., 32.)).1;
@@ -324,7 +358,7 @@ impl Editor {
         ui.checkbox(&mut self.preferences.rulers, "Линейки");
     }
 
-    fn align_controls(&mut self, ui: &mut Ui, scene: &Scene, targets: &Targets<'_>) {
+    pub(super) fn align_controls(&mut self, ui: &mut Ui, scene: &Scene, targets: &Targets<'_>) {
         ui.horizontal(|ui| {
             if !targets.can_align() {
                 ui.disable();
@@ -428,15 +462,17 @@ impl Editor {
                 },
             );
         }
-        self.fragment_controls(ui, layer);
+        if self.inline.is_none() {
+            self.fragment_controls(ui, layer);
+        }
         section_title(ui, "РАЗМЕРЫ И ПОЛОЖЕНИЕ");
         let preview = self.canvas.local_frame(scene, item);
-        let Bounds {
-            x,
-            y,
-            width,
-            height,
-        } = preview.bounds;
+        let Bounds { x, y, .. } = preview.bounds;
+        let Bounds { width, height, .. } = self
+            .inline
+            .as_mut()
+            .filter(|draft| draft.edits(&layer.id))
+            .map_or(preview.bounds, |draft| draft.bounds(item, scene));
         ui.columns(2, |columns| {
             self.number(&mut columns[0], layer, "W", width);
             self.number(&mut columns[1], layer, "H", height);
@@ -459,7 +495,17 @@ impl Editor {
         self.corner_controls(ui, item);
         ui.separator();
         self.number(ui, layer, "Непрозрачность, %", layer.opacity * 100.);
-        if !matches!(layer.kind, Kind::SvgDefinitions) {
+        if matches!(layer.kind, Kind::Text { .. }) {
+            self.text_controls(ui, layer, revision);
+            if self
+                .inline
+                .as_ref()
+                .is_none_or(|draft| !draft.edits(&layer.id))
+            {
+                self.fill_controls(ui, layer, revision);
+            }
+        }
+        if !matches!(layer.kind, Kind::SvgDefinitions { .. }) {
             self.effect_controls(ui, layer, revision);
         }
         self.binding_controls(ui, layer);
@@ -472,17 +518,13 @@ impl Editor {
         if matches!(layer.kind, Kind::Board { .. }) {
             self.board_display(ui, layer);
         }
+        if !matches!(layer.kind, Kind::Text { .. }) {
+            self.fill_controls(ui, layer, revision);
+        }
         if let Kind::Image { asset, fit } = &layer.kind {
             self.image_controls(ui, layer, asset, *fit);
-            self.stroke_controls(ui, item, scene, revision);
-            return;
         }
-        self.fill_controls(ui, layer, revision);
-        if matches!(layer.kind, Kind::Text { .. }) {
-            self.text_controls(ui, layer, revision);
-        } else {
-            self.stroke_controls(ui, item, scene, revision);
-        }
+        self.stroke_controls(ui, item, scene, revision);
     }
 
     fn board_display(&mut self, ui: &mut Ui, layer: &Layer) {
@@ -512,57 +554,76 @@ impl Editor {
         }
     }
 
+    /// Одна секция управляет обычным слоем и текущим выделением открытого редактора.
     fn text_controls(&mut self, ui: &mut Ui, layer: &Layer, revision: u64) {
-        if let Kind::Text {
-            text,
-            size,
-            weight,
-            line_height,
-            tracking,
-            family,
-            options,
-            ..
-        } = &layer.kind
-        {
-            ui.separator();
-            section_title(ui, "ТЕКСТ");
-            self.text_options(ui, layer, options);
-            if let Some(draft) =
-                self.inspector
-                    .input(ui, (&layer.id, "Текст"), Some(text), revision, &[], true)
-            {
-                self.update_field(
-                    draft.base,
-                    layer,
-                    Properties {
-                        text: Some(draft.value),
-                        ..Properties::default()
-                    },
-                );
-            }
-            self.number(ui, layer, "Размер", *size);
-            ui.horizontal(|ui| {
-                ui.colored_label(self.colors.dim, "Шрифт");
-                if let Some((base, name)) =
-                    self.inspector
-                        .field(ui, (&layer.id, "Шрифт"), family, revision)
-                {
-                    self.update_field(
-                        base,
-                        layer,
-                        Properties {
-                            family: Some(name.trim().into()),
-                            ..Properties::default()
-                        },
-                    );
+        use crate::text_edit::{self, Action, Values};
+        let (
+            Kind::Text {
+                text,
+                options,
+                ranges,
+                ..
+            },
+            Some(base),
+        ) = (&layer.kind, layer.text_style())
+        else {
+            return;
+        };
+        let draft = self.inline.as_ref().filter(|draft| draft.edits(&layer.id));
+        let values = draft.map_or_else(
+            || Values::layer(base, options, text, ranges),
+            |draft| draft.values(base, options),
+        );
+        let opening = draft.is_some_and(crate::text_edit::TextDraft::opening);
+        let mut action = None;
+        let editing = draft.is_some();
+        let response = ui
+            .scope(|ui| {
+                ui.separator();
+                section_title(ui, "ТЕКСТ");
+                action = text_edit::controls(ui, &values);
+                if editing {
+                    match self.inspector.text_paint(ui, layer, revision, values.style) {
+                        Ok(Some(paint)) => action = Some(Action::Inline(paint)),
+                        Ok(None) => (),
+                        Err(error) => self.error = Some(error),
+                    }
                 }
-            });
-            if !family.is_empty() && !etch_exchange::fonts::available(family) {
-                ui.colored_label(self.colors.dim, "Шрифт не найден, показана замена");
+            })
+            .response;
+        if opening && !ui.clip_rect().contains_rect(response.rect) {
+            response.scroll_to_me_animation(
+                Some(egui::Align::Center),
+                egui::style::ScrollAnimation::none(),
+            );
+        }
+        if let Some(draft) = self.inline.as_mut().filter(|draft| draft.edits(&layer.id)) {
+            if let Err(message) =
+                draft.panel(ui.ctx(), response.contains_pointer(), action, base, options)
+            {
+                self.error = Some(message);
             }
-            self.number(ui, layer, "Насыщенность", f32::from(*weight));
-            self.number(ui, layer, "Интерлиньяж", *line_height);
-            self.number(ui, layer, "Трекинг", *tracking);
+            return;
+        }
+        if let Some(action) = action {
+            match action.layer(options, text, ranges) {
+                Ok(fields) => self.update_field(revision, layer, fields),
+                Err(message) => self.error = Some(message),
+            }
+        }
+        self.typography_link(ui, layer, options);
+        if let Some(draft) =
+            self.inspector
+                .input(ui, (&layer.id, "Текст"), Some(text), revision, &[], true)
+        {
+            self.update_field(
+                draft.base,
+                layer,
+                Properties {
+                    text: Some(draft.value),
+                    ..Properties::default()
+                },
+            );
         }
     }
 
@@ -575,7 +636,6 @@ impl Editor {
     ) {
         use etch_core::media::Fit;
         let [w, h] = self.view.state.document.images[asset].size();
-        section_title(ui, "ИЗОБРАЖЕНИЕ");
         ui.weak(format!("{w} × {h} px"));
         let mut next = fit;
         ui.horizontal_wrapped(|ui| {
@@ -584,10 +644,19 @@ impl Editor {
             ui.selectable_value(&mut next, Fit::Stretch, "Растянуть");
         });
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Кадрировать…").clicked() {
+            let modifier = style::keys(ui, egui::Modifiers::COMMAND);
+            if ui
+                .button("Кадрировать…")
+                .on_hover_text(format!(
+                    "Для обрезки на холсте удерживай {modifier} и тяни край рамки"
+                ))
+                .clicked()
+            {
                 self.open_crop(layer, asset, fit);
             }
-            if matches!(fit, Fit::Crop(_)) && ui.button("Сбросить кадр").clicked() {
+            if matches!(fit, Fit::Crop(_) | Fit::Window { .. })
+                && ui.button("Сбросить кадр").clicked()
+            {
                 next = Fit::Cover;
             }
         });
@@ -689,7 +758,20 @@ fn numeric_fields(
                 return Err("Укажи целое число от 1 до 1000");
             }
         }
-        "Интерлиньяж" => fields.line_height = Some(value),
+        "Интерлиньяж" => {
+            fields.line_height = Some(value);
+            if let Kind::Text { options, .. } = &layer.kind
+                && options
+                    .paragraphs
+                    .as_slice()
+                    .iter()
+                    .any(|p| p.line_height.is_some())
+            {
+                let mut next = options.clone();
+                next.paragraphs.reset(|p| p.line_height = None);
+                fields.text_options = Some(next);
+            }
+        }
         "Трекинг" => fields.tracking = Some(value),
         "Непрозрачность, %" => fields.opacity = Some(value / 100.),
         "Заливка, %" => fields.fill_opacity = Some(value / 100.),

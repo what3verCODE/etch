@@ -61,6 +61,7 @@ fn key_author(role: Actor, member: Option<&Member>) -> String {
 struct Server {
     store: Store,
     capacity: storage::Capacity,
+    validation: etch_core::document::ValidationCache,
     registry: team::Registry,
     cursor: u64,
     documents: BTreeMap<String, Entry>,
@@ -126,6 +127,7 @@ impl Server {
             registry,
             store,
             capacity: storage::Capacity::new(etch_core::transport::MAX_JSON as usize),
+            validation: etch_core::document::ValidationCache::default(),
             documents,
             readers: BTreeMap::new(),
             selections: BTreeMap::new(),
@@ -413,7 +415,12 @@ impl Server {
                 if label.trim().is_empty() || label.len() > 512 {
                     return Err("invalid change label".into());
                 }
-                (state.document.apply(operations)?, label.clone())
+                (
+                    state
+                        .document
+                        .apply_with_cache(operations, &mut self.validation)?,
+                    label.clone(),
+                )
             }
             Action::Undo { revision, .. } => return self.undo(state, actor, *revision),
             Action::Comment { anchor, text } => {
@@ -475,7 +482,9 @@ impl Server {
             }
             _ => return Err("no inverse for revision".into()),
         };
-        let applied = state.document.revert(&inverse)?;
+        let applied = state
+            .document
+            .revert_with_cache(&inverse, &mut self.validation)?;
         Ok(changed(state, actor, applied, label, Some(revision)))
     }
 }
@@ -1574,6 +1583,33 @@ mod tests {
                 )
                 .is_err()
         );
+        let original = server.snapshot("demo").expect("state after redo");
+        check_version_backup(dir.path(), &original, &current.document);
+    }
+
+    /// Проверяем отмену в новом профиле после восстановления полной истории.
+    fn check_version_backup(dir: &Path, original: &Snapshot, previous: &Document) {
+        let archive = dir.join("versions.etchbackup");
+        backup(dir, None, &archive).expect("verify both restorations");
+        let copy = tempfile::tempdir().expect("copy");
+        restore_backup(copy.path(), None, &archive).expect("restore history");
+        let mut copy = Server::open(copy.path(), None).expect("open restored profile");
+        assert_eq!(copy.snapshot("demo").expect("copy").as_ref(), original);
+        copy.write(
+            Actor::Designer,
+            &write(
+                "undo-again",
+                Action::Undo {
+                    base: 38,
+                    revision: 38,
+                },
+            ),
+        )
+        .expect("undo restored version on new host");
+        assert_eq!(
+            &copy.snapshot("demo").expect("after undo").document,
+            previous
+        );
     }
 
     fn add_and_move_past_checkpoint(server: &mut Server) -> Operation {
@@ -1923,6 +1959,455 @@ mod tests {
             server.handle(Actor::Agent, 2, unknown),
             Ok(Reply::Snapshot(_, _))
         ));
+    }
+
+    /// При чтении старого профиля сервис может обнаружить последнюю разрешённую длину хвоста.
+    #[test]
+    fn first_write_after_restart_accepts_the_last_valid_tail_and_seals_it() {
+        let dir = tempfile::tempdir().expect("profile");
+        let mut server = create(dir.path());
+        for seq in 2..=32 {
+            let mark = write(
+                &format!("v{seq}"),
+                Action::SaveVersion {
+                    base: 0,
+                    name: format!("V{seq}"),
+                },
+            );
+            server.write(Actor::Designer, &mark).expect("append");
+        }
+        drop(server);
+        let db = rusqlite::Connection::open(dir.path().join("etch.sqlite3")).expect("database");
+        db.execute("UPDATE etch_events SET checkpoint=NULL WHERE seq=32", [])
+            .expect("leave 31 events");
+        let mut server = Server::open(dir.path(), None).expect("restart");
+        let receipt = server
+            .write(Actor::Designer, &movement())
+            .expect("last valid tail");
+        assert_eq!(receipt.sequence, 33);
+        let last: i64 = db
+            .query_row(
+                "SELECT MAX(seq) FROM etch_events WHERE checkpoint IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .expect("new checkpoint");
+        assert_eq!(last, 33);
+        assert!(server.checkpoint_candidate("demo").is_none());
+        assert!(server.idle_checkpoint().is_none());
+    }
+
+    /// Повреждение индекса между загрузкой и первой записью не должно скрываться новым снимком.
+    #[test]
+    fn an_inconsistent_checkpoint_index_prevents_the_first_append_after_restart() {
+        for damage in [
+            "UPDATE etch_events SET checkpoint=NULL WHERE seq=32; UPDATE etch_events SET seq=0 WHERE seq=1",
+            "UPDATE etch_events SET seq=40 WHERE seq=32",
+            "UPDATE etch_events SET checkpoint=NULL WHERE seq=32",
+        ] {
+            let dir = tempfile::tempdir().expect("profile");
+            let mut server = create(dir.path());
+            for seq in 2..=33 {
+                let key = format!("v{seq}");
+                server
+                    .write(
+                        Actor::Designer,
+                        &write(
+                            &key,
+                            Action::SaveVersion {
+                                base: 0,
+                                name: key.clone(),
+                            },
+                        ),
+                    )
+                    .expect("save");
+            }
+            drop(server);
+            let mut server = Server::open(dir.path(), None).expect("reopen");
+            let previous = server.snapshot("demo").expect("warm");
+            let db = rusqlite::Connection::open(dir.path().join("etch.sqlite3")).expect("database");
+            db.execute_batch(damage).expect("damage checkpoint index");
+            let error = server
+                .write(Actor::Designer, &movement())
+                .expect_err("unsafe snapshot position");
+            assert!(error.contains("invalid journal tail"), "{error}");
+            assert_eq!(server.snapshot("demo").expect("unchanged"), previous);
+            let events: i64 = db
+                .query_row("SELECT COUNT(*) FROM etch_events", [], |row| row.get(0))
+                .expect("event count");
+            assert_eq!(events, 33);
+        }
+    }
+
+    /// Документ среднего размера продолжает использовать фиксированный шаг без дополнительной записи в паузе.
+    #[test]
+    fn medium_files_keep_the_synchronous_schedule_and_do_not_queue_idle_snapshots() {
+        let dir = tempfile::tempdir().expect("profile");
+        let mut server = Server::open(dir.path(), None).expect("profile");
+        let start = write(
+            "create",
+            Action::Create {
+                document: checkpoint_document(1),
+                project: None,
+            },
+        );
+        server.write(Actor::Designer, &start).expect("create");
+        for seq in 2..=32 {
+            let mark = write(
+                &format!("v{seq}"),
+                Action::SaveVersion {
+                    base: 0,
+                    name: format!("V{seq}"),
+                },
+            );
+            server.write(Actor::Designer, &mark).expect("save");
+            assert!(server.checkpoint_candidate("demo").is_none());
+            assert!(server.idle_checkpoint().is_none());
+        }
+        let db = rusqlite::Connection::open(dir.path().join("etch.sqlite3")).expect("database");
+        let last: i64 = db
+            .query_row(
+                "SELECT MAX(seq) FROM etch_events WHERE checkpoint IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .expect("synchronous checkpoint");
+        assert_eq!(last, 32);
+    }
+
+    /// Число досок задаёт размер документа выше или ниже порога фоновой записи.
+    fn checkpoint_document(boards: usize) -> Document {
+        let mut data = Document::benchmark();
+        data.id = "demo".into();
+        data.pages[0].layers.truncate(boards);
+        for board in &mut data.pages[0].layers {
+            let Kind::Board { children } = &mut Arc::make_mut(board).kind else {
+                panic!("board");
+            };
+            for layer in children {
+                if let Kind::Text { text, .. } = &mut Arc::make_mut(layer).kind {
+                    *text = "a".repeat(45_000);
+                }
+            }
+        }
+        data
+    }
+
+    /// Проверяем запись готового снимка поверх раннего события и резервный путь без фонового потока.
+    #[test]
+    fn deferred_snapshots_keep_the_tail_readable_before_and_after_a_late_result() {
+        use super::storage::checkpoint::Prepared;
+        let dir = tempfile::tempdir().expect("profile");
+        let mut server = Server::open(dir.path(), None).expect("start");
+        let create = write(
+            "first",
+            Action::Create {
+                document: checkpoint_document(4),
+                project: None,
+            },
+        );
+        server
+            .write(Actor::Designer, &create)
+            .expect("large document");
+        let save = |server: &mut Server, seq| {
+            let key = format!("version-{seq}");
+            let request = write(
+                &key,
+                Action::SaveVersion {
+                    base: 0,
+                    name: key.clone(),
+                },
+            );
+            let receipt = server.write(Actor::Designer, &request).expect("save");
+            assert_eq!(receipt.sequence, seq);
+        };
+        for seq in 2..=30 {
+            save(&mut server, seq);
+            if seq == 8 {
+                assert!(server.idle_checkpoint().is_none());
+            }
+            if seq == 9 {
+                let pending = server.idle_checkpoint().expect("after eight edits");
+                assert_eq!(pending.sequence, 9);
+            }
+        }
+        assert!(server.checkpoint_candidate("demo").is_none());
+        save(&mut server, 31);
+        let earlier = server
+            .checkpoint_candidate("demo")
+            .expect("background snapshot");
+        save(&mut server, 32);
+        let first = server.snapshot("demo").expect("after write");
+        assert_eq!(
+            server.store.at("demo", 32).expect("before compression"),
+            *first
+        );
+        let ready = Prepared::new(&earlier).expect("prepare");
+        ready.install(&mut server).expect("save earlier snapshot");
+        assert_eq!(server.store.at("demo", 31).expect("snapshot"), *earlier);
+        assert_eq!(
+            server.store.at("demo", 32).expect("newer edit survives"),
+            *first
+        );
+        drop(server);
+
+        let mut server = Server::open(dir.path(), None).expect("restart");
+        for seq in 33..=61 {
+            save(&mut server, seq);
+        }
+        let late = server.checkpoint_candidate("demo").expect("next snapshot");
+        save(&mut server, 62);
+        save(&mut server, 63);
+        let delayed = Prepared::new(&late).expect("late result");
+        delayed.install(&mut server).expect("already covered");
+        let expected = server.snapshot("demo").expect("latest");
+        let db = rusqlite::Connection::open(dir.path().join("etch.sqlite3")).expect("database");
+        let sequences: String = db.query_row(
+            "SELECT group_concat(seq,',' ORDER BY seq) FROM etch_events WHERE checkpoint IS NOT NULL", [],
+            |row| row.get(0),
+        ).expect("checkpoints");
+        assert_eq!(sequences, "1,31,63");
+        assert!(server.idle_checkpoint().is_none());
+        drop(server);
+        let mut server = Server::open(dir.path(), None).expect("reopen");
+        assert_eq!(server.snapshot("demo").expect("all 63 events"), expected);
+        for seq in 64..=82 {
+            save(&mut server, seq);
+        }
+        let last = server.idle_checkpoint().expect("session with a tail of 19");
+        Prepared::new(&last)
+            .expect("snapshot")
+            .install(&mut server)
+            .expect("save");
+        assert!(server.idle_checkpoint().is_none());
+        assert_eq!(server.store.at("demo", 82).expect("latest session"), *last);
+        let archive = dir.path().join("copy.etchbackup");
+        assert_eq!(
+            backup(dir.path(), None, &archive)
+                .expect("readable history")
+                .events,
+            82
+        );
+    }
+
+    /// На открытии нельзя достраивать документ поверх повреждённого снимка.
+    #[test]
+    fn reopening_rejects_lost_checkpoints_and_mismatched_identity_or_sequence() {
+        for damage in [
+            "UPDATE etch_events SET checkpoint=NULL WHERE seq=64",
+            "UPDATE etch_events SET checkpoint=json_set(checkpoint,'$.document.id','other') WHERE seq=64",
+            "UPDATE etch_events SET checkpoint=json_set(checkpoint,'$.sequence',63) WHERE seq=64",
+        ] {
+            let dir = tempfile::tempdir().expect("profile");
+            let mut server = create(dir.path());
+            let final_seq = if damage.contains("NULL") { 65 } else { 64 };
+            for n in 2..=final_seq {
+                let key = format!("version-{n}");
+                let version = write(
+                    &key,
+                    Action::SaveVersion {
+                        base: 0,
+                        name: key.clone(),
+                    },
+                );
+                server.write(Actor::Designer, &version).expect("version");
+            }
+            drop(server);
+            let db = rusqlite::Connection::open(dir.path().join("etch.sqlite3")).expect("database");
+            assert_eq!(db.execute(damage, []).expect("damage"), 1);
+            let mut server = Server::open(dir.path(), None).expect("catalog");
+            assert!(server.snapshot("demo").is_err(), "{damage}");
+            assert!(backup(dir.path(), None, &dir.path().join("copy.etchbackup")).is_err());
+        }
+    }
+
+    /// Проверяем ссылки на сохранённые версии и на отменённые восстановления, даже если макеты равны.
+    #[test]
+    fn a_backup_rejects_rewrites_of_a_version_restore_and_its_undo() {
+        let dir = tempfile::tempdir().expect("profile");
+        let mut server = create(dir.path());
+        let mark = Action::SaveVersion {
+            base: 0,
+            name: "One".into(),
+        };
+        server
+            .write(Actor::Designer, &write("mark", mark))
+            .expect("version");
+        let restore = Action::RestoreVersion {
+            base: 0,
+            version: 2,
+        };
+        server
+            .write(Actor::Designer, &write("restore", restore))
+            .expect("restore");
+        let undo = Action::Undo {
+            base: 1,
+            revision: 1,
+        };
+        server
+            .write(Actor::Designer, &write("undo", undo))
+            .expect("undo");
+        drop(server);
+        let db = rusqlite::Connection::open(dir.path().join("etch.sqlite3")).expect("database");
+        for (seq, field) in [
+            (3, "$.request.action.version"),
+            (3, "$.update.event.Restored.previous"),
+            (3, "$.update.event.Restored.change.sequence"),
+            (4, "$.update.receipt.revision"),
+            (4, "$.update.event.Restored.change.revision"),
+            (4, "$.request.action.revision"),
+        ] {
+            let original: String = db
+                .query_row("SELECT record FROM etch_events WHERE seq=?1", [seq], |r| {
+                    r.get(0)
+                })
+                .expect("original");
+            db.execute(
+                "UPDATE etch_events SET record=json_set(record,?1,?2) WHERE seq=?3",
+                rusqlite::params![field, i32::from(seq == 3), seq],
+            )
+            .expect("damage");
+            let archive = dir.path().join("invalid.etchbackup");
+            assert!(backup(dir.path(), None, &archive).is_err(), "{field}");
+            assert!(!archive.exists());
+            db.execute(
+                "UPDATE etch_events SET record=?1 WHERE seq=?2",
+                rusqlite::params![original, seq],
+            )
+            .expect("repair");
+        }
+        backup(dir.path(), None, &dir.path().join("valid.etchbackup")).expect("clean backup");
+        // Согласованные между собой событие и снимок не могут перепрыгнуть ревизию.
+        db.execute(
+            "UPDATE etch_events SET record=json_set(record,
+                '$.update.event.Restored.change.revision', 3, '$.update.receipt.revision', 3),
+                checkpoint=json_set(checkpoint, '$.revision', 3, '$.history[1].revision', 3)
+                WHERE seq=4",
+            [],
+        )
+        .expect("revision gap");
+        assert!(backup(dir.path(), None, &dir.path().join("gap.etchbackup")).is_err());
+    }
+
+    /// Чтение по ключу запроса должно сверить номер даже без попытки применить событие.
+    #[test]
+    fn status_rejects_an_acknowledgement_for_another_sequence() {
+        let dir = tempfile::tempdir().expect("profile");
+        let mut server = create(dir.path());
+        server.write(Actor::Agent, &movement()).expect("edit");
+        let db = rusqlite::Connection::open(dir.path().join("etch.sqlite3")).expect("database");
+        db.execute("UPDATE etch_events SET record=json_set(record, '$.update.receipt.sequence', 1) WHERE seq=2", [])
+            .expect("damage");
+        let status = Request::Status {
+            document: "demo".into(),
+            key: "move".into(),
+        };
+        assert!(server.handle(Actor::Agent, 1, status).is_err());
+    }
+
+    /// По повреждённому индексу статус чужой операции не возвращается.
+    #[test]
+    fn a_mismatched_retry_index_never_acknowledges_someone_elses_edit() {
+        let dir = tempfile::tempdir().expect("profile");
+        let mut server = create(dir.path());
+        server.write(Actor::Agent, &movement()).expect("edit");
+        let db = rusqlite::Connection::open(dir.path().join("etch.sqlite3")).expect("database");
+        db.execute("UPDATE etch_events SET author='Designer' WHERE seq=2", [])
+            .expect("damage");
+        assert!(server.write(Actor::Designer, &movement()).is_err());
+        assert!(server.store.get("demo", 2).is_err());
+        let status = Request::Status {
+            document: "demo".into(),
+            key: "move".into(),
+        };
+        assert!(server.handle(Actor::Designer, 1, status).is_err());
+    }
+
+    /// Пропущенная запись в конце диапазона так же опасна, как разрыв внутри него.
+    #[test]
+    fn replay_and_incremental_reads_require_the_complete_requested_journal_range() {
+        let dir = tempfile::tempdir().expect("profile");
+        let mut server = create(dir.path());
+        server.write(Actor::Agent, &movement()).expect("first");
+        let before = server.snapshot("demo").expect("state");
+        let save = Action::SaveVersion {
+            base: 1,
+            name: "One".into(),
+        };
+        server
+            .write(Actor::Designer, &write("save", save))
+            .expect("second");
+        let last = server.snapshot("demo").expect("last");
+        let capacity = &server.capacity;
+        let store = &mut server.store;
+        assert_eq!(store.at("demo", 2).expect("earlier"), *before);
+        assert_eq!(store.at("demo", 3).expect("latest"), *last);
+        let updates = store
+            .updates("demo", 1, 3, capacity)
+            .expect("read")
+            .expect("updates");
+        assert_eq!(
+            updates
+                .iter()
+                .map(|u| u.receipt.sequence)
+                .collect::<Vec<_>>(),
+            [2, 3]
+        );
+        assert!(
+            store
+                .updates("demo", 3, 3, capacity)
+                .expect("no changes")
+                .expect("empty")
+                .is_empty()
+        );
+        assert!(store.at("demo", 4).is_err());
+        assert!(store.updates("demo", 1, 4, capacity).is_err());
+
+        let db = rusqlite::Connection::open(dir.path().join("etch.sqlite3")).expect("database");
+        db.execute("UPDATE etch_events SET retry_key='other' WHERE seq=2", [])
+            .expect("damage");
+        assert!(store.at("demo", 3).is_err());
+        assert!(store.updates("demo", 1, 3, capacity).is_err());
+        db.execute("DELETE FROM etch_events WHERE seq=2", [])
+            .expect("gap");
+        assert!(store.at("demo", 3).is_err());
+        assert!(store.updates("demo", 1, 3, capacity).is_err());
+    }
+
+    /// Повреждение старых записей блокирует новый архив, предыдущая копия остаётся доступной.
+    #[test]
+    fn damaged_history_before_the_last_checkpoint_cannot_be_sealed_as_a_valid_backup() {
+        for damage in [
+            "UPDATE etch_events SET record='{' WHERE seq=2",
+            "UPDATE etch_events SET record=json_set(record, '$.update.receipt.sequence', 0) WHERE seq=2",
+            "UPDATE etch_events SET record=json_set(record, '$.request.document', 'other') WHERE seq=2",
+            "UPDATE etch_events SET record=json_set(record, '$.update.receipt.document', 'other') WHERE seq=2",
+            "UPDATE etch_events SET record=json_set(record, '$.update.receipt.revision', 1) WHERE seq=1",
+            "UPDATE etch_events SET record=json_set(record, '$.update.event', 'Created') WHERE seq=2",
+            "UPDATE etch_events SET record=json_set(record, '$.update.event', 'Invalid') WHERE seq=1",
+            "UPDATE etch_events SET checkpoint=(SELECT checkpoint FROM etch_events WHERE seq=1) WHERE seq=32",
+            "UPDATE etch_events SET checkpoint=json_set(checkpoint, '$.document.name', 'Other') WHERE seq=32",
+            "UPDATE etch_events SET checkpoint=NULL WHERE seq=32",
+            "UPDATE etch_events SET checkpoint='{' WHERE seq=1",
+            "UPDATE etch_events SET retry_key='other' WHERE seq=2",
+            "UPDATE etch_events SET author='other' WHERE seq=2",
+            "UPDATE etch_events SET record=(SELECT record FROM etch_events WHERE seq=3) WHERE seq=2",
+            "UPDATE etch_events SET checkpoint=(SELECT checkpoint FROM etch_events WHERE seq=32) WHERE seq=1",
+        ] {
+            let dir = tempfile::tempdir().expect("profile");
+            let mut server = create(dir.path());
+            add_and_move_past_checkpoint(&mut server);
+            drop(server);
+            let db = rusqlite::Connection::open(dir.path().join("etch.sqlite3")).expect("open");
+            let original = dir.path().join("valid.etchbackup");
+            backup(dir.path(), None, &original).expect("valid backup");
+            assert_eq!(db.execute(damage, []).expect("damage old history"), 1);
+            let archive = dir.path().join("invalid.etchbackup");
+            assert!(backup(dir.path(), None, &archive).is_err(), "{damage}");
+            assert!(!archive.exists());
+            let clean = tempfile::tempdir().expect("clean profile");
+            restore_backup(clean.path(), None, &original).expect("restore previous backup");
+        }
     }
 
     #[test]

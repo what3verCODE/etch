@@ -38,16 +38,57 @@ fn read_frame<T: DeserializeOwned>(input: &mut impl Read, limit: u32) -> io::Res
                 "invalid uncompressed packet length",
             ));
         }
-        let mut json = Vec::new();
-        flate2::read::ZlibDecoder::new(body)
-            .take(u64::from(expected) + 1)
-            .read_to_end(&mut json)?;
+        let json = decode_zlib(body, expected)?;
         if json.len() != expected as usize {
             return Err(io::ErrorKind::InvalidData.into());
         }
         return parse(&json);
     }
     parse(&bytes)
+}
+
+/// Распаковывает один полный поток zlib из журнала или сообщения с ограничением на размер JSON.
+///
+/// # Errors
+/// Отклоняет незавершённый поток, лишние данные и результат больше допустимого размера.
+pub fn decode_zlib(bytes: &[u8], limit: u32) -> io::Result<Vec<u8>> {
+    use flate2::{Decompress, FlushDecompress, Status};
+    const BLOCK_BYTES: usize = 16_384;
+
+    let mut decoder = Decompress::new(true);
+    let mut output = Vec::new();
+    let mut chunk = [0; BLOCK_BYTES];
+    loop {
+        let start = usize::try_from(decoder.total_in()).map_err(io::Error::other)?;
+        let status = decoder
+            .decompress(&bytes[start..], &mut chunk, FlushDecompress::None)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let length = usize::try_from(decoder.total_out()).map_err(io::Error::other)?;
+        if length > limit as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "compressed JSON exceeds limit",
+            ));
+        }
+        let count = length - output.len();
+        output.extend_from_slice(&chunk[..count]);
+        if status == Status::StreamEnd {
+            if decoder.total_in() != bytes.len() as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "trailing compressed data",
+                ));
+            }
+            return Ok(output);
+        }
+        // Неполная контрольная сумма может встретиться уже после выдачи всего JSON.
+        if status == Status::BufError {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "incomplete compressed stream",
+            ));
+        }
+    }
 }
 
 fn frame(input: &mut impl Read, limit: u32) -> io::Result<Vec<u8>> {
@@ -98,7 +139,12 @@ impl IoWrite for Buffer {
 /// # Errors
 /// Rejects invalid values and documents too large for a response.
 pub fn bounded_json(value: &impl Serialize) -> io::Result<Vec<u8>> {
-    let mut bytes = Buffer(Vec::with_capacity(128));
+    encode_json(value, Vec::with_capacity(128))
+}
+
+fn encode_json(value: &impl Serialize, mut storage: Vec<u8>) -> io::Result<Vec<u8>> {
+    storage.clear();
+    let mut bytes = Buffer(storage);
     serde_json::to_writer(&mut bytes, value)?;
     Ok(bytes.0)
 }
@@ -116,13 +162,71 @@ pub fn write_packet(output: &mut impl IoWrite, message: &impl Serialize) -> io::
 /// Returns serialization and connection errors. Oversized legacy responses are
 /// reported to the requesting client before any part of their frame is written.
 pub fn write_reply(output: &mut impl IoWrite, reply: &Result<Reply, String>) -> io::Result<()> {
-    let bytes = match bounded_json(reply) {
-        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
-            bounded_json(&Err::<Reply, _>(e.to_string()))?
+    write_frame(output, serialize_reply(reply, Vec::new())?, MAX_JSON)
+}
+
+/// Локальные клиенты получают обычный JSON. В памяти остаётся одно последнее открытие.
+#[derive(Default)]
+pub struct LocalReplies(std::sync::Mutex<Option<Arc<Frame>>>);
+
+struct Frame {
+    snapshot: std::sync::Weak<Snapshot>,
+    location: ProjectLocation,
+    bytes: Vec<u8>,
+}
+
+impl LocalReplies {
+    /// Отправляет уже разрешённый сервисом ответ. Видимость названия проекта зависит от участника.
+    ///
+    /// # Errors
+    /// Ошибка сериализации, превышение лимита ответа или разрыв соединения.
+    pub fn write(
+        &self,
+        output: &mut impl IoWrite,
+        reply: &Result<Reply, String>,
+    ) -> io::Result<()> {
+        let Ok(Reply::Snapshot(snapshot, location)) = reply else {
+            return write_payload(output, &serialize_reply(reply, Vec::new())?, MAX_JSON);
+        };
+        let owner = Arc::downgrade(snapshot);
+        let mut slot = self
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("Кэш ответов недоступен"))?;
+        if let Some(frame) = slot.as_ref()
+            && frame.snapshot.ptr_eq(&owner)
+            && &frame.location == location
+        {
+            let frame = Arc::clone(frame);
+            drop(slot);
+            return write_payload(output, &frame.bytes, MAX_JSON);
         }
-        result => result?,
-    };
-    write_frame(output, bytes, MAX_JSON)
+        let previous = slot.take();
+        drop(slot);
+        // Параллельная отправка может ещё использовать предыдущий буфер. Не ждём её завершения.
+        let bytes = previous
+            .and_then(Arc::into_inner)
+            .map_or_else(Vec::new, |frame| frame.bytes);
+        let frame = Arc::new(Frame {
+            snapshot: owner,
+            location: location.clone(),
+            bytes: serialize_reply(reply, bytes)?,
+        });
+        *self
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("Кэш ответов недоступен"))? = Some(Arc::clone(&frame));
+        write_payload(output, &frame.bytes, MAX_JSON)
+    }
+}
+
+fn serialize_reply(reply: &Result<Reply, String>, storage: Vec<u8>) -> io::Result<Vec<u8>> {
+    match encode_json(reply, storage) {
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+            bounded_json(&Err::<Reply, _>(e.to_string()))
+        }
+        result => result,
+    }
 }
 
 fn write_frame(output: &mut impl IoWrite, mut bytes: Vec<u8>, limit: u32) -> io::Result<()> {
@@ -137,6 +241,10 @@ fn write_frame(output: &mut impl IoWrite, mut bytes: Vec<u8>, limit: u32) -> io:
             bytes = compressed;
         }
     }
+    write_payload(output, &bytes, limit)
+}
+
+fn write_payload(output: &mut impl IoWrite, bytes: &[u8], limit: u32) -> io::Result<()> {
     let size = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
     if size > limit {
         return Err(io::Error::new(
@@ -145,7 +253,7 @@ fn write_frame(output: &mut impl IoWrite, mut bytes: Vec<u8>, limit: u32) -> io:
         ));
     }
     output.write_all(&size.to_be_bytes())?;
-    output.write_all(&bytes)?;
+    output.write_all(bytes)?;
     output.flush()
 }
 
@@ -210,6 +318,7 @@ pub struct Client {
     stream: Option<TcpStream>,
     reconnect: Arc<dyn Fn() -> Result<TcpStream, String> + Send + Sync>,
     reconnected: bool,
+    validation: crate::document::ValidationCache,
 }
 
 impl Client {
@@ -222,6 +331,7 @@ impl Client {
             stream: Some(connector()?),
             reconnect: Arc::new(connector),
             reconnected: false,
+            validation: crate::document::ValidationCache::default(),
         })
     }
 
@@ -234,6 +344,7 @@ impl Client {
             stream: Some((self.reconnect)()?),
             reconnect: Arc::clone(&self.reconnect),
             reconnected: false,
+            validation: crate::document::ValidationCache::default(),
         })
     }
 
@@ -254,7 +365,7 @@ impl Client {
         request: &Request,
     ) -> io::Result<Result<Reply, String>> {
         if let Err(error) = write_packet(&mut stream, request) {
-            if error.kind() == io::ErrorKind::InvalidInput {
+            if error.kind() == io::ErrorKind::InvalidInput && error.raw_os_error().is_none() {
                 // Size checks run before the first byte of a frame is sent.
                 self.stream = Some(stream);
             }
@@ -285,7 +396,11 @@ impl Client {
         let stream = self.stream.take().map_or_else(|| self.replacement(), Ok)?;
         let error = match self.exchange(stream, &request) {
             Ok(reply) => return reply,
-            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+            // Системный EINVAL на закрытом сокете не означает ошибку размера пакета.
+            Err(error)
+                if error.kind() == io::ErrorKind::InvalidInput
+                    && error.raw_os_error().is_none() =>
+            {
                 return Err(error.to_string());
             }
             Err(error) => error,
@@ -387,7 +502,11 @@ impl Client {
             Reply::Updates(events, location) if events.is_empty() => return Ok((false, location)),
             Reply::Updates(events, location) => {
                 let mut next = state.as_ref().clone();
-                if events.iter().try_for_each(|e| next.receive(e)).is_err() {
+                if events
+                    .iter()
+                    .try_for_each(|e| next.receive_with_cache(e, &mut self.validation))
+                    .is_err()
+                {
                     self.read_with_location(&id)?
                 } else {
                     (Arc::new(next), location)
@@ -406,6 +525,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compressed_json_respects_the_exact_limit_and_checksum_across_chunks() {
+        use flate2::{Compression, write::ZlibEncoder};
+        let original = vec![b'x'; 65_536];
+        let mut writer = ZlibEncoder::new(Vec::new(), Compression::fast());
+        writer.write_all(&original).expect("write zlib");
+        let mut encoded = writer.finish().expect("compressed");
+        assert_eq!(
+            decode_zlib(&encoded, 65_536).expect("exact limit"),
+            original
+        );
+        assert!(decode_zlib(&encoded, 65_535).is_err());
+        assert!(decode_zlib(&[], 65_536).is_err());
+        *encoded.last_mut().expect("checksum") ^= 1;
+        assert!(decode_zlib(&encoded, 65_536).is_err());
+    }
+
+    #[test]
+    fn damaged_compressed_frames_reject_truncated_or_trailing_bytes_after_valid_json() {
+        let value = "Линия".repeat(250_000);
+        let mut frame = Vec::new();
+        write_packet(&mut frame, &value).expect("compressed request");
+        assert_eq!(frame[4], b'Z');
+        assert_eq!(
+            read_packet::<String>(&mut frame.as_slice()).expect("read"),
+            value
+        );
+
+        for delta in [-4, -1, 1] {
+            let mut damaged = frame.clone();
+            damaged.resize(damaged.len().checked_add_signed(delta).expect("length"), 0);
+            let payload = u32::try_from(damaged.len() - 4).expect("size");
+            damaged[..4].copy_from_slice(&payload.to_be_bytes());
+            assert_eq!(
+                read_packet::<String>(&mut damaged.as_slice())
+                    .expect_err("invalid stream")
+                    .kind(),
+                io::ErrorKind::InvalidData,
+                "{delta}",
+            );
+        }
+    }
+
+    #[test]
     fn response_frames_allow_a_larger_wire_budget_even_after_compression() {
         let value = "Линия".repeat(250_000);
         let response = Err::<Reply, _>(value.clone());
@@ -420,6 +582,53 @@ mod tests {
         let read = |limit| read_frame::<Result<Reply, String>>(&mut bytes.as_slice(), limit);
         assert!(matches!(read(smaller), Err(e) if e.kind() == io::ErrorKind::InvalidData));
         assert!(matches!(read(MAX_JSON), Ok(Err(message)) if message == value));
+    }
+
+    #[test]
+    fn local_responses_use_the_same_protocol_without_compressing_the_document() {
+        let value = "Линия".repeat(250_000);
+        let mut bytes = Vec::new();
+        LocalReplies::default()
+            .write(&mut bytes, &Err(value.clone()))
+            .expect("reply");
+        assert_eq!(bytes[4], b'{');
+        let mut input = bytes.as_slice();
+        let reply = read_frame::<Result<Reply, String>>(&mut input, MAX_JSON).expect("frame");
+        assert!(matches!(reply, Err(text) if text == value));
+        assert_eq!(input.len(), 0);
+    }
+
+    #[test]
+    fn reopening_a_snapshot_honors_project_visibility_and_latest_changes() {
+        let local = LocalReplies::default();
+        let mut state = Arc::new(Snapshot::new(crate::document::Document::starter()));
+        let read = |state: &Arc<Snapshot>, location: ProjectLocation| {
+            let mut wire = Vec::new();
+            let reply = Ok(Reply::Snapshot(Arc::clone(state), location.clone()));
+            local.write(&mut wire, &reply).expect("reply");
+            let mut input = wire.as_slice();
+            let Ok(Reply::Snapshot(reloaded, label)) =
+                read_frame::<Result<Reply, String>>(&mut input, MAX_JSON).expect("frame")
+            else {
+                panic!("expected document")
+            };
+            assert_eq!(label, location);
+            assert_eq!(reloaded, *state);
+            assert_eq!(input.len(), 0);
+        };
+        let project = ProjectLocation::Named("Закрытый проект".into());
+        read(&state, project.clone());
+        read(&state, project);
+        read(&state, ProjectLocation::Shared);
+        Arc::make_mut(&mut state).document.name = "Правка".into();
+        read(&state, ProjectLocation::Shared);
+        let mut wire = Vec::new();
+        local
+            .write(&mut wire, &Err("denied".into()))
+            .expect("reply");
+        assert!(
+            matches!(read_frame::<Result<Reply,String>>(&mut wire.as_slice(), MAX_JSON),Ok(Err(e)) if e=="denied")
+        );
     }
 
     #[test]

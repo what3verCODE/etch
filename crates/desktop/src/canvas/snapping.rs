@@ -165,7 +165,7 @@ impl Search<'_> {
     fn eligible(&self, item: &Item) -> bool {
         !item.locked
             && item.opacity > 0.
-            && !matches!(item.layer.kind, Kind::SvgDefinitions)
+            && !matches!(item.layer.kind, Kind::SvgDefinitions { .. })
             && !(self.selected)(&item.layer.id)
             && !has_ancestor(self.scene, item, self.selected)
             && (Some(item.layer.id.as_str()) == self.frame
@@ -345,6 +345,7 @@ impl Snapping<'_> {
         delta: Vec2,
         zoom: f32,
         target: Option<&str>,
+        copying: bool,
     ) -> (Vec2, Feedback) {
         let fallback = if self.pixels {
             vec2(delta.x.round(), delta.y.round())
@@ -367,7 +368,7 @@ impl Snapping<'_> {
             },
             |id| scene.get(id).map(|item| item.layer.id.as_str()),
         );
-        let selected = membership(ids);
+        let selected = membership(if copying { &[] } else { ids });
         let search = Search {
             scene,
             settings: self,

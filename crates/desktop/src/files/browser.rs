@@ -9,17 +9,26 @@ use std::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     Documents,
+    Library,
     Import,
+    Image,
     Save(&'static str),
 }
 
 impl Target {
-    fn choose(self, input: &str) -> Option<PathBuf> {
+    /// Выбирает файл системным диалогом для указанной операции.
+    pub(super) fn choose(self, input: &str) -> Option<PathBuf> {
         let dialog = rfd::FileDialog::new();
         let mut dialog = match self {
+            Self::Library => dialog
+                .set_title("Открыть библиотеку Penpot")
+                .add_filter("Penpot", &["penpot"]),
             Self::Documents => dialog
                 .set_title("Открыть документ")
                 .add_filter("Etch и Penpot", &["etch", "penpot"]),
+            Self::Image => dialog
+                .set_title("Выбрать изображение")
+                .add_filter("Изображения", &["png", "jpg", "jpeg", "webp"]),
             Self::Import => dialog
                 .set_title("Импортировать")
                 .add_filter(
@@ -53,7 +62,7 @@ impl Target {
             dialog = dialog.set_file_name(format!("{name}.{extension}"));
         }
         match self {
-            Self::Documents | Self::Import => dialog.pick_file(),
+            Self::Documents | Self::Import | Self::Image | Self::Library => dialog.pick_file(),
             Self::Save(_) => dialog.save_file(),
         }
     }

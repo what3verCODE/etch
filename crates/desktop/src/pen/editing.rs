@@ -1,4 +1,7 @@
-use super::{Drag, Editing, Input, NodeDrag, Phase, selection::Marquee};
+use super::{
+    Change, Drag, Editing, Input, NodeDrag, Phase, bending::Bend, segment::Segment,
+    selection::Marquee,
+};
 use eframe::egui::{Key, Modifiers};
 use etch_core::{
     scene::Item,
@@ -8,7 +11,7 @@ use etch_core::{
 pub(super) enum Command {
     Skip,
     Handled,
-    Apply(PathEdit),
+    Apply(Change),
     Hint(&'static str),
 }
 
@@ -24,7 +27,7 @@ impl Editing {
                     result = Some((id, None));
                     closest = distance;
                 }
-                if self.selected.contains(&id) {
+                if self.selected.nodes.contains(&id) {
                     for (handle, control) in [
                         (node.incoming, Control::Incoming),
                         (node.outgoing, Control::Outgoing),
@@ -60,13 +63,19 @@ impl Editing {
         ) {
             return Command::Skip;
         }
-        let Some(&first) = self.selected.first() else {
+        let nodes = self.selected.moving_nodes();
+        let Some(&first) = nodes.first() else {
             return Command::Handled;
         };
-        let nodes: Vec<_> = self.selected.iter().copied().collect();
+        if matches!(key, Key::Delete | Key::Backspace) && self.selected.nodes.is_empty() {
+            let starts = self.selected.segments.iter().map(|edge| edge[0]).collect();
+            return Command::Apply(Change::RemoveSegments(starts));
+        }
         let step = if modifiers.shift { 10. } else { 1. };
         let action = match key {
-            Key::Delete | Key::Backspace => PathEdit::Delete { nodes },
+            Key::Delete | Key::Backspace => PathEdit::Delete {
+                nodes: self.selected.nodes.iter().copied().collect(),
+            },
             Key::C => PathEdit::Smooth { nodes },
             Key::X => PathEdit::Corner { nodes },
             Key::J => {
@@ -90,7 +99,7 @@ impl Editing {
                 PathEdit::Move { nodes, delta }
             }
         };
-        Command::Apply(action)
+        Command::Apply(Change::Nodes(action))
     }
 
     fn preview(&mut self, input: &Input, nodes: &Nodes, pixels: bool) {
@@ -129,7 +138,7 @@ impl Editing {
             }
         } else {
             PathEdit::Move {
-                nodes: self.selected.iter().copied().collect(),
+                nodes: self.selected.moving_nodes(),
                 delta: [delta.x, delta.y],
             }
         };
@@ -138,19 +147,23 @@ impl Editing {
 }
 
 impl Editing {
-    fn press(&mut self, nodes: &Nodes, input: &Input) {
+    fn press(&mut self, nodes: &Nodes, input: &Input, zoom: f32) {
+        self.marker = None;
         let Some((id, control)) = self.hit(nodes, input) else {
-            self.drag = Some(Drag::Area(Marquee::begin(self, nodes, input)));
+            self.drag = Some(
+                Bend::begin(nodes, input)
+                    .map(Drag::Bend)
+                    .or_else(|| Segment::begin(nodes, input, zoom).map(Drag::Segment))
+                    .unwrap_or_else(|| Drag::Area(Marquee::begin(self, input))),
+            );
             return;
         };
-        if input.modifiers.shift && control.is_none() && self.selected.remove(&id) {
+        if input.modifiers.shift && control.is_none() && self.selected.nodes.remove(&id) {
             return;
         }
-        if !self.selected.contains(&id) {
-            if !input.modifiers.shift {
-                self.selected.clear();
-            }
-            self.selected.insert(id);
+        if self.selected.nodes.insert(id) && !input.modifiers.shift {
+            self.selected.segments.clear();
+            self.selected.nodes.retain(|n| *n == id);
         }
         self.drag = Some(Drag::Node(NodeDrag {
             start: input.point,
@@ -166,28 +179,41 @@ impl Editing {
         input: &Input,
         pixels: bool,
         zoom: f32,
-    ) -> Option<PathEdit> {
+    ) -> Option<Change> {
+        let nodes = Nodes::for_path(&self.source, item.layer.bounds);
         if input.phase == Phase::Hover {
             self.cancel_drag();
+            if !input.modifiers.shift
+                && !input.modifiers.command
+                && self.hit(&nodes, input).is_none()
+            {
+                self.marker =
+                    Segment::begin(&nodes, input, zoom).and_then(|edge| edge.marker(&nodes));
+            }
             return None;
         }
-        let nodes = Nodes::for_layer(&item.layer)?;
         if input.phase == Phase::Press {
-            self.press(&nodes, input);
+            self.press(&nodes, input, zoom);
         }
         match &mut self.drag {
             Some(Drag::Area(area)) => {
                 area.update(input.world, zoom, item, &nodes, &mut self.selected);
             }
             Some(Drag::Node(_)) => self.preview(input, &nodes, pixels),
+            Some(Drag::Segment(segment)) => {
+                segment.motion(item, input, &mut self.selected, pixels, zoom);
+            }
+            Some(Drag::Bend(bend)) => bend.motion(item, input, pixels, zoom),
             None => (),
         }
         if input.phase != Phase::Release {
             return None;
         }
         match self.drag.take()? {
-            Drag::Node(drag) => drag.preview,
-            Drag::Area(area) => area.finish(),
+            Drag::Node(drag) => drag.preview.map(Change::Nodes),
+            Drag::Area(_) => None,
+            Drag::Segment(segment) => segment.finish(&mut self.selected),
+            Drag::Bend(bend) => Some(Change::Bend(bend)),
         }
     }
 }

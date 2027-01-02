@@ -15,6 +15,7 @@ pub(super) struct Resources<'a> {
     components: Components,
     tokens: Resolved,
     styles: BTreeMap<String, String>,
+    colors: BTreeMap<String, String>,
     images: BTreeMap<String, String>,
     edits: Vec<Operation>,
 }
@@ -32,6 +33,7 @@ impl<'a> Resources<'a> {
             components: Components::collect(source)?,
             tokens: source.tokens.resolve()?,
             styles: BTreeMap::new(),
+            colors: BTreeMap::new(),
             images: BTreeMap::new(),
             edits: Vec::new(),
         })
@@ -61,6 +63,30 @@ impl<'a> Resources<'a> {
             });
         }
         self.styles.insert(original.to_owned(), id.clone());
+        Ok(id)
+    }
+
+    fn color(&mut self, original: &str) -> Result<String, String> {
+        if let Some(local) = self.colors.get(original) {
+            return Ok(local.clone());
+        }
+        let value = self
+            .source
+            .colors
+            .get(original)
+            .ok_or("missing source color")?;
+        let id = self
+            .previous
+            .and_then(|link| link.colors.get(original))
+            .cloned()
+            .unwrap_or_else(new_id);
+        if self.consumer.colors.get(&id) != Some(value) {
+            self.edits.push(Operation::SetColor {
+                id: id.clone(),
+                color: Some(value.clone()),
+            });
+        }
+        self.colors.insert(original.to_owned(), id.clone());
         Ok(id)
     }
 
@@ -94,6 +120,17 @@ impl<'a> Resources<'a> {
         let mut linked = self.components.inherit(original)?;
         Typography::project(&mut linked, &self.source.typographies)?;
         let mut layer = Arc::unwrap_or_clone(self.tokens.apply(&linked)?);
+        if !layer.fill_color_ref.is_empty() {
+            if layer
+                .bindings
+                .keys()
+                .any(|slot| Attribute::for_slot(*slot) == Attribute::Fill)
+            {
+                layer.fill_color_ref.clear();
+            } else {
+                layer.fill_color_ref = self.color(&layer.fill_color_ref)?;
+            }
+        }
         if let Kind::Text {
             options, ranges, ..
         } = &mut layer.kind
@@ -113,7 +150,7 @@ impl<'a> Resources<'a> {
                 }
             }
         }
-        if let Kind::Image { asset, .. } = &mut layer.kind {
+        for asset in layer.image_assets_mut() {
             *asset = self.image(asset)?;
         }
         layer.bindings.clear();
@@ -121,9 +158,20 @@ impl<'a> Resources<'a> {
     }
 
     pub(super) fn finish(mut self, link: &mut Link) -> Result<Vec<Operation>, String> {
+        for (id, style) in self.source.typographies.iter() {
+            if style.library.is_none() {
+                self.typography(id)?;
+            }
+        }
+        for id in self.source.colors.keys() {
+            if !super::linked(self.source).any(|l| l.contains_color(id)) {
+                self.color(id)?;
+            }
+        }
         if let Some(previous) = self.previous {
             self.release_removed(previous)?;
         }
+        link.colors = self.colors;
         link.typographies = self.styles;
         link.images = self.images;
         Ok(self.edits)
@@ -143,6 +191,9 @@ impl<'a> Resources<'a> {
         }
         if unused.is_empty() {
             return Ok(());
+        }
+        for entry in self.consumer.deleted_components.values() {
+            keep_referenced(std::slice::from_ref(&entry.layer), &mut unused);
         }
         for page in &self.consumer.pages {
             if page
@@ -184,27 +235,32 @@ fn keep_referenced(layers: &[Arc<Layer>], unused: &mut std::collections::BTreeSe
             super::Component::Instance { overrides, .. } => overrides.contains(&attribute),
             _ => true,
         };
-        match &layer.kind {
-            Kind::Image { asset, .. } if local(Attribute::Image) => {
-                unused.remove(asset.as_str());
+        if local(Attribute::Stroke) {
+            for image in layer.strokes().filter_map(|line| line.image.as_ref()) {
+                unused.remove(image.asset.as_str());
             }
-            Kind::Text {
-                options, ranges, ..
-            } => {
-                if local(Attribute::Typography)
-                    && let Some(id) = &options.style
-                {
-                    unused.remove(id.as_str());
-                }
-                if local(Attribute::Ranges) {
-                    for range in ranges {
-                        if let Some(id) = &range.style.typography {
-                            unused.remove(id.as_str());
-                        }
+        }
+        if local(Attribute::Image) || local(Attribute::Fill) {
+            for (asset, _) in layer.fill_images() {
+                unused.remove(asset);
+            }
+        }
+        if let Kind::Text {
+            options, ranges, ..
+        } = &layer.kind
+        {
+            if local(Attribute::Typography)
+                && let Some(id) = &options.style
+            {
+                unused.remove(id.as_str());
+            }
+            if local(Attribute::Ranges) {
+                for range in ranges {
+                    if let Some(id) = &range.style.typography {
+                        unused.remove(id.as_str());
                     }
                 }
             }
-            _ => {}
         }
         keep_referenced(layer.children(), unused);
     }

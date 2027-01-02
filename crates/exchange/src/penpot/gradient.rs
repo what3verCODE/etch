@@ -16,7 +16,7 @@ fn fraction(value: &Value) -> Option<f32> {
     }
 }
 
-fn native(raw: &Value) -> Option<Gradient> {
+pub(super) fn native(raw: &Value) -> Option<Gradient> {
     let stops = raw["stops"].as_array()?;
     if stops.len() > 64 {
         return None;
@@ -110,7 +110,8 @@ pub(super) fn import(source: &Value) -> Option<Gradient> {
     if !fill["fillColorGradient"].is_null() {
         native(&fill["fillColorGradient"])
     } else if fill.is_null()
-        && let Some(value) = source["svgAttrs"]["fill"].as_str()
+        && source["fillColor"].is_null()
+        && let Some(value) = super::svg::value(source)
         && value.starts_with("url(")
     {
         svg(source, value)
@@ -119,10 +120,11 @@ pub(super) fn import(source: &Value) -> Option<Gradient> {
     }
 }
 
-fn additional(raw: &Value) -> Result<Fill, &'static str> {
-    if !raw["fillImage"].is_null() {
-        return Err("изображение нельзя добавить под другую заливку");
-    }
+/// Отдельно проверяет прозрачность всех красок, в том числе изображений.
+fn additional(
+    raw: &Value,
+    image: Option<Box<etch_core::media::Image>>,
+) -> Result<Fill, &'static str> {
     let gradient = if raw["fillColorGradient"].is_null() {
         Gradient::None
     } else {
@@ -132,12 +134,14 @@ fn additional(raw: &Value) -> Result<Fill, &'static str> {
         .as_str()
         .map(hex_color)
         .or_else(|| Some(gradient.ramp()?.stops.first()?.color.clone()))
-        .ok_or("нет цвета или градиента")?;
+        .or_else(|| image.as_ref().map(|_| "#FFFFFF".to_string()))
+        .ok_or("нет цвета, градиента или изображения")?;
     let opacity = match raw.get("fillOpacity") {
         None => 1.,
         Some(amount) => number(amount).ok_or("неверная прозрачность")?,
     };
     let fill = Fill {
+        image,
         color,
         opacity,
         gradient,
@@ -154,8 +158,7 @@ impl<R: std::io::Read + std::io::Seek> Tree<'_, R> {
         };
         if !layer.supports_additional_fills() {
             let reason = match &layer.kind {
-                Kind::Image { .. } => "Сохранено изображение без дополнительных заливок",
-                Kind::Text { .. } => "У текста поддерживается одна сплошная заливка на фрагмент",
+                Kind::Text { .. } => "У текста поддерживается один цвет или градиент на фрагмент",
                 _ => "У этого типа слоя не поддерживаются дополнительные заливки",
             };
             self.issue(&layer.id, reason);
@@ -175,7 +178,13 @@ impl<R: std::io::Read + std::io::Seek> Tree<'_, R> {
             );
         }
         for (index, raw) in fills.iter().take(limit).enumerate().skip(1) {
-            match additional(raw) {
+            let photo = &raw["fillImage"];
+            let result = if photo.is_null() {
+                Ok(None)
+            } else {
+                self.photo_paint(&layer.id, source, photo).map(Some)
+            };
+            match result.and_then(|image| additional(raw, image).map_err(str::to_owned)) {
                 Ok(fill) => {
                     self.report.gradients += usize::from(!fill.gradient.is_none());
                     layer.additional_fills.push(fill);

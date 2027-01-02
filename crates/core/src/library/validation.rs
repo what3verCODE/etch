@@ -33,9 +33,7 @@ impl<'a> Members<'a> {
                     .filter_map(|range| range.style.typography.as_deref()),
             );
         }
-        if let Kind::Image { asset, .. } = &layer.kind {
-            self.images.insert(asset);
-        }
+        self.images.extend(layer.image_assets());
         if let Component::Instance {
             source: target,
             swap_slot,
@@ -65,14 +63,20 @@ fn matches_ids(map: &BTreeMap<String, String>, mut expected: HashSet<&str>) -> b
         && expected.is_empty()
 }
 
+fn covers_assets(map: &BTreeMap<String, String>, required: &HashSet<&str>) -> bool {
+    let ids: HashSet<_> = map.values().map(String::as_str).collect();
+    ids.len() == map.len() && map.keys().all(|id| valid_id(id)) && required.is_subset(&ids)
+}
+
 pub fn validate(document: &Document) -> Result<(), String> {
     let mut sources = HashSet::new();
+    let mut colors = HashSet::new();
     for page in &document.pages {
         let Some(link) = &page.library else { continue };
         if !valid_id(&link.source)
             || link.source == document.id
             || !sources.insert(&link.source)
-            || page.layers.is_empty()
+            || (page.layers.is_empty() && link.typographies.is_empty() && link.colors.is_empty())
             || page
                 .layers
                 .iter()
@@ -86,7 +90,10 @@ pub fn validate(document: &Document) -> Result<(), String> {
         }
         if !members.references.is_subset(&members.layers)
             || !matches_ids(&link.layers, members.layers)
-            || !matches_ids(&link.typographies, members.styles)
+            || !covers_assets(&link.typographies, &members.styles)
+            || link.colors.iter().any(|(remote, id)| {
+                !valid_id(remote) || !document.colors.contains_key(id) || !colors.insert(id)
+            })
             || !matches_ids(&link.images, members.images)
             || !matches_ids(&link.groups, members.groups)
             || link.typographies.values().any(|id| {

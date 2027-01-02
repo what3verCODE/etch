@@ -1,6 +1,13 @@
 mod tools;
 
-use etch_core::{document::Page, protocol::Snapshot, scene::Scene, transport::Client};
+use etch_core::{
+    component::Components,
+    document::{Page, ProjectionSources},
+    protocol::Snapshot,
+    scene::Scene,
+    team::Identity,
+    transport::Client,
+};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read, Write};
 use std::sync::{Arc, Weak};
@@ -24,7 +31,8 @@ struct Session {
 
 struct CachedPage {
     snapshot: Weak<Snapshot>,
-    page: String,
+    page: Page,
+    sources: ProjectionSources,
     scene: Arc<Scene>,
 }
 
@@ -37,33 +45,47 @@ impl Session {
             return Ok(Arc::clone(state));
         }
         let next = self.client.read(document)?;
+        self.cached = None;
         self.current = Some(Arc::clone(&next));
         Ok(next)
     }
 
-    // Callers re-check access and synchronize before looking up a page.
-    // Only the very same immutable snapshot can reuse the projection.
+    /// После проверки прав и синхронизации пересчитываем только затронутые ветви последней страницы.
     fn scene(&mut self, snapshot: &Arc<Snapshot>, page: &Page) -> Result<Arc<Scene>, String> {
         let owner = Arc::downgrade(snapshot);
         if let Some(cache) = &self.cached
-            && cache.page == page.id
+            && cache.page.id == page.id
             && cache.snapshot.ptr_eq(&owner)
         {
             return Ok(Arc::clone(&cache.scene));
         }
-        let scene = Arc::new(Scene::for_document(&snapshot.document, page)?);
+        let document = &snapshot.document;
+        let components = Components::collect(document)?;
+        let previous = self.cached.as_ref().filter(|cache| {
+            cache.page.id == page.id && cache.sources.matches(document, &components)
+        });
+        let scene = Arc::new(Scene::refresh(
+            page,
+            &document.tokens.resolve()?,
+            &components,
+            document,
+            previous.map(|cache| (&cache.page, cache.scene.as_ref())),
+        )?);
         self.cached = Some(CachedPage {
             snapshot: owner,
-            page: page.id.clone(),
+            page: page.clone(),
+            sources: ProjectionSources::new(document, &components),
             scene: Arc::clone(&scene),
         });
         Ok(scene)
     }
 }
 
-fn inspect(client: &mut Client) -> Result<(), String> {
-    if client.identity()?.role.can_inspect() {
-        Ok(())
+/// Возвращает текущего участника вместе с проверкой прав каждого вызова.
+fn inspect(client: &mut Client) -> Result<Identity, String> {
+    let identity = client.identity()?;
+    if identity.role.can_inspect() {
+        Ok(identity)
     } else {
         Err("forbidden: MCP requires inspection access".into())
     }

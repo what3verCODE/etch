@@ -2,14 +2,9 @@
 use super::Job;
 use crate::{After, Editor};
 use eframe::egui::{self, Context, Ui};
-use etch_core::{document::Layer, edit::Operation, protocol::Snapshot};
+use etch_core::{edit::Operation, protocol::Snapshot};
 use etch_exchange::svg::{self, Report};
-use std::{
-    fs::File,
-    io::BufReader,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{fs::File, io::BufReader, path::PathBuf, sync::Arc};
 
 pub struct Review {
     report: Report,
@@ -44,48 +39,55 @@ impl Editor {
             .unwrap_or_else(|| area.center());
         let point = self.canvas.world(area, pointer);
         let (parent, center) = crate::canvas::insertion_point(scene, &page.id, point, selected);
+        self.load_svg(ctx, parent, center, move || {
+            let file = File::open(&path).map_err(|why| format!("Не удалось открыть SVG. {why}"))?;
+            let name = path
+                .file_stem()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or("SVG");
+            svg::read(BufReader::new(file), name)
+        });
+    }
+
+    /// Пропускает SVG из буфера через тот же разбор и проверку потерь, что и файл.
+    pub(crate) fn paste_svg(
+        &mut self,
+        ctx: &Context,
+        parent: String,
+        center: (f32, f32),
+        text: String,
+    ) {
+        self.load_svg(ctx, parent, center, move || {
+            svg::read(text.trim_start().as_bytes(), "SVG")
+        });
+    }
+
+    /// Обрабатывает источник в фоне и привязывает результат к исходной странице и ревизии.
+    fn load_svg(
+        &mut self,
+        ctx: &Context,
+        parent: String,
+        center: (f32, f32),
+        read: impl FnOnce() -> Result<svg::Preview, String> + Send + 'static,
+    ) {
         let dest = Destination {
             parent,
-            page: page.id.clone(),
+            page: self.view.state.document.pages[self.page].id.clone(),
             center,
         };
         let state = Arc::clone(&self.view.state);
         self.work(ctx, true, move || {
-            Review::prepare(&path, &state, dest).map(|preview| Job::Svg(Box::new(preview)))
+            Review::prepare(read()?, &state, dest).map(|preview| Job::Svg(Box::new(preview)))
         });
     }
 }
 
 impl Review {
-    fn prepare(path: &Path, state: &Snapshot, dest: Destination) -> Result<Self, String> {
-        let file = File::open(path).map_err(|why| format!("Не удалось открыть SVG. {why}"))?;
-        let name = path
-            .file_stem()
-            .and_then(std::ffi::OsStr::to_str)
-            .unwrap_or("SVG");
-        let preview = svg::read(BufReader::new(file), name)?;
-        let mut document = preview.document;
-        let mut layer = document
-            .pages
-            .first_mut()
-            .and_then(|page| page.layers.pop())
-            .ok_or("В файле нет доски SVG")?;
-        let Layer { bounds, .. } = Arc::make_mut(&mut layer);
-        bounds.x = dest.center.0 - bounds.width / 2.;
-        bounds.y = dest.center.1 - bounds.height / 2.;
-        let mut operations: Vec<_> = document
-            .images
-            .into_iter()
-            .map(|(id, image)| Operation::AddImage { id, image })
-            .collect();
-        operations.push(Operation::Insert {
-            parent: dest.parent,
-            index: None,
-            layer,
-        });
+    fn prepare(preview: svg::Preview, state: &Snapshot, dest: Destination) -> Result<Self, String> {
+        let (report, operations) = preview.into_insert(dest.parent, dest.center, None)?;
         state.document.apply(&operations)?;
         Ok(Self {
-            report: preview.report,
+            report,
             document: state.document.id.clone(),
             page: dest.page,
             base: state.revision,

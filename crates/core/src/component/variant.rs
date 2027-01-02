@@ -3,7 +3,7 @@ use super::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    mem::{Discriminant, discriminant},
+    mem::Discriminant,
     sync::Arc,
 };
 
@@ -14,9 +14,34 @@ pub(super) enum Link {
     Reset,
 }
 
+impl Definition {
+    /// В старых документах порядок определялся сортировкой ключей.
+    pub fn ordered_properties(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.property_order
+            .iter()
+            .filter_map(|key| self.properties.get_key_value(key))
+            .chain(
+                self.properties
+                    .iter()
+                    .filter(|_| self.property_order.is_empty()),
+            )
+    }
+
+    pub(super) fn valid_order(&self) -> bool {
+        self.property_order.is_empty()
+            || (self.property_order.len() == self.properties.len()
+                && self
+                    .property_order
+                    .iter()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .eq(self.properties.keys()))
+    }
+}
+
 impl Components {
     /// Picks one component per value from the same variant group and library.
-    /// Earlier properties in the document's sorted map take priority on partial matches.
+    /// При неполном совпадении первыми учитываются свойства в порядке автора.
     #[must_use]
     pub fn variant_options<'a>(
         &'a self,
@@ -47,7 +72,7 @@ impl Components {
 
     fn key(&self, source: &Arc<Layer>) -> Result<(Discriminant<Kind>, String), String> {
         let original = self.inherit(source)?;
-        Ok((discriminant(&original.kind), original.name.clone()))
+        Ok((original.kind.shape_type(), original.name.clone()))
     }
 
     // Match each level by the original names, never by a locally renamed label.
@@ -99,6 +124,20 @@ impl Components {
             .collect()
     }
 
+    /// Проверяет цель до перестройки экземпляра и его потомков.
+    pub(super) fn plan_swap(
+        &self,
+        root: &Layer,
+        component: &str,
+        operations: &mut Vec<Operation>,
+    ) -> Result<(), String> {
+        let target = self.main(component)?;
+        if self.definition_for(root).is_none() {
+            return Err(format!("not an instance root {}", root.id));
+        }
+        self.relink(root, target, Link::Switch, operations)
+    }
+
     pub(super) fn relink(
         &self,
         layer: &Layer,
@@ -114,7 +153,7 @@ impl Components {
         else {
             return Err(format!("detached child {}", layer.id));
         };
-        if discriminant(&layer.kind) != discriminant(&target.kind) {
+        if layer.kind.shape_type() != target.kind.shape_type() {
             return Err(format!("incompatible component type on {}", layer.id));
         }
         let retain =
@@ -201,8 +240,7 @@ fn closer(
     previous: &Definition,
 ) -> bool {
     current
-        .properties
-        .iter()
+        .ordered_properties()
         .find_map(|(key, value)| {
             let a = candidate.properties.get(key) == Some(value);
             let b = previous.properties.get(key) == Some(value);

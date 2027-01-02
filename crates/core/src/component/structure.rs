@@ -305,15 +305,20 @@ impl<'a> Links<'a> {
     }
 }
 
-pub fn propagate(document: &Document, operation: &Operation) -> Result<Vec<Operation>, String> {
+/// Для локальных изменений вне оригиналов не нужно собирать ссылки со всех страниц.
+pub fn propagate(
+    document: &Document,
+    operation: &Operation,
+    in_main: impl Fn(&str) -> bool,
+) -> Result<Vec<Operation>, String> {
     let mut out = Vec::new();
-    if !matches!(
-        operation,
-        Operation::Insert { .. }
-            | Operation::Delete { .. }
-            | Operation::Reorder { .. }
-            | Operation::Reparent { .. }
-    ) {
+    let affects_copies = match operation {
+        Operation::Insert { parent, .. } => in_main(parent),
+        Operation::Delete { id } | Operation::Reorder { id, .. } => in_main(id),
+        Operation::Reparent { id, parent, .. } => in_main(id) || in_main(parent),
+        _ => false,
+    };
+    if !affects_copies {
         return Ok(out);
     }
     let mut links = Links::default();

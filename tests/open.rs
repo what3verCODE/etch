@@ -21,6 +21,45 @@ fn missing_layer_never_retargets_or_overwrites_the_last_good_document() {
             &["--page", "sample", "--layer", "a", "--document", "studio"],
             "select one",
         ),
+        (
+            &["etch://document/studio/page/sample?board-id=a"],
+            "board not found",
+        ),
+        (
+            &["etch://document/studio/page/sample?board-id=board&board-id=missing"],
+            "board not found",
+        ),
+        (
+            &["   etch://document/studio/page/not_here  "],
+            "page not found",
+        ),
+        (
+            &["etch://document/studio/page/sample?board-id=not here"],
+            "board-id",
+        ),
+        (
+            &["etch://document/studio/page/sample?board-id=board&wrong=missing"],
+            "board-id",
+        ),
+        (
+            &[
+                "etch://document/studio/page/sample?board-id=board",
+                "--document",
+                "studio",
+            ],
+            "select one",
+        ),
+        (
+            &[
+                "etch://document/studio/page/sample",
+                "etch://document/studio/page/sample",
+            ],
+            "select one",
+        ),
+        (
+            &["--thread", "etch://document/studio/page/sample"],
+            "thread",
+        ),
         (&["--measure", "--measure-open"], "measurement"),
         (&["плакат.ETCH", "--document", "studio"], "select one"),
         (&["плакат.etch", "--measure-open"], "measurement"),

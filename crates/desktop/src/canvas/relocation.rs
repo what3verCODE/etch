@@ -1,8 +1,10 @@
 //! Pointer-only changes of containing board. All geometry is previewed in page axes.
-use super::{Canvas, Frame, Gesture, enclosing_board, local_preview, move_by};
+use super::{
+    Canvas, FlexDrop, Frame, Gesture, LayoutDrop, enclosing_board, local_preview, move_by,
+};
 use eframe::egui::{Pos2, Rect, Vec2, vec2};
 use etch_core::{
-    document::{Bounds, Kind, Page},
+    document::{Bounds, Document, Kind, Page},
     edit::{Operation, Properties},
     scene::{Camera, Item, Scene},
 };
@@ -12,11 +14,21 @@ enum Destination {
     #[default]
     Original,
     Transfer(String),
+    Flow {
+        parent: String,
+        slot: LayoutDrop,
+    },
     Forbidden,
+}
+
+struct Copies {
+    page: String,
+    items: Vec<Item>,
 }
 
 pub struct Relocation {
     roots: Vec<usize>,
+    copies: Option<Copies>,
     destination: Destination,
     click: Option<String>,
     clipped: Option<Vec<usize>>,
@@ -34,7 +46,8 @@ pub(super) fn constrained(mut delta: Vec2, shift: bool) -> Vec2 {
     delta
 }
 
-fn protected(scene: &Scene, item: &Item) -> bool {
+/// Защищает структуру компонентов и составных фигур от локальной перестановки детей.
+pub fn protected(scene: &Scene, item: &Item) -> bool {
     std::iter::successors(Some(item), |current| {
         current.parent.map(|p| &scene.items[p])
     })
@@ -47,12 +60,19 @@ impl Relocation {
             .iter()
             .filter_map(|id| scene.index_of(id))
             .collect::<Vec<_>>();
-        if roots.is_empty() || roots.iter().any(|&i| scene.items[i].managed(scene)) {
+        let source = scene.items[*roots.first()?].parent;
+        if roots.iter().any(|&i| scene.items[i].managed(scene))
+            && (source.is_none_or(|p| protected(scene, &scene.items[p]))
+                || roots.iter().any(|&i| {
+                    scene.items[i].parent != source || scene.items[i].layer.item.absolute
+                }))
+        {
             return None;
         }
         roots.sort_unstable();
         Some(Box::new(Self {
             roots,
+            copies: None,
             destination: Destination::Original,
             click,
             clipped: None,
@@ -69,7 +89,15 @@ impl Relocation {
 
     pub fn target(&self) -> Option<&str> {
         match &self.destination {
-            Destination::Transfer(id) => Some(id),
+            Destination::Transfer(id) | Destination::Flow { parent: id, .. } => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Показываем черту между соседями в потоке или рамку целевой ячейки.
+    pub(crate) const fn slot(&self) -> Option<&LayoutDrop> {
+        match &self.destination {
+            Destination::Flow { slot, .. } => Some(slot),
             _ => None,
         }
     }
@@ -115,6 +143,8 @@ impl Relocation {
 
     fn destination(&self, scene: &Scene, page: &Page, point: (f32, f32)) -> Destination {
         let mut blocked = false;
+        let source = &scene.items[self.roots[0]];
+        let flow = source.parent.filter(|_| source.managed(scene));
         let board = scene
             .visible(Bounds::new(point.0, point.1, 0., 0.))
             .into_iter()
@@ -122,6 +152,7 @@ impl Relocation {
             .find(|item| {
                 if !matches!(item.layer.kind, Kind::Board { .. })
                     || self.contains(scene, item)
+                    || flow.is_some_and(|p| item.parent == Some(p))
                     || !item.contains(scene, point)
                 {
                     return false;
@@ -129,6 +160,44 @@ impl Relocation {
                 blocked |= item.locked;
                 !item.locked
             });
+        // Над чужим экземпляром копия остаётся на содержащей доске. Внутреннюю структуру экземпляра определяет оригинал.
+        let board = if self.copying() {
+            board.and_then(|candidate| {
+                std::iter::successors(Some(candidate), |item| item.parent.map(|p| &scene.items[p]))
+                    .find(|item| {
+                        matches!(item.layer.kind, Kind::Board { .. })
+                            && item.layer.component.source().is_none()
+                    })
+            })
+        } else {
+            board
+        };
+        if let Some(target) = board
+            && !target.layer.layout.is_free()
+            && self
+                .roots
+                .iter()
+                .all(|&index| !scene.items[index].layer.item.absolute)
+        {
+            let parent = source.parent;
+            if protected(scene, target)
+                || parent.is_some_and(|p| protected(scene, &scene.items[p]))
+                || self
+                    .roots
+                    .iter()
+                    .any(|&index| scene.items[index].parent != parent)
+            {
+                return Destination::Forbidden;
+            }
+            let items = self.moving(scene);
+            if let Some(slot) = LayoutDrop::at(target, point, &items) {
+                return Destination::Flow {
+                    parent: target.layer.id.clone(),
+                    slot,
+                };
+            }
+            return Destination::Forbidden;
+        }
         let frame = board.map(|item| item.layer.id.as_str());
         if self
             .roots
@@ -150,9 +219,158 @@ impl Relocation {
         Destination::Transfer(frame.unwrap_or(&page.id).to_owned())
     }
 
-    pub(super) fn operations(&self, scene: &Scene, ids: &[String], delta: Vec2) -> Vec<Operation> {
+    /// Индекс места дан до удаления выделенных слоёв. Обе части выделения сдвигаем к месту
+    /// вставки, начиная с ближайшей, чтобы остальные исходные индексы оставались действительны.
+    fn place_in_flex(
+        &self,
+        scene: &Scene,
+        target: &str,
+        slot: &FlexDrop,
+        delta: Vec2,
+    ) -> Vec<Operation> {
+        let Some(parent) = scene.get(target) else {
+            return Vec::new();
+        };
+        let mut items = self.moving(scene);
+        items.sort_unstable_by_key(|item| item.index);
+        let mut operations = Vec::with_capacity(items.len());
+        if items[0].parent == scene.index_of(target) {
+            let split = items.partition_point(|item| item.index < slot.index);
+            // Копии вставлены сразу за оригиналами. Выбранные оригиналы сохраняют места перед зазором.
+            let start = if self.copying() {
+                slot.index
+            } else {
+                slot.index - split
+            };
+            for k in (0..split).rev().chain(split..items.len()) {
+                let item = items[k];
+                let index = start + k;
+                let previous = if self.copying() {
+                    item.index + k + 1
+                } else {
+                    item.index
+                };
+                if previous != index {
+                    operations.push(Operation::Reorder {
+                        id: item.layer.id.clone(),
+                        index,
+                    });
+                }
+            }
+        } else {
+            for (offset, item) in items.into_iter().enumerate() {
+                let (x, y) = item.bounds.center();
+                reparent(
+                    &mut operations,
+                    item,
+                    Some(parent),
+                    target,
+                    Some(slot.index + offset),
+                    (x + delta.x, y + delta.y),
+                );
+            }
+        }
+        operations
+    }
+
+    /// План копирования создаёт ID единожды. В раскладке это новые слои, поэтому исходные ячейки остаются занятыми.
+    fn start_copy(&mut self, scene: &Scene, page: &Page) {
+        let items = self
+            .roots
+            .iter()
+            .map(|&index| {
+                let mut item = scene.items[index].clone();
+                std::sync::Arc::make_mut(&mut item.layer).id = etch_core::document::new_id();
+                item
+            })
+            .collect();
+        self.copies = Some(Copies {
+            page: page.id.clone(),
+            items,
+        });
+    }
+
+    pub const fn copying(&self) -> bool {
+        self.copies.is_some()
+    }
+
+    pub fn duplicate_selection(&self, scene: &Scene) -> Option<(String, Vec<String>)> {
+        let copies = self.copies.as_ref()?;
+        let source = scene.items[self.roots[0]].layer.id.clone();
+        let ids = copies
+            .items
+            .iter()
+            .map(|item| item.layer.id.clone())
+            .collect();
+        Some((source, ids))
+    }
+
+    fn moving<'a>(&'a self, scene: &'a Scene) -> Vec<&'a Item> {
+        self.copies.as_ref().map_or_else(
+            || self.roots.iter().map(|&i| &scene.items[i]).collect(),
+            |copies| copies.items.iter().collect(),
+        )
+    }
+
+    /// Совпадающие смещения в локальных осях всех родителей помещаются прямо в команду дублирования.
+    pub(super) fn operations(
+        &self,
+        scene: &Scene,
+        ids: &[String],
+        delta: Vec2,
+        document: &Document,
+    ) -> Vec<Operation> {
+        let Some(copies) = &self.copies else {
+            return self.placements(scene, ids, delta, document);
+        };
+        if matches!(self.destination, Destination::Forbidden) {
+            return Vec::new();
+        }
+        let first = &copies.items[0];
+        let direct = matches!(self.destination, Destination::Original)
+            && copies.items.iter().all(|item| item.parent == first.parent);
+        let (dx, dy) = if direct {
+            super::local_delta(scene, first.parent, delta.x, delta.y)
+        } else {
+            (0., 0.)
+        };
+        let links = self
+            .roots
+            .iter()
+            .zip(&copies.items)
+            .map(|(&i, copy)| (scene.items[i].layer.id.clone(), copy.layer.id.clone()))
+            .collect();
+        let mut operations = vec![Operation::DuplicateLayers {
+            page: copies.page.clone(),
+            copies: links,
+            dx,
+            dy,
+        }];
+        if !direct {
+            operations.extend(self.placements(scene, ids, delta, document));
+        }
+        operations
+    }
+
+    fn placements(
+        &self,
+        scene: &Scene,
+        ids: &[String],
+        delta: Vec2,
+        document: &Document,
+    ) -> Vec<Operation> {
         let target = match &self.destination {
             Destination::Original => {
+                if self.roots.iter().any(|&i| scene.items[i].managed(scene)) {
+                    return Vec::new();
+                }
+                if let Some(copies) = &self.copies {
+                    return copies
+                        .items
+                        .iter()
+                        .map(|item| move_item(scene, item, delta))
+                        .collect();
+                }
                 return ids
                     .iter()
                     .map(|id| move_by(scene, id.clone(), delta.x, delta.y))
@@ -160,13 +378,35 @@ impl Relocation {
             }
             Destination::Forbidden => return Vec::new(),
             Destination::Transfer(target) => target,
+            Destination::Flow { parent, slot } => {
+                if let LayoutDrop::Flex(flex) = slot {
+                    return self.place_in_flex(scene, parent, flex, delta);
+                }
+                let mut operations = Vec::new();
+                for item in self.moving(scene) {
+                    if item.parent != scene.index_of(parent) {
+                        let (x, y) = item.bounds.center();
+                        reparent(
+                            &mut operations,
+                            item,
+                            scene.get(parent),
+                            parent,
+                            None,
+                            (x + delta.x, y + delta.y),
+                        );
+                    }
+                }
+                if let LayoutDrop::Grid { shifts, .. } = slot {
+                    shifts.apply(&mut operations, document);
+                }
+                return operations;
+            }
         };
         let mut operations = Vec::with_capacity(ids.len());
         let parent = scene.get(target);
-        for &index in &self.roots {
-            let item = &scene.items[index];
+        for item in self.moving(scene) {
             if enclosing_board(scene, item) == parent.map(|board| board.layer.id.as_str()) {
-                operations.push(move_by(scene, item.layer.id.clone(), delta.x, delta.y));
+                operations.push(move_item(scene, item, delta));
             } else {
                 let (x, y) = item.bounds.center();
                 reparent(
@@ -180,6 +420,15 @@ impl Relocation {
             }
         }
         operations
+    }
+}
+
+fn move_item(scene: &Scene, item: &Item, delta: Vec2) -> Operation {
+    let (dx, dy) = super::local_delta(scene, item.parent, delta.x, delta.y);
+    Operation::Move {
+        id: item.layer.id.clone(),
+        dx,
+        dy,
     }
 }
 
@@ -301,7 +550,7 @@ impl Canvas {
         else {
             return None;
         };
-        drag.target().map(|_| drag.as_ref())
+        (drag.copying() || drag.target().is_some()).then_some(drag.as_ref())
     }
 
     pub fn drop_forbidden(&self) -> bool {
@@ -314,7 +563,7 @@ impl Canvas {
         page: &Page,
         area: Rect,
         pos: Pos2,
-        shift: bool,
+        keys: eframe::egui::Modifiers,
         inside: bool,
     ) {
         let Some(Gesture::Move {
@@ -326,19 +575,23 @@ impl Canvas {
             return;
         };
         *start = drag.origin(self.camera, area.min, *start);
-        let displacement = constrained(pos - *start, shift);
+        let offset = pos - *start;
+        if keys.alt && !drag.copying() && offset.length() > 10. {
+            drag.start_copy(scene, page);
+        }
+        let displacement = constrained(offset, keys.shift);
         if displacement.length() > 4. {
             drag.click = None;
         }
         drag.destination = if !inside {
             Destination::Forbidden
-        } else if displacement.length() <= 10. {
+        } else if !drag.copying() && displacement.length() <= 10. {
             Destination::Original
         } else {
             let offset = (*start - area.min) + displacement;
             drag.destination(scene, page, self.camera.world(offset.x, offset.y))
         };
-        if drag.target().is_some() {
+        if drag.target().is_some() || drag.copying() {
             drag.reveal_children(scene);
         }
     }

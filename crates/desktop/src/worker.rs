@@ -26,6 +26,7 @@ use etch_core::{
 pub struct View {
     pub catalog_only: bool,
     pub components: etch_core::component::Components,
+    sources: etch_core::document::ProjectionSources,
     templates: Arc<templates::Sizes>,
     pub tokens: Arc<etch_core::tokens::Resolved>,
     pub state: Arc<Snapshot>,
@@ -84,32 +85,23 @@ impl View {
         Ok(view)
     }
 
-    pub fn build(state: Arc<Snapshot>, previous: Option<&Self>) -> Result<Self, String> {
-        let components = etch_core::component::Components::collect(&state.document)?;
-        let unchanged = previous.filter(|view| {
-            components.same_sources(&view.components)
-                && Arc::ptr_eq(
-                    &view.state.document.typographies,
-                    &state.document.typographies,
-                )
-                && Arc::ptr_eq(&view.state.document.tokens, &state.document.tokens)
-        });
-        let tokens = if let Some(view) = previous
-            && Arc::ptr_eq(&view.state.document.tokens, &state.document.tokens)
-        {
-            Arc::clone(&view.tokens)
-        } else {
-            Arc::new(state.document.tokens.resolve()?)
-        };
-        let scenes: Vec<_> = state
-            .document
+    /// Сравнивает ветви только после проверки общих для всех страниц стилей и компонентов.
+    fn scenes(
+        document: &etch_core::document::Document,
+        tokens: &etch_core::tokens::Resolved,
+        components: &etch_core::component::Components,
+        unchanged: Option<&Self>,
+    ) -> Result<Vec<Arc<Scene>>, String> {
+        document
             .pages
             .iter()
             .enumerate()
             .map(|(i, page)| {
-                if let Some(view) = unchanged
-                    && let Some(old) = view.state.document.pages.get(i)
-                    && old.id == page.id
+                let previous = unchanged.and_then(|view| {
+                    let old = view.state.document.pages.get(i)?;
+                    (old.id == page.id).then(|| (old, &view.scenes[i]))
+                });
+                if let Some((old, scene)) = previous
                     && page.layers.len() == old.layers.len()
                     && page
                         .layers
@@ -117,11 +109,31 @@ impl View {
                         .zip(&old.layers)
                         .all(|(a, b)| Arc::ptr_eq(a, b))
                 {
-                    return Ok(Arc::clone(&view.scenes[i]));
+                    return Ok(Arc::clone(scene));
                 }
-                Scene::resolved(page, &tokens, &components, &state.document).map(Arc::new)
+                Scene::refresh(
+                    page,
+                    tokens,
+                    components,
+                    document,
+                    previous.map(|(old, scene)| (old, scene.as_ref())),
+                )
+                .map(Arc::new)
             })
-            .collect::<Result<_, String>>()?;
+            .collect()
+    }
+
+    pub fn build(state: Arc<Snapshot>, previous: Option<&Self>) -> Result<Self, String> {
+        let components = etch_core::component::Components::collect(&state.document)?;
+        let unchanged = previous.filter(|view| view.sources.matches(&state.document, &components));
+        let tokens = if let Some(view) = previous
+            && Arc::ptr_eq(&view.state.document.tokens, &state.document.tokens)
+        {
+            Arc::clone(&view.tokens)
+        } else {
+            Arc::new(state.document.tokens.resolve()?)
+        };
+        let scenes = Self::scenes(&state.document, &tokens, &components, unchanged)?;
         let templates = if let Some(view) = unchanged {
             Arc::clone(&view.templates)
         } else {
@@ -134,11 +146,10 @@ impl View {
         };
         let fonts = crate::style::Fonts::for_scenes(&scenes, previous.map(|view| &view.fonts))?;
         let paths = crate::vectors::prepare(&scenes, previous.map(|view| &view.paths))?;
-        let effects =
-            crate::effects::Textures::prepare(&state.document, &scenes, &paths, previous)?;
-        let mut images = std::collections::HashMap::new();
+        let mut images = std::collections::HashMap::with_capacity(state.document.images.len());
+        let mut pending = Vec::new();
         for (id, source) in &state.document.images {
-            let image = if let Some(view) = previous
+            if let Some(view) = previous
                 && view
                     .state
                     .document
@@ -147,14 +158,36 @@ impl View {
                     .is_some_and(|old| Arc::ptr_eq(old, source))
                 && let Some(picture) = view.images.get(id)
             {
-                Arc::clone(picture)
+                images.insert(id.clone(), Arc::clone(picture));
             } else {
-                Arc::new(Picture::new(source)?)
-            };
-            images.insert(id.clone(), image);
+                pending.push((id, source));
+            }
         }
+        let effects =
+            || crate::effects::Textures::prepare(&state.document, &scenes, &paths, previous);
+        // Для обычных правок без новых изображений не создаём дополнительный поток.
+        let effects = if pending.is_empty() {
+            effects()?
+        } else {
+            thread::scope(|scope| {
+                let pixels = thread::Builder::new()
+                    .spawn_scoped(scope, || {
+                        for (id, source) in pending {
+                            images.insert(id.clone(), Arc::new(Picture::new(source)?));
+                        }
+                        Ok::<_, String>(())
+                    })
+                    .map_err(|why| format!("Не удалось запустить подготовку изображений. {why}"))?;
+                let textures = effects();
+                pixels
+                    .join()
+                    .map_err(|_| "Поток подготовки изображений завершился аварийно")??;
+                textures
+            })?
+        };
         Ok(Self {
             catalog_only: false,
+            sources: etch_core::document::ProjectionSources::new(&state.document, &components),
             components,
             templates,
             tokens,
@@ -170,11 +203,14 @@ impl View {
 
 pub enum Command {
     Refresh,
+    Release(Arc<View>),
     Preview { document: String, version: u64 },
     Write(Write),
     Select(Selection),
     Presence(Option<Pointer>),
     Open(String),
+    PreviewLibrary(String),
+    OpenOriginal { document: String, component: String },
     Catalog,
     CloseCatalog,
     Workspace(Box<crate::workspace::Save>),
@@ -186,6 +222,8 @@ pub enum Event {
     Access(Identity),
     Updated(Arc<View>),
     Created(Arc<View>),
+    RevealOriginal(String),
+    LibraryPreview(crate::panels::LibraryUpdate),
     Location(ProjectLocation),
     Participants {
         document: String,
@@ -502,6 +540,10 @@ impl Session {
     fn handle(&mut self, command: Command) -> Result<Vec<Event>, String> {
         match command {
             Command::Refresh => self.sync(),
+            Command::Release(previous) => {
+                drop(previous);
+                Ok(Vec::new())
+            }
             Command::Preview { document, version } => {
                 let Reply::Snapshot(state, location) = self
                     .client
@@ -547,6 +589,19 @@ impl Session {
                 Ok(Vec::new())
             }
             Command::Open(id) => self.open(&id, false),
+            Command::PreviewLibrary(id) => {
+                let source = self.client.read(&id)?;
+                let preview = crate::panels::LibraryUpdate::build(&self.view.state, &source)?;
+                Ok(vec![Event::LibraryPreview(preview)])
+            }
+            Command::OpenOriginal {
+                document,
+                component,
+            } => {
+                let mut events = self.open(&document, false)?;
+                events.push(Event::RevealOriginal(component));
+                Ok(events)
+            }
             Command::Workspace(job) => {
                 if let Some(path) = &self.last
                     && let Err(error) = job.save(path)
@@ -883,6 +938,167 @@ mod tests {
             window
         }
 
+        fn filter(window: &mut Window, names: &[&str]) {
+            for name in names {
+                window.button("Фильтр");
+                window.button(name);
+                assert!(
+                    window
+                        .controls
+                        .contains_key(&format!("Снять фильтр {name}"))
+                );
+            }
+        }
+
+        #[test]
+        fn the_search_bar_uses_separate_filters_and_switches_modes_like_the_shortcuts() {
+            let mut window = sample();
+            window.chord(Key::F, Modifiers::COMMAND);
+            let controls = &window.controls;
+            assert!(controls["Фильтр"].x < controls["Искать слои"].x);
+            assert!(controls["Искать слои"].x < controls["Найти и заменить"].x);
+            assert!(controls["Найти и заменить"].x < controls["Закрыть поиск"].x);
+            filter(&mut window, &["Доски", "Доски", "Формы"]);
+            window.button("Снять фильтр Доски");
+            assert!(!window.controls.contains_key("Снять фильтр Доски"));
+            assert!(window.controls.contains_key("Снять фильтр Формы"));
+            window.button("Найти и заменить");
+            assert!(window.controls.contains_key("Заменить на"));
+            assert!(window.controls.contains_key("Снять фильтр Формы"));
+            window.chord(Key::H, Modifiers::COMMAND);
+            assert!(!window.controls.contains_key("Заменить на"));
+            window.chord(Key::F, Modifiers::COMMAND);
+            assert!(!window.controls.contains_key("Снять фильтр Формы"));
+            window.chord(Key::F, Modifiers::COMMAND);
+            assert!(!window.controls.contains_key("Искать слои"));
+        }
+
+        #[test]
+        fn type_filters_work_without_words_and_keep_only_matching_names_on_the_current_page() {
+            let mut window = super::image_window();
+            window.remote(&serde_json::from_value::<Vec<Operation>>(serde_json::json!([
+                {"op":"set", "id":"a", "fields":{"name":"Цена", "additional_strokes":[{"width":2,"hidden":true,"image":{"asset":"original"}}]}},
+                {"op":"set", "id":"board", "fields":{"name":"Цена доски"}},
+                {"op":"set", "id":"b", "fields":{"name":"Цена другая"}}
+            ])).expect("names and image stroke"));
+            window.chord(Key::F, Modifiers::COMMAND);
+            filter(&mut window, &["Изображения"]);
+            window.button("Все");
+            assert_eq!(window.editor.canvas.selection, ["photo", "a"]);
+            window.button("Искать слои");
+            window.press(Key::Enter);
+            assert_eq!(window.editor.canvas.selection, ["photo"]);
+            window.draw(vec![egui::Event::Text("цЕНа".into())]);
+            filter(&mut window, &["Доски"]);
+            window.button("Все");
+            assert_eq!(window.editor.canvas.selection, ["board", "a"]);
+            window.button("Снять фильтр Доски");
+            window.button("Снять фильтр Изображения");
+            window.button("Все");
+            assert_eq!(window.editor.canvas.selection, ["board", "b", "a"]);
+            filter(&mut window, &["Изображения"]);
+            window.press(Key::Escape);
+            window.chord(Key::F, Modifiers::COMMAND);
+            assert!(!window.controls.contains_key("Снять фильтр Изображения"));
+            assert!(window.controls.contains_key("Цена другая"));
+        }
+
+        #[test]
+        fn type_filters_distinguish_masks_boolean_shapes_groups_and_component_roots() {
+            use serde_json::json;
+            let mut window = sample();
+            let group = |id: &str, combination: &str| {
+                json!({
+                    "op":"insert","parent":"sample","layer":{
+                        "id":id,"name":format!("Серия {id}"),"combination":combination,
+                        "bounds":{"x":200,"y":500,"width":200,"height":120},
+                        "kind":{"type":"group","children":[
+                            {"id":format!("{id}_1"),"name":"Серия прямоугольников",
+                             "bounds":{"x":0,"y":0,"width":100,"height":100},"kind":{"type":"rectangle"},"fill":"#353535"},
+                            {"id":format!("{id}_2"),"name":"Овал",
+                             "bounds":{"x":50,"y":0,"width":120,"height":100},"kind":{"type":"ellipse"},"fill":"#fefefe"}
+                        ]},"fill":"#FFFFFF"
+                    }
+                })
+            };
+            window.remote(&serde_json::from_value::<Vec<Operation>>(json!([
+                group("bundle","plain"), group("crop","mask"), group("united","union"), group("master","plain"),
+                {"op":"set","id":"master","fields":{"component":{"type":"main","id":"card"}}},
+                {"op":"instantiate","component":"card","parent":"sample","id":"copy","x":600,"y":0}
+            ])).expect("four different groups"));
+            window.chord(Key::F, Modifiers::COMMAND);
+            window.draw(vec![egui::Event::Text("Серия".into())]);
+            filter(&mut window, &["Группы"]);
+            window.button("Все");
+            assert_eq!(window.editor.canvas.selection, ["bundle"]);
+            window.button("Снять фильтр Группы");
+            filter(&mut window, &["Маски"]);
+            window.button("Все");
+            assert_eq!(window.editor.canvas.selection, ["crop"]);
+            window.button("Снять фильтр Маски");
+            filter(&mut window, &["Компоненты"]);
+            window.button("Все");
+            assert_eq!(window.editor.canvas.selection, ["copy", "master"]);
+            window.button("Снять фильтр Компоненты");
+            filter(&mut window, &["Формы"]);
+            window.button("Все");
+            let selected = &window.editor.canvas.selection;
+            assert!(selected.iter().any(|id| id == "united"));
+            assert!(selected.iter().any(|id| id == "bundle_1"));
+            assert!(!selected.iter().any(|id| matches!(
+                id.as_str(),
+                "master" | "copy" | "crop" | "bundle" | "bundle_2"
+            )));
+            window.button("Искать слои");
+            window.chord(Key::A, Modifiers::COMMAND);
+            window.draw(vec![egui::Event::Text("Овал".into())]);
+            window.button("Все");
+            assert!(
+                window
+                    .editor
+                    .canvas
+                    .selection
+                    .iter()
+                    .any(|id| id == "bundle_2")
+            );
+        }
+
+        #[test]
+        fn type_filters_cancel_a_stale_replace_preview_and_limit_text_edits_to_the_results() {
+            let mut window = super::image_window();
+            window.remote(&serde_json::from_value::<Vec<Operation>>(serde_json::json!([
+                {"op":"insert","parent":"board","layer":{
+                    "id":"caption","name":"Заголовок","bounds":{"x":0,"y":10,"width":170,"height":45},
+                    "kind":{"type":"text","text":"Кот и кот","size":20}, "fill":"#141414",
+                    "stroke":{"width":2,"image":{"asset":"original"}}
+                }},
+                {"op":"insert","parent":"board","layer":{
+                    "id":"other","name":"Подпись","bounds":{"x":0,"y":80,"width":170,"height":45},
+                    "kind":{"type":"text","text":"Кот","size":20}, "fill":"#141414"
+                }}
+            ])).expect("text with and without pictures"));
+            window.chord(Key::H, Modifiers::COMMAND);
+            filter(&mut window, &["Тексты"]);
+            assert!(!window.controls.contains_key("Заменить все"));
+            window.button("Все");
+            assert_eq!(window.editor.canvas.selection, ["other", "caption"]);
+            window.button("Искать слои");
+            window.draw(vec![egui::Event::Text("кот".into())]);
+            window.button("Заменить на");
+            window.draw(vec![egui::Event::Text("Пёс".into())]);
+            window.button("Заменить все");
+            review(&mut window, &["Текст · по фильтру", "Замен 3 · слоёв 2"]);
+            window.button("Снять фильтр Тексты");
+            filter(&mut window, &["Изображения"]);
+            assert!(!window.controls.contains_key("Применить"));
+            window.button("Заменить все");
+            review(&mut window, &["Текст · по фильтру", "Замен 2 · слоёв 1"]);
+            window.button("Применить");
+            window.commit();
+            assert_eq!(window.text("caption"), "Пёс и Пёс");
+            assert_eq!(window.text("other"), "Кот");
+        }
+
         #[test]
         fn tab_and_select_all_from_a_search_result_only_visit_matching_layers() {
             let mut window = matching_layers();
@@ -1021,7 +1237,6 @@ mod tests {
             ]);
             window.chord(Key::H, Modifiers::COMMAND);
             window.draw(vec![egui::Event::Text("КОТ".into())]);
-            window.button("Текст");
             window.button("Заменить на");
             window.draw(vec![egui::Event::Text("Пёсик".into())]);
             window.draw(vec![]);
@@ -1111,7 +1326,7 @@ mod tests {
         #[test]
         fn replacing_a_selected_name_preserves_its_content_and_other_results() {
             let mut window = replacement_window();
-            window.button("Имена");
+            window.button("Имена слоёв");
             window.button("Кот event2");
             window.button("Заменить");
             review(
@@ -1152,6 +1367,9 @@ mod tests {
         fn control_h_works_inside_the_search_and_escape_cancels_review_before_closing() {
             let mut window = matching_layers();
             window.chord(Key::H, Modifiers::COMMAND);
+            assert!(window.controls.contains_key("Посторонний"));
+            window.draw(vec![egui::Event::Text("Метка".into())]);
+            window.button("Имена слоёв");
             window.button("Заменить на");
             window.draw(vec![egui::Event::Text("Ярлык".into())]);
             window.button("Заменить все");
@@ -1217,7 +1435,6 @@ mod tests {
             )]);
             window.chord(Key::H, Modifiers::COMMAND);
             window.draw(vec![egui::Event::Text("Кот".into())]);
-            window.button("Текст");
             window.button("Заменить на");
             window.draw(vec![egui::Event::Text("Пёсик".into())]);
             window.button("Заменить все");
@@ -1292,6 +1509,7 @@ mod tests {
             window.remote(&ops);
             window.chord(Key::H, Modifiers::COMMAND);
             window.draw(vec![egui::Event::Text("Метка".into())]);
+            window.button("Имена слоёв");
             window.button("Заменить на");
             window.draw(vec![egui::Event::Text("Надпись".into())]);
             window.button("Заменить все");
@@ -1316,9 +1534,8 @@ mod tests {
             window.editor.actor = etch_core::protocol::Actor::Viewer;
             window.chord(Key::H, Modifiers::COMMAND);
             window.draw(vec![egui::Event::Text("Волна".into())]);
-            window.button("Текст");
             assert!(window.controls.contains_key("Новая волна"));
-            assert!(!window.controls.contains_key("Замена"));
+            assert!(!window.controls.contains_key("Найти и заменить"));
             assert!(!window.controls.contains_key("Заменить на"));
             assert!(
                 !window
@@ -1333,6 +1550,7 @@ mod tests {
             let mut window = large_tree();
             window.chord(Key::H, Modifiers::COMMAND);
             window.draw(vec![egui::Event::Text("КАРТОЧКА".into())]);
+            window.button("Имена слоёв");
             window.button("Заменить на");
             window.draw(vec![egui::Event::Text("Метка".into())]);
             window.button("Заменить все");
@@ -1350,7 +1568,7 @@ mod tests {
                     .try_iter()
                     .any(|message| matches!(message, super::Command::Write(_)))
             );
-            window.chord(Key::F, Modifiers::COMMAND);
+            window.button("Искать слои");
             window.chord(Key::A, Modifiers::COMMAND);
             window.draw(vec![egui::Event::Text("КАРТОЧКА 4".into())]);
             window.button("Заменить все");
@@ -1696,6 +1914,84 @@ mod tests {
             }
         }
 
+        /// Размеры боковых панелей и координаты переноса проверены в Penpot при окне 1600 × 1000.
+        #[test]
+        fn the_left_sidebar_remembers_its_width_when_collapsed_and_after_reopening() {
+            let profile = Profile::new();
+            let mut first = profile.launch(crate::Focus::Document, false);
+            let area = |window: &Window| window.editor.viewport.expect("visible canvas");
+            let edge = |x| eframe::egui::pos2(x, 526.);
+            let original = position(&first);
+            let revision = first.editor.view.state.revision;
+            assert_eq!(area(&first).left(), 318.);
+            for (x, expected) in [(427., 423.), (594., 500.), (215., 318.), (433., 429.)] {
+                let start = edge(area(&first).left() + 4.);
+                first.drag(start, edge(x));
+                assert_eq!(area(&first).left(), expected);
+                assert_eq!(area(&first).right(), 1282.);
+                check_position(&first, original);
+            }
+            first.button("Свернуть боковую панель");
+            assert_eq!(area(&first).left(), 0.);
+            assert_eq!(area(&first).width(), 1282.);
+            assert!(!first.controls.contains_key("СЛОИ"));
+            check_position(&first, original);
+            first.chord(Key::I, eframe::egui::Modifiers::ALT);
+            assert_eq!(area(&first).left(), 0.);
+            first.button("Расширить боковую панель");
+            assert_eq!(area(&first).left(), 429.);
+            assert_eq!(area(&first).right(), 1282.);
+            check_position(&first, original);
+            first.button("Свернуть боковую панель");
+            assert_eq!(area(&first).left(), 0.);
+            assert_eq!(first.editor.view.state.revision, revision);
+            assert_eq!(profile.close(&mut first), 1);
+            let restored = profile.launch(crate::Focus::Document, false);
+            assert_eq!(area(&restored).left(), 429.);
+            assert_eq!(area(&restored).right(), 1282.);
+            check_position(&restored, original);
+        }
+
+        #[test]
+        fn the_sidebar_separator_never_creates_a_guide_or_loses_the_selected_card() {
+            use eframe::egui::pos2;
+
+            let mut window = Window::new();
+            window.editor.go_to("sample");
+            window.editor.canvas.select("a", false);
+            window.draw(vec![]);
+            let area = |window: &Window| window.editor.viewport.expect("visible canvas");
+            window.drag(pos2(322., 526.), pos2(427., 526.));
+            assert_eq!(area(&window).left(), 423.);
+            assert_eq!(window.editor.canvas.selection, ["a"]);
+            window.button("Свернуть боковую панель");
+            assert_eq!(window.editor.canvas.selection, ["a"]);
+            window.press(Key::Backslash);
+            assert_eq!(window.editor.canvas.selection, ["a"]);
+            assert_eq!(area(&window).width(), 1600.);
+            assert!(!window.controls.contains_key("Расширить боковую панель"));
+            window.press(Key::Backslash);
+            assert_eq!(window.editor.canvas.selection, ["a"]);
+            assert_eq!(area(&window).left(), 0.);
+            assert_eq!(area(&window).right(), 1282.);
+            window.button("Расширить боковую панель");
+            assert_eq!(window.editor.canvas.selection, ["a"]);
+            assert_eq!(area(&window).left(), 423.);
+            window.size.x = 940.;
+            window.draw(vec![]);
+            assert_eq!(area(&window).width(), 460.);
+            assert_eq!(window.editor.canvas.selection, ["a"]);
+            assert!(
+                !window
+                    .commands
+                    .try_iter()
+                    .any(|command| matches!(command, super::Command::Write(_)))
+            );
+            window.size.x = 1600.;
+            window.draw(vec![]);
+            assert_eq!(area(&window).left(), 423.);
+        }
+
         #[test]
         fn closing_and_reopening_restores_cameras_and_preferences_but_no_transient_data() {
             let profile = Profile::new();
@@ -1876,6 +2172,173 @@ mod tests {
             assert!(!restored.editor.preferences.pixels.snap);
         }
 
+        fn copy_link(window: &mut Window) -> Option<String> {
+            use eframe::egui;
+            let event = |pressed| egui::Event::Key {
+                key: Key::C,
+                physical_key: Some(Key::C),
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::ALT | egui::Modifiers::SHIFT,
+            };
+            super::inspect_frame(window, vec![event(true), event(false)])
+                .platform_output
+                .commands
+                .into_iter()
+                .find_map(|command| match command {
+                    egui::OutputCommand::CopyText(text) => Some(text),
+                    _ => None,
+                })
+        }
+
+        #[test]
+        fn links_to_two_cards_on_one_board_match_and_the_context_menu_copies_the_same_location() {
+            use eframe::egui;
+            let mut window = Window::new();
+            window.ctx.set_os(egui::os::OperatingSystem::Windows);
+            window.editor.go_to("sample");
+            window.draw(vec![]);
+            let page = "etch://document/studio/page/sample";
+            let link = format!("{page}?board-id=board");
+            assert_eq!(copy_link(&mut window).as_deref(), Some(page));
+            for id in ["a", "b", "board"] {
+                window.editor.canvas.select(id, false);
+                window.draw(vec![]);
+                assert_eq!(copy_link(&mut window), Some(link.clone()));
+            }
+            window.editor.canvas.select("a", false);
+            window.editor.canvas.select("b", true);
+            window.draw(vec![]);
+            assert_eq!(
+                copy_link(&mut window),
+                Some(format!("{link}&board-id=board"))
+            );
+            window.editor.canvas.selection.clear();
+            super::open_sample_menu(&mut window);
+            let label = "Скопировать ссылку    Alt+Shift+C";
+            assert!(window.controls["Скопировать    Ctrl+C"].y < window.controls[label].y);
+            assert!(window.controls[label].y < window.controls["Вырезать    Ctrl+X"].y);
+            assert_eq!(super::copied(&mut window, label), link);
+            assert_eq!(window.editor.canvas.selection, ["a"]);
+            assert!(
+                !window
+                    .commands
+                    .try_iter()
+                    .any(|cmd| matches!(cmd, super::Command::Write(_)))
+            );
+        }
+
+        #[test]
+        fn a_workspace_link_to_multiple_inner_boards_restores_the_order_and_shared_camera() {
+            let profile = Profile::new();
+            let mut first = profile.launch(crate::Focus::Document, false);
+            first.editor.go_to("sample");
+            first.draw(vec![]);
+            assert_eq!(profile.close(&mut first), 1);
+            let mut window = Window::new();
+            window.editor.canvas.selection =
+                vec!["solar".into(), "print-a".into(), "print-b".into()];
+            window.draw(vec![]);
+            let raw = copy_link(&mut window).expect("address");
+            assert_eq!(
+                raw,
+                "etch://document/studio/page/posters?board-id=cover2&board-id=cover&board-id=cover"
+            );
+            let mut restored =
+                profile.launch(crate::Focus::Workspace(raw.parse().expect("link")), false);
+            assert_eq!(restored.editor.page, 0);
+            assert_eq!(restored.editor.canvas.selection, ["cover2", "cover"]);
+            let camera = position(&restored);
+            assert!((camera.0 - 180.).abs() < 0.01 && (camera.1 - 341.).abs() < 0.01);
+            let area = restored.editor.viewport.expect("visible");
+            for id in ["cover", "cover2"] {
+                let item = restored.editor.view.scenes[0].get(id).expect("board");
+                assert!(area.contains_rect(restored.editor.canvas.screen(area, item.bounds)));
+            }
+            assert_eq!(profile.close(&mut restored), 0);
+            let normal = profile.launch(crate::Focus::Document, false);
+            assert_eq!(normal.editor.page, 1);
+        }
+
+        #[test]
+        fn a_workspace_link_to_a_top_level_object_uses_the_page_and_respects_read_only_access() {
+            use etch_core::edit::Operation;
+            let mut window = Window::new();
+            window.editor.go_to("sample");
+            window.remote(&[serde_json::from_value::<Operation>(serde_json::json!({
+                "op":"insert","parent":"sample","layer":{"id":"root_item","name":"Root with spaces","fill":"#353535",
+                "kind":{"type":"rectangle"},"bounds":{"x":660,"y":0,"width":72,"height":120}}
+            }))
+            .expect("root")]);
+            window.editor.canvas.selection = vec!["a".into(), "root_item".into()];
+            window.draw(vec![]);
+            let address = copy_link(&mut window).expect("page");
+            assert_eq!(address, "etch://document/studio/page/sample");
+            let profile = Profile::new();
+            let restored = profile.launch(
+                crate::Focus::Workspace(address.parse().expect("address")),
+                false,
+            );
+            assert_eq!(restored.editor.page, 1);
+            assert_eq!(restored.editor.canvas.selection, [] as [String; 0]);
+            window
+                .updates
+                .send(super::Event::Access(super::Actor::Viewer.into()))
+                .expect("viewer");
+            window.draw(vec![]);
+            window.editor.canvas.select("a", false);
+            assert_eq!(
+                copy_link(&mut window).as_deref(),
+                Some("etch://document/studio/page/sample?board-id=board")
+            );
+            window
+                .updates
+                .send(super::Event::Access(super::Actor::Spectator.into()))
+                .expect("spectator");
+            window.draw(vec![]);
+            assert!(copy_link(&mut window).is_none());
+        }
+
+        #[test]
+        fn a_workspace_link_rejects_untrusted_fields_and_never_switches_to_a_partial_selection() {
+            let window = Window::new();
+            for malformed in [
+                "file:///tmp/test",
+                "etch://document//page/sample",
+                "etch://document/studio/page/../page/sample",
+                "etch://document/studio/page/sample?board-id=board#another",
+                "etch://document/studio/page/sample?board-id=board&",
+                "etch://document/studio/page/sample?board-id=",
+                "etch://document/studio/page/sample?board-id=%20",
+                "etch://document/studio/page/sample?board-id=board&role=designer",
+                "etch://document/studio/page/sample?board-id=board/other",
+                "etch://document/studio/page/sample?board-id=a b",
+                "etch://document/studio/page/sample/thread/note",
+            ] {
+                assert!(
+                    malformed.parse::<crate::WorkspaceLink>().is_err(),
+                    "{malformed}"
+                );
+            }
+            let query = "board-id=board&".repeat(crate::canvas::MAX_SELECTION);
+            let accepted = format!(
+                "etch://document/studio/page/sample?{}",
+                query.trim_end_matches('&')
+            );
+            assert!(accepted.parse::<crate::WorkspaceLink>().is_ok());
+            let over = format!("{accepted}&board-id=board");
+            assert!(over.parse::<crate::WorkspaceLink>().is_err());
+            for invalid in [
+                "etch://document/elsewhere/page/sample?board-id=board",
+                "etch://document/studio/page/unknown",
+                "etch://document/studio/page/sample?board-id=a",
+                "etch://document/studio/page/sample?board-id=board&board-id=cover",
+            ] {
+                let link = crate::Focus::Workspace(invalid.parse().expect("syntax"));
+                assert!(link.resolve(&window.editor.view).is_err(), "{invalid}");
+            }
+        }
+
         #[test]
         fn a_thread_link_centers_its_marker_and_leaves_the_normal_page_untouched() {
             use etch_core::protocol::{Anchor, Comment, Thread};
@@ -1949,7 +2412,12 @@ mod tests {
             profile.close(&mut first);
             let mut data: serde_json::Value =
                 serde_json::from_slice(&fs::read(&file).expect("settings")).expect("json");
-            for (field, invalid) in [("zoom", 0.), ("zoom", 64.01), ("x", 1e20), ("height", -50.)] {
+            for (field, invalid) in [
+                ("zoom", 0.),
+                ("zoom", 200.01),
+                ("x", 1e20),
+                ("height", -50.),
+            ] {
                 let value = &mut data["recent"][0]["cameras"]["sample"][field];
                 let valid = std::mem::replace(value, invalid.into());
                 fs::write(&file, serde_json::to_vec(&data).expect("json")).expect("bad camera");
@@ -4116,13 +4584,1306 @@ mod tests {
             Scene::for_document(doc, &doc.pages[1]).expect("layout")
         }
 
+        /// Две кнопки растягиваются на ширину экземпляра, у первой есть собственное поле под подпись.
+        fn paired_buttons() -> (Window, String, String) {
+            let button = |id: &str| {
+                json!({
+                    "id":id,"name":id,"bounds":{"x":0,"y":0,"width":72,"height":48},"fill":"#B2CDF9",
+                    "item":{"width":"fill"},
+                    "layout":{"type":"flex","settings":{"justify":"center","align":"center","padding":{"left":8,"right":8}}},
+                    "kind":{"type":"board","children":[
+                        {"id":format!("{id}-caption"),"name":"Caption","bounds":{"x":0,"y":0,"width":56,"height":24},
+                         "kind":{"type":"text","text":"Цена","size":18},"fill":"#000000"}
+                    ]}
+                })
+            };
+            let mut window = sample(
+                "actions-copy",
+                json!([
+                    {"op":"insert","parent":"sample","layer":{
+                        "id":"actions-main","name":"Panel","component":{"type":"main","id":"actions-source"},
+                        "bounds":{"x":0,"y":500,"width":240,"height":48},"fill":"#FFFFFF",
+                        "layout":{"type":"flex","settings":{"gap":{"column":8}}},
+                        "kind":{"type":"board","children":[button("right-button"),button("left-button")]}
+                    }},
+                    {"op":"instantiate","component":"actions-source","id":"actions-copy","parent":"sample","x":330,"y":126}
+                ]),
+            );
+            let panel = &window.editor.view.scenes[1]
+                .get("actions-copy")
+                .expect("copy")
+                .layer;
+            let [right, left] = panel.children() else {
+                panic!("button pair")
+            };
+            let ids = (left.id.clone(), right.id.clone());
+            let mut layout = left.layout.clone();
+            layout.settings_mut().expect("flex").padding.left = 16.;
+            window.remote(&[Operation::set(
+                ids.0.clone(),
+                Properties {
+                    layout: Some(layout),
+                    ..Properties::default()
+                },
+            )]);
+            window.size.y = 1800.;
+            window.draw(Vec::new());
+            (window, ids.0, ids.1)
+        }
+
+        /// При подборе ширины под кнопки сохраняем ширину на холсте, включая локальное поле подписи.
+        #[test]
+        fn a_hug_row_freezes_its_fill_buttons_and_child_fill_releases_the_row_in_one_edit() {
+            use etch_core::layout::Sizing::{Fill, Fixed, Hug};
+            let (mut window, left, right) = paired_buttons();
+            let check = |window: &Window, expected| {
+                let current = &window.editor.view.scenes[1];
+                let fresh = scene(&window.editor.view.state.document);
+                let layers = ["actions-copy", &left, &right].map(|id| {
+                    let layer = &current.get(id).expect("live").layer;
+                    assert_eq!(layer.bounds, fresh.get(id).expect("fresh").layer.bounds);
+                    layer
+                });
+                assert_eq!(layers.map(|l| (l.item.width, l.bounds.width)), expected);
+                assert_eq!(
+                    layers[1].children()[0].bounds.center().0,
+                    layers[1].bounds.width / 2. + 4.
+                );
+                let source = &current.get("left-button").expect("original").layer;
+                assert_eq!((source.item.width, source.bounds.width), (Fill, 116.));
+            };
+            let original = window.editor.view.state.document.clone();
+            check(&window, [(Fixed, 240.), (Fill, 116.), (Fill, 116.)]);
+            window.button("Ширина");
+            window.button("По содержимому");
+            let hug = window.commit_with_history(None);
+            let held = window.editor.view.state.document.clone();
+            check(&window, [(Hug, 240.), (Fixed, 116.), (Fixed, 116.)]);
+            window.editor.canvas.select(&left, false);
+            window.draw(Vec::new());
+            window.button("Ширина");
+            window.button("Заполнить");
+            let fill = window.commit_with_history(None);
+            check(&window, [(Fixed, 240.), (Fill, 116.), (Fixed, 116.)]);
+            window.editor.canvas.select("actions-copy", false);
+            window.draw(Vec::new());
+            enter(&mut window, "W", "192");
+            let narrow = window.commit_with_history(None);
+            check(&window, [(Fixed, 192.), (Fill, 68.), (Fixed, 116.)]);
+            let current = &window.editor.view.state.document;
+            let back = current
+                .revert(&narrow)
+                .expect("undo width")
+                .document
+                .revert(&fill)
+                .expect("undo fill")
+                .document;
+            assert_eq!(back, held);
+            assert_eq!(back.revert(&hug).expect("undo hug").document, original);
+        }
+
+        /// Каждое ограничение действует только по оси заполнения, но сохраняется до следующего переключения.
+        #[test]
+        fn a_button_keeps_its_inactive_fill_limits_when_hugging_its_caption() {
+            use etch_core::layout::Sizing::{Fill, Hug};
+            let (mut window, left, right) = paired_buttons();
+            let select = |window: &mut Window, id: &str| {
+                window.editor.canvas.select(id, false);
+                window.draw(Vec::new());
+            };
+            select(&mut window, &right);
+            enter(&mut window, "Мин. ширина", "40");
+            window.commit();
+            select(&mut window, &left);
+            assert!(!window.controls.contains_key("Мин. высота"));
+            enter(&mut window, "Мин. ширина", "88");
+            window.commit();
+            let check = |window: &Window, mode, width, other| {
+                let fresh = scene(&window.editor.view.state.document);
+                let current = &fresh.get(&left).expect("button").layer;
+                assert_eq!(
+                    (
+                        current.item.width,
+                        current.bounds.width,
+                        current.item.min_width
+                    ),
+                    (mode, width, Some(88.))
+                );
+                assert_eq!(fresh.get(&right).expect("other").bounds.width, other);
+            };
+            check(&window, Fill, 140., 92.);
+            window.button("Ширина");
+            window.button("По содержимому");
+            window.commit();
+            check(&window, Hug, 80., 152.);
+            assert!(!window.controls.contains_key("Мин. ширина"));
+            assert!(!window.controls.contains_key("Макс. ширина"));
+            window.button("Ширина");
+            window.button("Заполнить");
+            window.commit();
+            check(&window, Fill, 140., 92.);
+            assert!(window.controls.contains_key("Мин. ширина"));
+            assert!(window.controls.contains_key("Макс. ширина"));
+        }
+
+        /// По высоте колонки достаточно одного Fill. По ширине оставляем Hug, пока есть опорный сосед.
+        #[test]
+        fn a_hug_column_uses_one_fixed_sibling_for_width_and_pins_the_remaining_height() {
+            use etch_core::layout::Sizing::{Fill, Fixed, Hug};
+            let mut window = sample(
+                "board",
+                json!([
+                    {"op":"set","id":"board","fields":{"width":240,"height":164,"layout":{
+                        "type":"flex","direction":"column_reverse","settings":{"gap":{"row":12}}}}},
+                    {"op":"set","id":"a","fields":{"width":80,"height":48,"item":{"width":"fill","height":"fill"}}},
+                    {"op":"set","id":"b","fields":{"width":144,"height":48}}
+                ]),
+            );
+            let select = |window: &mut Window, id: &str, axis: &str, mode: &str| {
+                window.editor.canvas.select(id, false);
+                window.draw(Vec::new());
+                window.button(axis);
+                window.button(mode);
+                window.commit();
+            };
+            let modes = |window: &Window| {
+                ["board", "a", "b"].map(|id| {
+                    let layer = &window.editor.view.scenes[1].get(id).expect("layer").layer;
+                    (
+                        layer.item.width,
+                        layer.item.height,
+                        layer.bounds.width,
+                        layer.bounds.height,
+                    )
+                })
+            };
+            select(&mut window, "board", "Ширина", "По содержимому");
+            assert_eq!(
+                modes(&window),
+                [
+                    (Hug, Fixed, 144., 164.),
+                    (Fill, Fill, 144., 104.),
+                    (Fixed, Fixed, 144., 48.)
+                ]
+            );
+            select(&mut window, "board", "Высота", "По содержимому");
+            assert_eq!(
+                modes(&window),
+                [
+                    (Hug, Hug, 144., 164.),
+                    (Fill, Fixed, 144., 104.),
+                    (Fixed, Fixed, 144., 48.)
+                ]
+            );
+            select(&mut window, "b", "Ширина", "Заполнить");
+            assert_eq!(modes(&window)[0], (Fixed, Hug, 144., 164.));
+            select(&mut window, "board", "Ширина", "По содержимому");
+            assert_eq!(
+                modes(&window),
+                [
+                    (Hug, Hug, 144., 164.),
+                    (Fixed, Fixed, 144., 104.),
+                    (Fixed, Fixed, 144., 48.)
+                ]
+            );
+            select(&mut window, "a", "Ширина", "Заполнить");
+            assert_eq!(modes(&window)[0], (Hug, Hug, 144., 164.));
+            select(&mut window, "a", "Высота", "Заполнить");
+            assert_eq!(modes(&window)[0], (Hug, Fixed, 144., 164.));
+        }
+
+        /// Выделение двух соседних слоёв оставляет у каждого собственные свойства.
+        fn select_pair(window: &mut Window, first: &str, second: &str) {
+            use eframe::egui::{PointerButton, vec2};
+            window.editor.canvas.camera = etch_core::scene::Camera {
+                x: -100.,
+                y: -100.,
+                zoom: 1.,
+            };
+            window.draw(Vec::new());
+            for (id, modifiers) in [
+                (first, Modifiers::COMMAND),
+                (second, Modifiers::COMMAND | Modifiers::SHIFT),
+            ] {
+                let bounds = window.editor.view.scenes[1].get(id).expect("layer").bounds;
+                let frame = window
+                    .editor
+                    .canvas
+                    .screen(window.editor.viewport.expect("visible"), bounds);
+                let point = frame.min + vec2(14., 8.);
+                super::canvas_picking::click(window, point, PointerButton::Primary, modifiers, 0.6);
+            }
+            window.draw(Vec::new());
+            assert_eq!(window.editor.canvas.selection, [first, second]);
+            no_write(window);
+        }
+
+        /// После сужения панели одна команда возвращает двум кнопкам Fill, а вторая меняет только правое поле.
+        #[test]
+        fn a_mixed_pair_restores_fill_and_changes_the_right_padding_without_losing_each_left_side()
+        {
+            use etch_core::layout::Sizing::{Fill, Fixed};
+            let (mut window, left, right) = paired_buttons();
+            window.editor.canvas.select(&right, false);
+            window.draw(Vec::new());
+            window.button("Ширина");
+            window.button("Фиксированная");
+            window.commit();
+            window.editor.canvas.select("actions-copy", false);
+            window.draw(Vec::new());
+            enter(&mut window, "W", "192");
+            window.commit();
+            let check = |window: &Window, widths, expected| {
+                let current = &window.editor.view.scenes[1];
+                let fresh = scene(&window.editor.view.state.document);
+                let buttons = [&left, &right].map(|id| {
+                    let layer = &current.get(id).expect("live").layer;
+                    assert_eq!(layer.bounds, fresh.get(id).expect("fresh").layer.bounds);
+                    layer
+                });
+                assert_eq!(buttons.map(|l| (l.item.width, l.bounds.width)), widths);
+                assert_eq!(
+                    buttons.map(|l| {
+                        let p = l.layout.settings().expect("flex").padding;
+                        (p.left, p.right, l.children()[0].bounds.center().0)
+                    }),
+                    expected
+                );
+                for id in ["left-button", "right-button"] {
+                    let source = &current.get(id).expect("source").layer;
+                    assert_eq!((source.item.width, source.bounds.width), (Fill, 116.));
+                    let p = source.layout.settings().expect("layout").padding;
+                    assert_eq!((p.left, p.right), (8., 8.));
+                }
+            };
+            check(
+                &window,
+                [(Fill, 68.), (Fixed, 116.)],
+                [(16., 8., 38.), (8., 8., 58.)],
+            );
+            select_pair(&mut window, &left, &right);
+            assert!(!window.controls.contains_key("Мин. ширина"));
+            let before = window.editor.view.state.document.clone();
+            window.button("Ширина");
+            window.button("Заполнить");
+            let fill = window.commit_with_history(None);
+            let even = window.editor.view.state.document.clone();
+            check(
+                &window,
+                [(Fill, 92.), (Fill, 92.)],
+                [(16., 8., 50.), (8., 8., 46.)],
+            );
+            assert!(window.controls.contains_key("Мин. ширина"));
+            assert_eq!(before.layer(&left), even.layer(&left));
+            enter(&mut window, "Справа", "20");
+            let padding = window.commit_with_history(None);
+            check(
+                &window,
+                [(Fill, 92.), (Fill, 92.)],
+                [(16., 20., 44.), (8., 20., 40.)],
+            );
+            let current = &window.editor.view.state.document;
+            let undo = current.revert(&padding).expect("undo padding").document;
+            assert_eq!(undo, even);
+            assert_eq!(undo.revert(&fill).expect("undo fill").document, before);
+        }
+
+        /// Пределы проверяются для всего выделения до записи, соседние правки не теряются.
+        #[test]
+        fn a_shared_flex_field_rechecks_every_limit_and_every_edited_side_before_commit() {
+            let (mut window, left, right) = paired_buttons();
+            window.editor.canvas.select(&right, false);
+            window.draw(Vec::new());
+            enter(&mut window, "Макс. ширина", "80");
+            window.commit();
+            select_pair(&mut window, &left, &right);
+            enter(&mut window, "Мин. ширина", "88");
+            no_write(&window);
+            assert!(window.editor.error.is_some());
+            enter(&mut window, "Макс. ширина", "140");
+            window.commit();
+            enter(&mut window, "Мин. ширина", "88");
+            window.commit();
+            let set_padding = |window: &mut Window, id: &str, left: f32, right: f32| {
+                let mut layout = window.editor.view.scenes[1]
+                    .get(id)
+                    .expect("button")
+                    .layer
+                    .layout
+                    .clone();
+                let p = &mut layout.settings_mut().expect("layout").padding;
+                p.left = left;
+                p.right = right;
+                window.remote(&[Operation::set(
+                    id.into(),
+                    Properties {
+                        layout: Some(layout),
+                        ..Properties::default()
+                    },
+                )]);
+            };
+            type_text(&mut window, "Справа", "20");
+            set_padding(&mut window, &left, 24., 8.);
+            window.press(Key::Enter);
+            window.commit();
+            let cases = [(&left, 24.), (&right, 8.)];
+            for (id, local) in cases {
+                let button = &window.editor.view.scenes[1].get(id).expect("button").layer;
+                assert_eq!(
+                    (button.item.min_width, button.item.max_width),
+                    (Some(88.), Some(140.))
+                );
+                let p = button.layout.settings().expect("settings").padding;
+                assert_eq!((p.left, p.right), (local, 20.));
+            }
+            type_text(&mut window, "Слева", "12");
+            set_padding(&mut window, &right, 16., 20.);
+            window.press(Key::Enter);
+            no_write(&window);
+            assert!(
+                window
+                    .editor
+                    .error
+                    .as_deref()
+                    .is_some_and(|s| s.contains("Слева"))
+            );
+        }
+
+        /// При смене режима у двух соседей проверяется результат всей команды, родитель фиксируется один раз.
+        #[test]
+        fn filling_two_siblings_across_a_column_freezes_the_common_hug_width_once() {
+            use etch_core::layout::Sizing::{Fill, Fixed};
+            let mut window = sample(
+                "board",
+                json!([
+                    {"op":"set","id":"board","fields":{"item":{"width":"hug"},"layout":{"type":"flex","direction":"column"}}},
+                    {"op":"set","id":"a","fields":{"width":80,"height":48}},
+                    {"op":"set","id":"b","fields":{"width":144,"height":48}}
+                ]),
+            );
+            select_pair(&mut window, "a", "b");
+            let before = window.editor.view.state.document.clone();
+            window.button("Ширина");
+            assert!(!window.controls.contains_key("По содержимому"));
+            window.button("Заполнить");
+            let operations = edit(&window);
+            assert_eq!(operations.len(), 3);
+            let changed = before.apply(&operations).expect("change");
+            let rendered = scene(&changed.document);
+            let widths = ["board", "a", "b"].map(|id| {
+                let layer = &rendered.get(id).expect("layer").layer;
+                (layer.item.width, layer.bounds.width)
+            });
+            assert_eq!(widths, [(Fixed, 144.), (Fill, 144.), (Fill, 144.)]);
+            assert_eq!(
+                changed
+                    .document
+                    .revert(&changed.inverse)
+                    .expect("undo")
+                    .document,
+                before
+            );
+        }
+
+        /// У ряда и колонки без переноса изменяется только промежуток вдоль направления потока.
+        #[test]
+        fn a_pair_of_flex_boards_exposes_the_active_gap_and_keeps_each_padding_on_wrap() {
+            use etch_core::layout::{Direction, Justify};
+            let (mut window, left, right) = paired_buttons();
+            select_pair(&mut window, &left, &right);
+            let inactive = |window: &mut Window, key: &str| {
+                window.button(key);
+                assert!(!window.ctx.egui_wants_keyboard_input());
+                no_write(window);
+            };
+            window.button("Размещение");
+            assert!(!window.controls.contains_key("Растянуть"));
+            window.button("В конце");
+            window.commit();
+            inactive(&mut window, "По Y");
+            enter(&mut window, "По X", "12");
+            window.commit();
+            window.button("Направление");
+            window.button("Столбец");
+            window.commit();
+            inactive(&mut window, "По X");
+            enter(&mut window, "По Y", "9");
+            window.commit();
+            window.button("Переносить на новую строку");
+            window.commit();
+            enter(&mut window, "По X", "16");
+            window.commit();
+            let current = &window.editor.view.scenes[1];
+            for (id, padding) in [(&left, 16.), (&right, 8.)] {
+                let Layout::Flex {
+                    direction,
+                    settings,
+                    wrap,
+                } = &current.get(id).expect("button").layer.layout
+                else {
+                    panic!("flex")
+                };
+                assert_eq!(
+                    (*direction, *wrap, settings.justify),
+                    (Direction::Column, true, Justify::End)
+                );
+                assert_eq!(
+                    (settings.gap.column, settings.gap.row, settings.padding.left),
+                    (16., 9., padding)
+                );
+            }
+        }
+
+        /// Вне потока рамки фиксируются по геометрии, а после возврата снова заполняют обе оси.
+        #[test]
+        fn absolute_buttons_keep_their_frames_and_return_to_fill_without_a_stale_z_index() {
+            use etch_core::layout::Sizing::Fill;
+            let (mut window, left, right) = paired_buttons();
+            enter(&mut window, "H", "72");
+            window.commit();
+            select_pair(&mut window, &left, &right);
+            window.button("Высота");
+            window.button("Заполнить");
+            window.commit();
+            let raw = |window: &Window| {
+                let document = &window.editor.view.state.document;
+                [&left, &right].map(|id| document.layer(id).expect("stored").bounds)
+            };
+            let frames = |window: &Window| {
+                let scene = &window.editor.view.scenes[1];
+                [&left, &right].map(|id| scene.get(id).expect("frame").layer.bounds)
+            };
+            let previous = raw(&window);
+            enter(&mut window, "Отступ слева", "5");
+            window.commit();
+            enter(&mut window, "Отступ сверху", "9");
+            window.commit();
+            assert_eq!(raw(&window), previous);
+            let aligned = frames(&window);
+            assert_eq!(
+                aligned.map(|b| (b.x, b.y, b.width, b.height)),
+                [(5., 9., 111., 63.), (129., 9., 111., 63.)]
+            );
+            let normal = window.editor.view.state.document.clone();
+            window.button("Абсолютное положение");
+            let pin = window.commit_with_history(None);
+            assert_eq!(frames(&window), aligned);
+            assert!(window.controls.contains_key("Мин. ширина"));
+            assert!(!window.controls.contains_key("Отступ слева"));
+            let pinned = window.editor.view.state.document.clone();
+            assert_eq!(pinned.revert(&pin).expect("undo position").document, normal);
+            enter(&mut window, "Z-index", "5");
+            window.commit();
+            assert_eq!(frames(&window), aligned);
+            assert_eq!(raw(&window), aligned);
+            for id in [&left, &right] {
+                let item = &window.editor.view.scenes[1]
+                    .get(id)
+                    .expect("absolute")
+                    .layer
+                    .item;
+                assert_eq!((item.absolute, item.z_index), (true, Some(5)));
+            }
+            window.button("Абсолютное положение");
+            window.commit();
+            for id in [&left, &right] {
+                let item = &window.editor.view.scenes[1]
+                    .get(id)
+                    .expect("static")
+                    .layer
+                    .item;
+                assert_eq!(
+                    (item.absolute, item.z_index, item.width, item.height),
+                    (false, None, Fill, Fill)
+                );
+            }
+            window.editor.canvas.select("actions-copy", false);
+            window.draw(Vec::new());
+            enter(&mut window, "W", "192");
+            window.commit();
+            assert_eq!(
+                frames(&window).map(|b| (b.x, b.y, b.width, b.height)),
+                [(5., 9., 87., 63.), (105., 9., 87., 63.)]
+            );
+            // Если обе кнопки растянуты по высоте, размеры строки фиксируются при подборе по содержимому.
+            window.editor.canvas.select("actions-copy", false);
+            window.draw(Vec::new());
+            window.button("Высота");
+            window.button("По содержимому");
+            let previous = window.editor.view.state.document.clone();
+            let changed = previous.apply(&edit(&window)).expect("hug");
+            let rendered = scene(&changed.document);
+            for id in [&left, &right] {
+                let item = &rendered.get(id).expect("held").layer;
+                assert_eq!(
+                    (item.item.height, item.bounds.height),
+                    (etch_core::layout::Sizing::Fixed, 63.)
+                );
+            }
+        }
+
+        /// Подбор кнопки по подписи должен сужать всю панель, если у неё уже выбран тот же режим.
+        #[test]
+        fn a_button_hug_shrinks_its_hug_panel_on_the_same_axis() {
+            use etch_core::layout::Sizing::Hug;
+            for (axis, expected) in [("Ширина", 204.), ("Высота", 72.)] {
+                let (mut window, left, _) = paired_buttons();
+                if axis == "Высота" {
+                    window.button("Направление");
+                    window.button("Столбец");
+                    window.commit();
+                }
+                for id in ["actions-copy", &left] {
+                    window.editor.canvas.select(id, false);
+                    window.draw(Vec::new());
+                    window.button(axis);
+                    window.button("По содержимому");
+                    window.commit();
+                }
+                let panel = &window.editor.view.scenes[1]
+                    .get("actions-copy")
+                    .expect("panel")
+                    .layer;
+                let dimension = if axis == "Ширина" {
+                    (panel.item.width, panel.bounds.width)
+                } else {
+                    (panel.item.height, panel.bounds.height)
+                };
+                assert_eq!(dimension, (Hug, expected));
+            }
+        }
+
+        /// Подпись в экземпляре центрируется заново после ввода текста и меняется вместе с доступной шириной.
+        #[test]
+        fn a_centered_flex_caption_keeps_its_override_during_resize_and_visibility_changes() {
+            let mut window = sample(
+                "card-copy",
+                json!([
+                    {"op":"insert","parent":"sample","layer":{
+                        "id":"card-main","name":"Card","component":{"type":"main","id":"card-source"},
+                        "bounds":{"x":0,"y":500,"width":320,"height":40},"fill":"#FFFFFF",
+                        "layout":{"type":"flex","direction":"row_reverse","settings":{"gap":{"column":8}}},
+                        "kind":{"type":"board","children":[
+                            {"id":"card-icon","name":"Icon","kind":{"type":"rectangle"},"fill":"#2255FF",
+                                "bounds":{"x":0,"y":0,"width":32,"height":32}},
+                            {"id":"card-cta","name":"Button","kind":{"type":"board","children":[
+                                {"id":"card-caption","name":"Caption","fill":"#123456",
+                                    "kind":{"type":"text","text":"Да","size":16,"options":{"growth":"auto_width"}},
+                                    "bounds":{"x":120,"y":8,"width":40,"height":16}}
+                            ]},"fill":"#EEEEEE","bounds":{"x":40,"y":0,"width":280,"height":32},
+                            "item":{"width":"fill"},"layout":{"type":"flex","settings":{"justify":"center","align":"center"}}}
+                        ]}}},
+                    {"op":"instantiate","component":"card-source","id":"card-copy","parent":"sample","x":24,"y":24}
+                ]),
+            );
+            let card = window
+                .editor
+                .view
+                .state
+                .document
+                .layer("card-copy")
+                .expect("card");
+            let icon = card.children()[0].id.clone();
+            let button = card.children()[1].id.clone();
+            let label = card.children()[1].children()[0].id.clone();
+            let check = |window: &Window, width: f32, left: f32| {
+                let fresh = scene(&window.editor.view.state.document);
+                let current = &window.editor.view.scenes[1];
+                for id in [&label, &button] {
+                    assert_eq!(
+                        current.get(id).expect("live").bounds,
+                        fresh.get(id).expect("reopen").bounds
+                    );
+                }
+                let button = &current.get(&button).expect("button").layer;
+                let caption = &current.get(&label).expect("caption").layer;
+                assert_eq!((button.bounds.x, button.bounds.width), (left, width - left));
+                assert_eq!(caption.positioned_lines().expect("caption").len(), 1);
+                let (x, y) = caption.bounds.center();
+                assert!((x - button.bounds.width / 2.).abs() < 0.001);
+                assert!((y - 16.).abs() < 0.001);
+                assert_eq!(window.text("card-caption"), "Да");
+                caption.bounds.width
+            };
+            let initial = check(&window, 320., 40.);
+            window.editor.canvas.select(&label, false);
+            window.press(Key::Enter);
+            window.chord(Key::A, Modifiers::COMMAND);
+            let text = "Оплатить заказ полностью";
+            window.draw(vec![Event::Text(text.into())]);
+            window.press(Key::Escape);
+            window.commit();
+            assert_eq!(window.text(&label), text);
+            let longer = check(&window, 320., 40.);
+            assert!(longer > initial);
+            for width in [216., 140., 320.] {
+                window.remote(&[Operation::set(
+                    "card-copy".into(),
+                    Properties {
+                        width: Some(width),
+                        ..Properties::default()
+                    },
+                )]);
+                assert_eq!(check(&window, width, 40.), longer);
+            }
+            window.editor.canvas.select(&icon, false);
+            window.chord(Key::H, Modifiers::COMMAND | Modifiers::SHIFT);
+            window.commit();
+            assert!(
+                window
+                    .editor
+                    .view
+                    .state
+                    .document
+                    .layer(&icon)
+                    .expect("icon")
+                    .hidden
+            );
+            assert_eq!(check(&window, 320., 0.), longer);
+            window.remote(&[Operation::set(
+                "card-icon".into(),
+                Properties {
+                    width: Some(40.),
+                    ..Properties::default()
+                },
+            )]);
+            assert_eq!(window.text(&label), text);
+        }
+
+        /// У единственной надписи внутри копии кнопки собственное поле не отключает выравнивание оригинала.
+        #[test]
+        fn a_nested_button_with_local_padding_still_centers_its_only_caption_on_resize() {
+            let mut window = sample(
+                "group-copy",
+                json!([
+                  {"op":"insert","parent":"sample","layer":{
+                   "id":"group-main","name":"Panel","component":{"type":"main","id":"panel-template"},
+                   "bounds":{"x":0,"y":500,"width":240,"height":48},"fill":"#FFFFFF",
+                   "layout":{"type":"flex"},
+                   "kind":{"type":"board","children":[
+                     {"id":"button-main","name":"Button","kind":{"type":"board","children":[
+                       {"id":"button-caption","name":"Caption","fill":"#223344",
+                        "kind":{"type":"text","text":"Send","size":16,"options":{"growth":"auto_width"}},
+                        "bounds":{"x":0,"y":0,"width":56,"height":16}}
+                     ]},"fill":"#E4ECF2","bounds":{"x":0,"y":0,"width":240,"height":48},
+                     "item":{"width":"fill"},"layout":{"type":"flex","settings":{"align":"center"}}}
+                   ]}}},
+                  {"op":"instantiate","component":"panel-template","id":"group-copy","parent":"sample","x":24,"y":24}
+                ]),
+            );
+            let group = window
+                .editor
+                .view
+                .state
+                .document
+                .layer("group-copy")
+                .expect("group");
+            let button = group.children()[0].id.clone();
+            let caption = group.children()[0].children()[0].id.clone();
+            window.size.y = 1800.;
+            window.editor.canvas.select(&button, false);
+            window.draw(Vec::new());
+            enter(&mut window, "Слева", "16");
+            window.commit();
+            let check = |window: &Window, width: f32, left: f32, centered: bool| {
+                let current = &window.editor.view.scenes[1];
+                let reopened = scene(&window.editor.view.state.document);
+                let board = &current.get(&button).expect("button").layer;
+                let label = &current.get(&caption).expect("caption").layer;
+                assert_eq!(board.bounds.width, width);
+                assert_eq!(board.layout.settings().expect("flex").padding.left, left);
+                assert_eq!(
+                    label.bounds,
+                    reopened.get(&caption).expect("fresh").layer.bounds
+                );
+                if centered {
+                    assert!((label.bounds.center().0 - f32::midpoint(width, left)).abs() < 0.001);
+                } else {
+                    assert_eq!(label.bounds.x, left);
+                }
+                assert!((label.bounds.center().1 - 24.).abs() < 0.001);
+            };
+            check(&window, 240., 16., false);
+            let resize = json!([
+                {"op":"set","id":"button-main","fields":{"layout":{"type":"flex","settings":{"align":"center","justify":"center","padding":{"left":4}}}}},
+                {"op":"set","id":"group-copy","fields":{"width":180}}
+            ]);
+            window.remote(&serde_json::from_value::<Vec<Operation>>(resize).expect("resize"));
+            check(&window, 180., 16., true);
+            enter(&mut window, "Слева", "20");
+            window.commit();
+            check(&window, 180., 20., true);
+            window.remote(&[Operation::UpdateComponent {
+                id: "group-copy".into(),
+            }]);
+            check(&window, 180., 20., true);
+            let main = window.editor.view.scenes[1]
+                .get("button-main")
+                .expect("main");
+            assert_eq!(
+                main.layer.layout.settings().expect("flex").padding.left,
+                20.
+            );
+        }
+
+        /// Меняется только заполнение автоматических одиночных ячеек. Стек и ручные области постоянны.
+        #[test]
+        fn grid_direction_reflows_auto_slots_in_one_change_and_keeps_manual_placements() {
+            let mut window = sample(
+                "board",
+                json!([
+                    {"op":"set","id":"board","fields":{"layout":{"type":"grid",
+                        "columns":[{"type":"fraction","value":1},{"type":"fraction","value":1}],
+                        "rows":[{"type":"pixels","value":100},{"type":"pixels","value":100}],
+                        "cells":[
+                          {"position":"auto","cell":{"column":1,"row":1}},
+                          {"position":"auto","cell":{"column":2,"row":1}},
+                          {"position":"auto","cell":{"column":1,"row":2}},
+                          {"position":"area","area_name":"Actions","cell":{"column":2,"row":2}}
+                        ]}}},
+                    {"op":"set","id":"a","fields":{"item":{"cell":{"column":2,"row":1}}}},
+                    {"op":"set","id":"b","fields":{"item":{"cell":{"column":1,"row":1}}}},
+                    {"op":"insert","parent":"board","layer":{"id":"footer","name":"Footer",
+                       "kind":{"type":"rectangle"},"bounds":{"x":0,"y":0,"width":20,"height":24},
+                       "fill":"#2255FF","item":{"cell":{"column":2,"row":2}}}}
+                ]),
+            );
+            window.button("Порядок сетки");
+            window.button("По колонкам");
+            let before = &window.editor.view.state.document;
+            let changed = before.apply(&edit(&window)).expect("direction");
+            let view = scene(&changed.document);
+            for (id, x, y) in [("a", 0., 100.), ("b", 0., 0.), ("footer", 320., 100.)] {
+                let child = view.get(id).expect("item");
+                assert_eq!((child.bounds.x, child.bounds.y), (x, y));
+                assert_eq!(child.index, scene(before).get(id).expect("before").index);
+            }
+            assert_eq!(
+                &changed
+                    .document
+                    .revert(&changed.inverse)
+                    .expect("undo")
+                    .document,
+                before
+            );
+        }
+
+        /// При снятии раскладки рамка Hug сохраняет размеры после правки дочернего слоя.
+        #[test]
+        fn disabling_layout_freezes_the_computed_hug_frame_of_a_resized_button() {
+            let mut window = sample(
+                "hug-button",
+                json!([
+                    {"op":"insert","parent":"sample","layer":{
+                        "id":"hug-button","name":"Panel","fill":"#E4ECF2",
+                        "bounds":{"x":85,"y":500,"width":112,"height":48},
+                        "item":{"width":"hug","height":"hug"},
+                        "layout":{"type":"flex","settings":{"padding":{"left":16,"right":16,"top":12,"bottom":12}}},
+                        "kind":{"type":"board","children":[
+                            {"id":"hug-child","name":"Mark","kind":{"type":"rectangle"},"fill":"#2255FF",
+                             "bounds":{"x":16,"y":12,"width":80,"height":24}}
+                        ]}}},
+                    {"op":"set","id":"hug-child","fields":{"width":128,"height":40}}
+                ]),
+            );
+            let before = window.editor.view.state.document.clone();
+            let bounds = |view: &Scene| {
+                ["hug-button", "hug-child"].map(|id| view.get(id).expect("layer").bounds)
+            };
+            let initial = bounds(&scene(&before));
+            assert_eq!((initial[0].width, initial[0].height), (160., 64.));
+            window.chord(Key::A, Modifiers::SHIFT);
+            let inverse = window.commit_with_history(None);
+            let free = &window.editor.view.state.document;
+            assert!(free.layer("hug-button").expect("board").layout.is_free());
+            assert_eq!(bounds(&window.editor.view.scenes[1]), initial);
+            assert_eq!(bounds(&scene(free)), initial);
+            assert_eq!(free.revert(&inverse).expect("undo").document, before);
+            window.chord(Key::A, Modifiers::SHIFT);
+            window.commit();
+            window.remote(&[Operation::set(
+                "hug-child".into(),
+                Properties {
+                    width: Some(64.),
+                    height: Some(24.),
+                    ..Properties::default()
+                },
+            )]);
+            let restored = bounds(&window.editor.view.scenes[1]);
+            assert_eq!((restored[0].width, restored[0].height), (96., 48.));
+            assert_eq!(restored, bounds(&scene(&window.editor.view.state.document)));
+        }
+
+        /// Любая из двух комбинаций сначала снимает текущую раскладку, сохраняя видимые размеры и координаты.
+        #[test]
+        fn either_layout_shortcut_disables_the_current_layout_before_creating_another() {
+            let fraction = json!({"type":"fraction","value":1});
+            for start in [
+                json!({"type":"flex"}),
+                json!({"type":"grid","columns":[fraction],"rows":[fraction]}),
+            ] {
+                for grid in [true, false] {
+                    let mut window = sample(
+                        "board",
+                        json!([
+                            {"op":"set","id":"board","fields":{"width":180,"height":80,"layout":start}},
+                            {"op":"set","id":"a","fields":{"item":{"width":"fill","height":"fill"}}},
+                            {"op":"set","id":"b","fields":{"hidden":true}}
+                        ]),
+                    );
+                    let keys = if grid {
+                        Modifiers::COMMAND | Modifiers::SHIFT
+                    } else {
+                        Modifiers::SHIFT
+                    };
+                    let before = window.editor.view.state.document.clone();
+                    let original = scene(&before).get("a").expect("child").bounds;
+                    window.chord(Key::A, keys);
+                    let inverse = window.commit_with_history(None);
+                    let free = &window.editor.view.state.document;
+                    assert!(free.layer("board").expect("board").layout.is_free());
+                    assert_eq!(scene(free).get("a").expect("child").bounds, original);
+                    assert_eq!(free.revert(&inverse).expect("undo").document, before);
+                    window.chord(Key::A, keys);
+                    window.commit();
+                    let current = &window.editor.view.state.document;
+                    let board = current.layer("board").expect("board");
+                    assert_eq!(
+                        json!(board.layout)["type"],
+                        if grid { "grid" } else { "flex" }
+                    );
+                    assert_eq!(scene(current).get("a").expect("child").bounds, original);
+                    window.remote(&[Operation::set(
+                        "board".into(),
+                        Properties {
+                            width: Some(240.),
+                            height: Some(120.),
+                            ..Properties::default()
+                        },
+                    )]);
+                    let child = window.editor.view.scenes[1].get("a").expect("child");
+                    assert_eq!((child.bounds.width, child.bounds.height), (240., 120.));
+                }
+            }
+        }
+
+        /// Сохранение ширины при выходе из сетки не отменяет Fill у вложенной полосы и её копии.
+        #[test]
+        fn restoring_flex_after_grid_keeps_the_copys_padding_and_both_fill_widths() {
+            let main = json!({
+                "type":"grid","columns":[{"type":"fraction","value":1}],
+                "rows":[{"type":"pixels","value":28},{"type":"pixels","value":12}],
+                "settings":{"gap":{"row":12}}
+            });
+            let mut copy = main.clone();
+            copy["settings"]["padding"] = json!({"top":8});
+            let mut window = sample(
+                "toolbar",
+                json!([
+                    {"op":"insert","parent":"sample","layer":{
+                        "id":"toolbar","name":"Toolbar","component":{"type":"main","id":"toolbar-template"},
+                        "bounds":{"x":85,"y":500,"width":180,"height":80},"fill":"#E4ECF2","layout":main,
+                        "kind":{"type":"board","children":[
+                            {"id":"foot","name":"Footer","kind":{"type":"rectangle"},"fill":"#7036D8",
+                                "bounds":{"x":0,"y":40,"width":180,"height":12},"item":{"width":"fill","cell":{"row":2,"column":1}}},
+                            {"id":"strip","name":"Strip","kind":{"type":"rectangle"},"fill":"#EA5555",
+                                "bounds":{"x":0,"y":0,"width":180,"height":28},"item":{"width":"fill","cell":{"row":1,"column":1}}}
+                        ]}}},
+                    {"op":"instantiate","component":"toolbar-template","id":"toolbar-copy","parent":"sample","x":320,"y":500},
+                    {"op":"set","id":"toolbar-copy","fields":{"layout":copy}}
+                ]),
+            );
+            window.chord(Key::A, Modifiers::SHIFT);
+            window.commit();
+            window.chord(Key::A, Modifiers::SHIFT);
+            window.commit();
+            window.remote(&[Operation::set(
+                "toolbar".into(),
+                Properties {
+                    width: Some(132.),
+                    ..Properties::default()
+                },
+            )]);
+            let current = &window.editor.view.scenes[1];
+            let reopened = scene(&window.editor.view.state.document);
+            for (id, top) in [("toolbar", 0.), ("toolbar-copy", 8.)] {
+                let board = &current.get(id).expect("board").layer;
+                let Layout::Flex { settings, .. } = &board.layout else {
+                    panic!("flex")
+                };
+                assert_eq!(settings.gap.row, 12.);
+                assert_eq!(settings.padding.top, top);
+                assert_eq!(board.children().len(), 2);
+                for (child, y) in board.children().iter().zip([top + 40., top]) {
+                    assert_eq!((child.bounds.width, child.bounds.y), (132., y));
+                    assert_eq!(
+                        child.bounds,
+                        reopened.get(&child.id).expect("child").layer.bounds
+                    );
+                }
+            }
+        }
+
+        /// Расположение трёх карточек определяет направление и расстояние, внешние поля становятся отступами.
+        #[test]
+        fn flex_creation_measures_a_column_or_reversed_row_without_moving_the_cards() {
+            for (direction, positions, gap, left) in [
+                ("column", [(32, 24), (32, 96), (32, 168)], (0, 24), 32),
+                ("row_reverse", [(220, 24), (120, 24), (20, 24)], (20, 0), 20),
+                (
+                    "column_reverse",
+                    [(32, 168), (32, 96), (32, 24)],
+                    (0, 24),
+                    32,
+                ),
+                ("row", [(20, 24), (120, 24), (220, 24)], (20, 0), 20),
+            ] {
+                let mut window = sample(
+                    "board",
+                    json!([
+                        {"op":"set","id":"board","fields":{"width":320,"height":240}},
+                        {"op":"set","id":"b","fields":{"x":positions[1].0,"y":positions[1].1,"width":80,"height":48}},
+                        {"op":"set","id":"a","fields":{"x":positions[2].0,"y":positions[2].1,"width":80,"height":48}},
+                        {"op":"insert","parent":"board","layer":{"id":"c","name":"Red","kind":{"type":"rectangle"},
+                            "bounds":{"x":positions[0].0,"y":positions[0].1,"width":80,"height":48},"fill":"#EA5555"}}
+                    ]),
+                );
+                if left == 32 {
+                    window.chord(Key::A, Modifiers::SHIFT);
+                } else {
+                    window.button("Flex");
+                }
+                let before = &window.editor.view.state.document;
+                let ops = edit(&window);
+                let changed = before.apply(&ops).expect("flex");
+                let layout = json!(&changed.document.layer("board").expect("board").layout);
+                assert_eq!(layout["direction"], direction);
+                let settings = &layout["settings"];
+                assert_eq!(
+                    settings["gap"],
+                    json!({"column":f64::from(gap.0),"row":f64::from(gap.1)})
+                );
+                let inset = f64::from(left);
+                assert_eq!(
+                    settings["padding"],
+                    json!({"left":inset,"right":inset,"top":24.,"bottom":24.})
+                );
+                let view = scene(&changed.document);
+                for id in ["a", "b", "c"] {
+                    assert_eq!(
+                        view.get(id).expect("after").bounds,
+                        scene(before).get(id).expect("before").bounds
+                    );
+                }
+                assert_eq!(
+                    &changed
+                        .document
+                        .revert(&changed.inverse)
+                        .expect("undo")
+                        .document,
+                    before
+                );
+            }
+        }
+
+        /// Четыре прямоугольника занимают две строки и две колонки вне зависимости от порядка в дереве.
+        #[test]
+        fn grid_creation_measures_two_rows_and_columns_and_assigns_each_card() {
+            let mut window = sample(
+                "board",
+                json!([
+                    {"op":"set","id":"board","fields":{"width":320,"height":240}},
+                    {"op":"set","id":"a","fields":{"x":170,"y":128,"width":80,"height":48}},
+                    {"op":"set","id":"b","fields":{"x":20,"y":128,"width":80,"height":48}},
+                    {"op":"insert","parent":"board","layer":{"id":"c","name":"Green","kind":{"type":"rectangle"},
+                        "bounds":{"x":170,"y":24,"width":80,"height":48},"fill":"#227744"}},
+                    {"op":"insert","parent":"board","layer":{"id":"d","name":"Red","kind":{"type":"rectangle"},
+                        "bounds":{"x":20,"y":24,"width":80,"height":48},"fill":"#EA5555"}}
+                ]),
+            );
+            window.chord(Key::A, Modifiers::COMMAND | Modifiers::SHIFT);
+            let before = &window.editor.view.state.document;
+            let ops = edit(&window);
+            let changed = before.apply(&ops).expect("grid");
+            let layout = json!(&changed.document.layer("board").expect("board").layout);
+            assert_eq!(layout["direction"], "column");
+            assert_eq!(layout["settings"]["gap"], json!({"column":70.,"row":56.}));
+            let view = scene(&changed.document);
+            for (id, x, y) in [
+                ("a", 195., 148.),
+                ("b", 20., 148.),
+                ("c", 195., 24.),
+                ("d", 20., 24.),
+            ] {
+                let bounds = view.get(id).expect("after").layer.bounds;
+                assert_eq!((bounds.x, bounds.y), (x, y));
+            }
+            assert_eq!(
+                &changed
+                    .document
+                    .revert(&changed.inverse)
+                    .expect("undo")
+                    .document,
+                before
+            );
+        }
+
+        /// Новый контейнер выделения плотно охватывает слои и растёт при последующих правках.
+        #[test]
+        fn flex_shortcut_wraps_a_selection_in_a_transparent_hug_board() {
+            let mut window = sample(
+                "a",
+                json!([
+                    {"op":"set","id":"a","fields":{"x":20,"y":94,"width":80,"height":48}},
+                    {"op":"set","id":"b","fields":{"x":20,"y":24,"width":80,"height":48}}
+                ]),
+            );
+            window.editor.canvas.select("b", true);
+            window.chord(Key::A, Modifiers::SHIFT);
+            let before = &window.editor.view.state.document;
+            let changed = before.apply(&edit(&window)).expect("wrap");
+            let view = scene(&changed.document);
+            let panel = &view.items[view.get("a").expect("child").parent.expect("parent")].layer;
+            assert_eq!(
+                panel.bounds,
+                etch_core::document::Bounds::new(20., 24., 80., 118.)
+            );
+            assert_eq!(panel.fill_opacity, 0.);
+            assert!(panel.show_content);
+            assert_eq!(panel.hide_in_viewer, Some(true));
+            assert_eq!(json!(panel.item)["height"], "hug");
+            assert_eq!(json!(panel.item)["width"], "hug");
+            for id in ["a", "b"] {
+                assert_eq!(
+                    view.get(id).expect("after").bounds,
+                    scene(before).get(id).expect("before").bounds
+                );
+            }
+            let taller = changed
+                .document
+                .apply(&[Operation::set(
+                    "b".into(),
+                    Properties {
+                        height: Some(70.),
+                        ..Properties::default()
+                    },
+                )])
+                .expect("taller");
+            assert_eq!(
+                scene(&taller.document)
+                    .get(&panel.id)
+                    .expect("board")
+                    .bounds
+                    .height,
+                140.
+            );
+            let mut expected = json!(before);
+            expected["retired"] = json!([panel.id]);
+            let undone = changed.document.revert(&changed.inverse).expect("undo");
+            assert_eq!(json!(undone.document), expected);
+            assert_eq!(
+                undone
+                    .document
+                    .revert(&undone.inverse)
+                    .expect("redo")
+                    .document,
+                changed.document
+            );
+        }
+
+        /// Стрелки сдвигают выделение на один соседний элемент даже с Shift и в обратном потоке.
+        #[test]
+        fn flex_arrow_keys_reorder_the_visible_selection_instead_of_setting_coordinates() {
+            for (direction, key) in [
+                ("row", Key::ArrowRight),
+                ("row_reverse", Key::ArrowLeft),
+                ("column", Key::ArrowDown),
+                ("column_reverse", Key::ArrowUp),
+            ] {
+                let mut window = sample(
+                    "b",
+                    json!([
+                        {"op":"set","id":"board","fields":{"layout":{"type":"flex","direction":direction}}},
+                        {"op":"insert","parent":"board","layer":{"id":"c","name":"Top","kind":{"type":"rectangle"},
+                            "bounds":{"x":0,"y":0,"width":44,"height":24},"fill":"#EA5555"}}
+                    ]),
+                );
+                window.editor.canvas.select("c", true);
+                window.chord(key, Modifiers::SHIFT);
+                let before = &window.editor.view.state.document;
+                let ops = edit(&window);
+                assert!(ops.iter().all(|op| matches!(op, Operation::Reorder { .. })));
+                let changed = before.apply(&ops).expect("reorder");
+                let children = changed.document.layer("board").expect("board").children();
+                assert_eq!(
+                    children
+                        .iter()
+                        .map(|child| child.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["b", "c", "a"]
+                );
+                assert_eq!(
+                    &changed
+                        .document
+                        .revert(&changed.inverse)
+                        .expect("undo")
+                        .document,
+                    before
+                );
+            }
+        }
+
+        /// Быстрые нажатия не теряются, скрытые слои и абсолютные дети не занимают шаг.
+        #[test]
+        fn flex_queued_arrows_skip_non_flow_siblings_and_stop_at_the_boundary() {
+            let mut window = sample(
+                "a",
+                json!([
+                    {"op":"set","id":"board","fields":{"layout":{"type":"flex","direction":"row_reverse"}}},
+                    {"op":"set","id":"b","fields":{"item":{"absolute":true}}},
+                    {"op":"insert","parent":"board","layer":{"id":"hidden","name":"Hidden","hidden":true,"kind":{"type":"rectangle"},
+                        "bounds":{"x":0,"y":0,"width":20,"height":20},"fill":"#EA5555"}},
+                    {"op":"insert","parent":"board","layer":{"id":"c","name":"Middle","kind":{"type":"rectangle"},
+                        "bounds":{"x":0,"y":0,"width":30,"height":24},"fill":"#EA5555"}},
+                    {"op":"insert","parent":"board","layer":{"id":"d","name":"End","kind":{"type":"rectangle"},
+                        "bounds":{"x":0,"y":0,"width":40,"height":24},"fill":"#EA5555"}}
+                ]),
+            );
+            window.press(Key::ArrowRight);
+            window.press(Key::ArrowRight);
+            window.commit();
+            window.commit();
+            let view = &window.editor.view.scenes[1];
+            assert_eq!(view.get("a").expect("moved").bounds.x, 70.);
+            window.press(Key::ArrowRight);
+            no_write(&window);
+        }
+
+        /// В сетке стрелка меняет соседние области местами, сохраняя их размеры и имена.
+        #[test]
+        fn grid_arrow_keys_swap_an_item_with_an_adjacent_spanning_area() {
+            let mut window = sample(
+                "a",
+                json!([
+                    {"op":"set","id":"board","fields":{"layout":{"type":"grid",
+                        "columns":[{"type":"pixels","value":100},{"type":"pixels","value":100},{"type":"pixels","value":100}],
+                        "rows":[{"type":"pixels","value":100}],
+                        "cells":[{"cell":{"row":1,"column":2,"column_span":2},"position":"area","area_name":"Actions"}]}}},
+                    {"op":"set","id":"a","fields":{"item":{"width":"fill","cell":{"row":1,"column":1}}}},
+                    {"op":"set","id":"b","fields":{"item":{"width":"fill","cell":{"row":1,"column":2,"column_span":2}}}}
+                ]),
+            );
+            window.press(Key::ArrowRight);
+            let before = &window.editor.view.state.document;
+            let changed = before.apply(&edit(&window)).expect("swap");
+            let view = scene(&changed.document);
+            let a = view.get("a").expect("wider");
+            assert_eq!((a.bounds.x, a.bounds.width), (100., 200.));
+            assert_eq!(view.get("b").expect("narrow").bounds.width, 100.);
+            assert_eq!(
+                before.layer("board").expect("before").layout,
+                changed.document.layer("board").expect("board").layout
+            );
+            assert_eq!(
+                &changed
+                    .document
+                    .revert(&changed.inverse)
+                    .expect("undo")
+                    .document,
+                before
+            );
+        }
+
+        /// Имя области хранится на родителе, а инспектор возвращает согласованные правила для сетки и слоя.
+        #[test]
+        fn grid_area_names_can_be_edited_and_exported_without_injecting_css() {
+            let make = || {
+                sample(
+                    "a",
+                    json!([
+                        {"op":"set","id":"board","fields":{"layout":{"type":"grid","direction":"column",
+                            "columns":[{"type":"fraction","value":1},{"type":"fraction","value":1}],
+                            "rows":[{"type":"pixels","value":120},{"type":"pixels","value":120}]}}},
+                        {"op":"set","id":"a","fields":{"item":{"cell":{"row":1,"column":1,"row_span":2},"z_index":7}}},
+                        {"op":"set","id":"b","fields":{"hidden":true}}
+                    ]),
+                )
+            };
+            for name in ["Hero", "bad\"; color:red"] {
+                let mut window = make();
+                window.button("Режим ячейки");
+                window.button("Именованная");
+                window.commit();
+                enter(&mut window, "Имя области", name);
+                window.commit();
+                let board = window
+                    .editor
+                    .view
+                    .state
+                    .document
+                    .layer("board")
+                    .expect("board");
+                assert_eq!(json!(&board.layout)["cells"][0]["area_name"], name);
+                window.button("ОСМОТР");
+                let child_css = super::copied(&mut window, "Скопировать CSS");
+                assert!(child_css.contains("z-index: 7;"));
+                window.editor.canvas.select("board", false);
+                window.draw(Vec::new());
+                let board_css = super::copied(&mut window, "Скопировать CSS");
+                assert!(board_css.contains("grid-auto-flow: column;"));
+                if name == "Hero" {
+                    assert!(
+                        board_css.contains("grid-template-areas: \"Hero .\" \"Hero .\";"),
+                        "{board_css}"
+                    );
+                    assert!(child_css.contains("grid-area: Hero;"), "{child_css}");
+                } else {
+                    assert!(!board_css.contains(name) && !child_css.contains(name));
+                    assert!(child_css.contains("grid-row: 1 / span 2;"));
+                }
+            }
+        }
+
+        /// Единственный видимый участник оставляет прямой поток с нулевым промежутком.
+        #[test]
+        fn flex_creation_ignores_hidden_and_absolute_neighbors_of_a_single_item() {
+            let mut window = sample(
+                "board",
+                json!([
+                    {"op":"set","id":"a","fields":{"x":35,"y":12,"width":44,"height":48}},
+                    {"op":"set","id":"b","fields":{"x":6,"y":220,"item":{"absolute":true}}},
+                    {"op":"insert","parent":"board","layer":{"id":"decor","name":"Decor","hidden":true,
+                        "kind":{"type":"rectangle"},"bounds":{"x":0,"y":0,"width":20,"height":25},"fill":"#2255FF"}}
+                ]),
+            );
+            window.chord(Key::A, Modifiers::SHIFT);
+            window.commit();
+            let view = &window.editor.view.scenes[1];
+            let layout = &view.get("board").expect("board").layer.layout;
+            assert_eq!(json!(layout)["direction"], "row");
+            assert_eq!(
+                layout.settings().expect("settings").gap,
+                etch_core::layout::Gap::default()
+            );
+            assert_eq!(
+                view.get("a").expect("flow").layer.bounds,
+                etch_core::document::Bounds::new(35., 12., 44., 48.)
+            );
+            assert_eq!(view.get("b").expect("pin").layer.bounds.y, 220.);
+        }
+
         #[test]
         fn removing_a_middle_track_repositions_cells_and_restores_every_span_in_one_undo() {
             let mut window = sample(
                 "board",
                 json!([
                     {"op":"set","id":"board","fields":{"layout":{"type":"grid",
-                        "columns":[{"type":"pixels","value":100},{"type":"pixels","value":80},{"type":"fraction","value":1}]}}},
+                        "columns":[{"type":"pixels","value":100},{"type":"pixels","value":80},{"type":"fraction","value":1}],
+                        "cells":[
+                            {"cell":{"column":1,"row":1,"column_span":2},"position":"area","area_name":"Banner"},
+                            {"cell":{"column":2,"row":2},"position":"manual"},
+                            {"cell":{"column":3,"row":1},"position":"auto"}
+                        ]}}},
                     {"op":"set","id":"a","fields":{"item":{"width":"fill","cell":{"column":1,"row":1,"column_span":2}}}},
                     {"op":"set","id":"b","fields":{"item":{"width":"fill","cell":{"column":3,"row":1}}}}
                 ]),
@@ -4135,6 +5896,13 @@ mod tests {
             let second = view.get("b").expect("second");
             assert_eq!(first.layer.item.cell.expect("cell").column_span, 1);
             assert_eq!(second.layer.item.cell.expect("cell").column, 2);
+            let Layout::Grid { cells, .. } = &view.get("board").expect("board").layer.layout else {
+                panic!("grid");
+            };
+            assert_eq!(cells.len(), 2);
+            assert_eq!(cells[0].area_name.as_deref(), Some("Banner"));
+            assert_eq!(cells[0].cell.column_span, 1);
+            assert_eq!(cells[1].cell.column, 2);
             assert_eq!(
                 (first.bounds.width, second.bounds.x, second.bounds.width),
                 (100., 100., 540.)
@@ -4332,6 +6100,35 @@ mod tests {
             assert_eq!(serde_json::to_value(current).expect("grid")[0]["size"], 46.);
             enter(&mut window, "Шаг сетки", "32");
             window.commit();
+        }
+
+        /// Изменение Z влияет на перекрытие и не сдвигает ни одну карточку.
+        #[test]
+        fn an_absolute_flex_item_can_move_above_its_sibling_and_clear_its_z_index() {
+            let mut window = sample(
+                "b",
+                json!([
+                    {"op":"set","id":"board","fields":{"layout":{"type":"flex"}}},
+                    {"op":"set","id":"a","fields":{"x":80,"item":{"absolute":true}}},
+                    {"op":"set","id":"b","fields":{"x":80,"item":{"absolute":true}}}
+                ]),
+            );
+            let hit = |window: &Window| {
+                let scene = &window.editor.view.scenes[1];
+                scene.hit((120., 120.)).expect("overlap").layer.id.clone()
+            };
+            assert_eq!(hit(&window), "a");
+            enter(&mut window, "Z-index", "7");
+            window.commit();
+            assert_eq!(hit(&window), "b");
+            let layer = window.editor.view.state.document.layer("b").expect("item");
+            assert_eq!(json!(layer)["item"]["z_index"], 7);
+            assert_eq!(layer.bounds.x, 80.);
+            enter(&mut window, "Z-index", "");
+            window.commit();
+            assert_eq!(hit(&window), "a");
+            let layer = window.editor.view.state.document.layer("b").expect("item");
+            assert!(json!(layer)["item"].get("z_index").is_none());
         }
 
         #[test]
@@ -5069,6 +6866,7 @@ mod tests {
         };
         use zip::{ZipWriter, write::SimpleFileOptions};
 
+        #[derive(Debug)]
         struct Fixture(PathBuf);
 
         impl Drop for Fixture {
@@ -5077,7 +6875,13 @@ mod tests {
             }
         }
 
-        fn two_files() -> Fixture {
+        /// Создаёт небольшой экспорт с необязательной внешней библиотекой.
+        fn archive(ids: &[&str], external: bool) -> Fixture {
+            archive_with_layers(ids, external, &[])
+        }
+
+        /// Добавляет синтетические слои в дерево страницы архива.
+        fn archive_with_layers(ids: &[&str], external: bool, layers: &[Value]) -> Fixture {
             let path = std::env::temp_dir().join(format!("etch-{}.penpot", new_id()));
             let mut zip = ZipWriter::new(fs::File::create_new(&path).expect("archive"));
             let mut write = |path: &str, value: &Value| {
@@ -5085,22 +6889,36 @@ mod tests {
                     .expect("zip entry");
                 serde_json::to_writer(&mut zip, value).expect("fixture");
             };
-            let files = ["alpha", "beta"].map(|id| json!({"id":id,"name":"Афиша"}));
-            write(
-                "manifest.json",
-                &json!({"version":1,"type":"penpot/export-files","files":files}),
-            );
-            for (id, file) in ["alpha", "beta"].into_iter().zip(files) {
+            let files = ids
+                .iter()
+                .map(|id| json!({"id":id,"name":"Афиша"}))
+                .collect::<Vec<_>>();
+            let mut manifest = json!({"version":1,"type":"penpot/export-files","files":files});
+            if external {
+                manifest["externalLibraries"] =
+                    json!([{"id":"palette","name":"Афиша","slug":"palette","usedBy":["alpha"]}]);
+            }
+            write("manifest.json", &manifest);
+            for (id, file) in ids.iter().zip(files) {
                 write(&format!("files/{id}.json"), &file);
                 write(
                     &format!("files/{id}/pages/{id}.json"),
                     &json!({"id":id,"name":id,"index":0}),
                 );
                 let root = "00000000-0000-0000-0000-000000000000";
+                let roots: Vec<_> = layers
+                    .iter()
+                    .filter(|layer| layer["parentId"] == root)
+                    .map(|layer| &layer["id"])
+                    .collect();
                 write(
                     &format!("files/{id}/pages/{id}/{root}.json"),
-                    &json!({"id":root,"type":"frame","shapes":[]}),
+                    &json!({"id":root,"type":"frame","shapes":roots}),
                 );
+                for layer in layers {
+                    let child = layer["id"].as_str().expect("id");
+                    write(&format!("files/{id}/pages/{id}/{child}.json"), layer);
+                }
             }
             zip.finish().expect("finish");
             Fixture(path)
@@ -5117,9 +6935,1002 @@ mod tests {
             assert!(window.editor.error.is_none(), "{:?}", window.editor.error);
         }
 
+        mod image_drop {
+            use super::{Command, Dialog, Duration, Fixture, Instant, Window, fs, new_id};
+            use eframe::egui;
+            use etch_core::document::{Bounds, Kind};
+            use std::{path::Path, sync::Arc};
+
+            impl egui::DroppedFile for Fixture {
+                fn path(&self) -> &Path {
+                    &self.0
+                }
+
+                fn bytes(&self) -> Result<Vec<u8>, String> {
+                    fs::read(&self.0).map_err(|why| why.to_string())
+                }
+            }
+
+            fn card() -> Window {
+                let mut window = Window::new();
+                window.editor.go_to("sample");
+                window.remote(&[serde_json::from_value(serde_json::json!({
+                    "op":"set", "id":"board", "fields":{"x":162,"y":212,"height":480}
+                }))
+                .expect("card")]);
+                window.editor.canvas.camera = etch_core::scene::Camera {
+                    x: 0.,
+                    y: 0.,
+                    zoom: 1.,
+                };
+                window.draw(Vec::new());
+                window
+            }
+
+            fn photo(window: &Window, ext: &str, width: f32, height: f32) -> Arc<Fixture> {
+                let file = std::env::temp_dir().join(format!("etch-{}.{ext}", new_id()));
+                let document = &window.editor.view.state.document;
+                etch_exchange::Region {
+                    document: document.id.clone(),
+                    page: "sample".into(),
+                    layer: None,
+                    bounds: Some(Bounds::new(162., 212., width, height)),
+                    scale: None,
+                }
+                .save(document, &file)
+                .expect("photo");
+                Arc::new(Fixture(file))
+            }
+
+            fn drop_files(window: &mut Window, files: &[Arc<Fixture>]) {
+                drop_at(window, files, (479., 474.));
+            }
+
+            fn drop_at(window: &mut Window, files: &[Arc<Fixture>], (x, y): (f32, f32)) {
+                let area = window.editor.viewport.expect("visible");
+                let point = window
+                    .editor
+                    .canvas
+                    .screen(area, Bounds::new(x, y, 0., 0.))
+                    .min;
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, window.size)),
+                    events: vec![egui::Event::PointerMoved(point)],
+                    ..egui::RawInput::default()
+                };
+                for file in files {
+                    input.dropped_files.push(file.clone());
+                }
+                let mut frame = window.ctx.run_ui(input, |ui| window.editor.workspace(ui));
+                frame.textures_delta.clear();
+            }
+
+            fn wait_for_rejection(window: &mut Window) {
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while matches!(window.editor.dialog, Some(Dialog::Waiting { .. })) {
+                    assert!(Instant::now() < deadline);
+                    window.draw(Vec::new());
+                }
+                assert!(window.editor.pending.is_none());
+                assert!(window.editor.dialog.is_none());
+                assert!(window.editor.error.is_some());
+            }
+
+            fn set(window: &mut Window, id: &str, fields: &serde_json::Value) {
+                window.remote(&[serde_json::from_value(serde_json::json!({
+                    "op":"set", "id":id, "fields":fields
+                }))
+                .expect("layout setup")]);
+            }
+
+            #[test]
+            fn a_photo_dropped_between_flex_siblings_joins_the_end_of_the_row() {
+                let mut window = card();
+                set(
+                    &mut window,
+                    "board",
+                    &serde_json::json!({
+                        "layout":{"type":"flex","direction":"row_reverse","settings":{"gap":{"column":20}}}
+                    }),
+                );
+                let file = photo(&window, "png", 54., 38.);
+                drop_at(&mut window, std::slice::from_ref(&file), (372., 237.));
+                super::wait(&mut window);
+                window.commit();
+                let scene = &window.editor.view.scenes[1];
+                let selected = &window.editor.canvas.selection;
+                assert_eq!(selected.len(), 1);
+                let image = scene.get(&selected[0]).expect("new photo");
+                assert_eq!(image.parent, scene.index_of("board"));
+                assert_eq!(image.index, 2);
+                assert_eq!(image.layer.bounds, Bounds::new(440., 0., 54., 38.));
+                assert_eq!(
+                    scene.get("a").expect("first").layer.bounds,
+                    Bounds::new(0., 0., 200., 180.)
+                );
+                assert_eq!(
+                    scene.get("b").expect("last").layer.bounds,
+                    Bounds::new(220., 0., 200., 180.)
+                );
+            }
+
+            #[test]
+            fn dropping_a_batch_on_flex_preserves_the_stack_and_obeys_both_row_directions() {
+                for direction in ["row", "row_reverse"] {
+                    let mut window = card();
+                    set(
+                        &mut window,
+                        "board",
+                        &serde_json::json!({
+                            "layout":{"type":"flex","direction":direction,"settings":{"gap":{"column":20}}}
+                        }),
+                    );
+                    verify_flow(
+                        &mut window,
+                        if direction == "row" {
+                            [276., 223., 83., 0.]
+                        } else {
+                            [440., 514., 567., 707.]
+                        },
+                    );
+                }
+            }
+
+            #[test]
+            fn a_batch_appends_new_tracks_to_a_full_grid_in_file_order() {
+                let mut window = card();
+                set(
+                    &mut window,
+                    "board",
+                    &serde_json::json!({
+                        "layout":{"type":"grid","direction":"row",
+                            "columns":[{"type":"auto"},{"type":"auto"}],
+                            "rows":[{"type":"pixels","value":180}],
+                            "settings":{"gap":{"column":20}}}
+                    }),
+                );
+                verify_flow(&mut window, [440., 514., 567., 707.]);
+            }
+
+            fn verify_flow(window: &mut Window, positions: [f32; 4]) {
+                let files = [
+                    photo(window, "png", 54., 38.),
+                    photo(window, "png", 33., 24.),
+                    photo(window, "jpeg", 120., 80.),
+                    photo(window, "webp", 63., 27.),
+                ];
+                drop_at(window, &files, (372., 237.));
+                super::wait(window);
+                let mut selected = Vec::new();
+                for i in 0..files.len() {
+                    window.commit();
+                    let [id] = window.editor.canvas.selection.as_slice() else {
+                        panic!("last file only")
+                    };
+                    assert_eq!(window.editor.view.state.document.images.len(), i + 1);
+                    selected.push(id.clone());
+                }
+                let scene = &window.editor.view.scenes[1];
+                for ((id, x), (w, h)) in selected.iter().zip(positions).zip([
+                    (54., 38.),
+                    (33., 24.),
+                    (120., 80.),
+                    (63., 27.),
+                ]) {
+                    let image = scene.get(id).expect("inserted");
+                    assert_eq!(image.parent, scene.index_of("board"));
+                    assert_eq!(image.layer.bounds, Bounds::new(x, 0., w, h));
+                }
+                assert!(window.editor.pending.is_none());
+            }
+
+            #[test]
+            fn dropping_on_the_sidebar_does_not_insert_at_the_center_of_the_canvas() {
+                let mut window = card();
+                let file = photo(&window, "png", 42., 42.);
+                drop_at(&mut window, std::slice::from_ref(&file), (-40., 230.));
+                wait_for_rejection(&mut window);
+                assert!(
+                    window
+                        .editor
+                        .error
+                        .as_deref()
+                        .is_some_and(|text| text.contains("холст"))
+                );
+                assert!(
+                    window
+                        .commands
+                        .try_iter()
+                        .all(|command| !matches!(command, Command::Write(_)))
+                );
+            }
+
+            #[test]
+            fn dropping_on_a_photo_in_a_mirrored_grid_uses_the_first_empty_cell_without_replacing_the_original()
+             {
+                use serde_json::json;
+                let mut window = card();
+                let old = photo(&window, "png", 42., 36.);
+                drop_files(&mut window, std::slice::from_ref(&old));
+                super::wait(&mut window);
+                window.commit();
+                let original = window.editor.canvas.selection[0].clone();
+                set(
+                    &mut window,
+                    "board",
+                    &json!({
+                        "layout":{"type":"grid",
+                            "columns":[{"type":"fraction","value":1},{"type":"fraction","value":1}],
+                            "rows":[{"type":"pixels","value":240},{"type":"pixels","value":240}]},
+                        "transform":{"flip_x":true}
+                    }),
+                );
+                for (id, row, column) in [("a", 1, 1), ("b", 1, 2), (&original, 2, 1)] {
+                    set(
+                        &mut window,
+                        id,
+                        &json!({"item":{"cell":{"row":row,"column":column}}}),
+                    );
+                }
+                let scene = &window.editor.view.scenes[1];
+                let first = scene.get(&original).expect("old photo");
+                let previous = first.layer.kind.clone();
+                let point = first.bounds.center();
+                let next = photo(&window, "webp", 52., 29.);
+                drop_at(&mut window, std::slice::from_ref(&next), point);
+                super::wait(&mut window);
+                window.commit();
+                let scene = &window.editor.view.scenes[1];
+                let [selected] = window.editor.canvas.selection.as_slice() else {
+                    panic!("new photo")
+                };
+                assert_ne!(selected, &original);
+                let image = scene.get(selected).expect("inserted");
+                assert_eq!(image.parent, scene.index_of("board"));
+                assert_eq!(image.layer.bounds, Bounds::new(320., 240., 52., 29.));
+                let cell = image.layer.item.cell.expect("selected cell");
+                assert_eq!((cell.row, cell.column), (2, 2));
+                let old = scene.get(&original).expect("preserved");
+                assert_eq!(old.layer.kind, previous);
+                assert_eq!(old.layer.bounds, Bounds::new(0., 240., 42., 36.));
+                assert_eq!(window.editor.view.state.document.images.len(), 2);
+            }
+
+            #[test]
+            fn a_full_grid_makes_room_for_the_photo_without_covering_its_original_children() {
+                let mut window = card();
+                set(
+                    &mut window,
+                    "board",
+                    &serde_json::json!({"layout":{"type":"grid","direction":"row",
+                    "columns":[{"type":"fraction","value":1},{"type":"fraction","value":1}],
+                    "rows":[{"type":"pixels","value":480}]}}),
+                );
+                let file = photo(&window, "png", 48., 36.);
+                drop_files(&mut window, std::slice::from_ref(&file));
+                super::wait(&mut window);
+                window.commit();
+                let scene = &window.editor.view.scenes[1];
+                let selected = &window.editor.canvas.selection;
+                assert_eq!(selected.len(), 1);
+                let image = scene.get(&selected[0]).expect("appended cell");
+                let cell = image.layer.item.cell.expect("photo position");
+                assert_eq!((cell.row, cell.column), (1, 3));
+                let grid = scene
+                    .get("board")
+                    .expect("board")
+                    .layer
+                    .grid_geometry()
+                    .expect("tracks");
+                let mut neighbors = ["a", "b"].map(|id| {
+                    let cell = grid.placements[scene.get(id).expect("retained").index]
+                        .expect("original cell");
+                    (cell.row, cell.column)
+                });
+                neighbors.sort_unstable();
+                assert_eq!(neighbors, [(1, 1), (1, 2)]);
+            }
+
+            #[test]
+            fn a_protected_board_rejects_the_photo_without_falling_back_to_the_page() {
+                use serde_json::json;
+                for (fields, reason) in [
+                    (json!({"locked":true}), "заблокирована"),
+                    (
+                        json!({"component":{"type":"main","id":"card"}}),
+                        "компонент",
+                    ),
+                ] {
+                    let mut window = card();
+                    set(&mut window, "board", &fields);
+                    let file = photo(&window, "png", 38., 42.);
+                    drop_files(&mut window, std::slice::from_ref(&file));
+                    wait_for_rejection(&mut window);
+                    assert!(
+                        window
+                            .editor
+                            .error
+                            .as_deref()
+                            .is_some_and(|text| text.contains(reason)),
+                        "{:?}",
+                        window.editor.error
+                    );
+                    assert!(window.editor.view.state.document.images.is_empty());
+                    assert!(
+                        window
+                            .commands
+                            .try_iter()
+                            .all(|command| !matches!(command, Command::Write(_)))
+                    );
+                }
+            }
+
+            #[test]
+            fn one_drop_places_every_photo_on_the_target_board_and_selects_the_last() {
+                let mut window = card();
+                let files = [
+                    photo(&window, "png", 54., 38.),
+                    photo(&window, "PNG", 33., 24.),
+                    photo(&window, "jpeg", 120., 80.),
+                    photo(&window, "webp", 63., 27.),
+                ];
+                drop_files(&mut window, &files);
+                super::wait(&mut window);
+                let mut selected = Vec::new();
+                for _ in &files {
+                    window.commit();
+                    let [id] = window.editor.canvas.selection.as_slice() else {
+                        panic!("last file only")
+                    };
+                    selected.push(id.clone());
+                }
+                let scene = &window.editor.view.scenes[1];
+                let expected = [
+                    (Bounds::new(452., 455., 54., 38.), "image/png"),
+                    (Bounds::new(463., 462., 33., 24.), "image/png"),
+                    (Bounds::new(419., 434., 120., 80.), "image/jpeg"),
+                    (Bounds::new(448., 461., 63., 27.), "image/webp"),
+                ];
+                for ((id, file), (bounds, mime)) in selected.iter().zip(&files).zip(expected) {
+                    let item = scene.get(id).expect("pasted photo");
+                    assert_eq!(item.parent, scene.index_of("board"));
+                    assert_eq!(item.bounds, bounds);
+                    assert_eq!(
+                        file.0.file_stem().and_then(std::ffi::OsStr::to_str),
+                        Some(item.layer.name.as_str())
+                    );
+                    let Kind::Image { asset, .. } = &item.layer.kind else {
+                        panic!("image")
+                    };
+                    assert_eq!(window.editor.view.state.document.images[asset].mime(), mime);
+                }
+            }
+
+            #[test]
+            fn a_large_photo_keeps_its_source_size_alone_and_in_a_batch() {
+                let mut window = card();
+                let wide = photo(&window, "png", 801., 40.);
+                drop_files(&mut window, std::slice::from_ref(&wide));
+                super::wait(&mut window);
+                window.commit();
+                let single = &window.editor.canvas.selection[0];
+                let original = window.editor.view.scenes[1]
+                    .get(single)
+                    .expect("original size");
+                assert_eq!(original.bounds, Bounds::new(79., 454., 801., 40.));
+                let extra = photo(&window, "jpg", 24., 16.);
+                drop_files(&mut window, &[Arc::clone(&wide), Arc::clone(&extra)]);
+                super::wait(&mut window);
+                window.commit();
+                let full = &window.editor.canvas.selection[0];
+                let item = window.editor.view.scenes[1].get(full).expect("full size");
+                assert_eq!(item.bounds, Bounds::new(79., 454., 801., 40.));
+                window.commit();
+                assert_eq!(window.editor.view.state.document.images.len(), 2);
+            }
+
+            #[test]
+            fn repeated_files_share_pixels_but_undo_and_redo_each_restore_their_own_selection() {
+                let mut window = card();
+                window.editor.canvas.selection = vec!["a".into()];
+                let photo = photo(&window, "jpg", 42., 28.);
+                drop_files(&mut window, &[Arc::clone(&photo), Arc::clone(&photo)]);
+                super::wait(&mut window);
+                let original = Arc::clone(&window.editor.view.state);
+                let first = window.commit_with_history(None);
+                let after_first = Arc::clone(&window.editor.view.state);
+                let first_ids = window.editor.canvas.selection.clone();
+                assert_eq!(first_ids.len(), 1);
+                let second = window.commit_with_history(None);
+                let after_second = Arc::clone(&window.editor.view.state);
+                let second_ids = window.editor.canvas.selection.clone();
+                assert_eq!(second_ids.len(), 1);
+                assert_ne!(first_ids, second_ids);
+                assert_eq!(after_second.document.images.len(), 1);
+                assert_eq!(
+                    after_second
+                        .document
+                        .layer("board")
+                        .expect("card")
+                        .children()
+                        .len(),
+                    4
+                );
+                let undo =
+                    |window: &mut Window| window.chord(egui::Key::Z, egui::Modifiers::COMMAND);
+                let redo = |window: &mut Window| {
+                    window.chord(
+                        egui::Key::Z,
+                        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    );
+                };
+                window.editor.canvas.selection = vec!["b".into()];
+                undo(&mut window);
+                let restore_second =
+                    window.commit_with_history(Some((after_second.revision, &second)));
+                let undo_second = window.editor.view.state.revision;
+                assert_eq!(
+                    window.editor.view.state.document.pages,
+                    after_first.document.pages
+                );
+                assert_eq!(
+                    window.editor.view.state.document.images,
+                    after_first.document.images
+                );
+                assert_eq!(window.editor.canvas.selection, first_ids);
+                undo(&mut window);
+                let restore_first =
+                    window.commit_with_history(Some((after_first.revision, &first)));
+                let undo_first = window.editor.view.state.revision;
+                assert_eq!(
+                    window.editor.view.state.document.pages,
+                    original.document.pages
+                );
+                assert_eq!(
+                    window.editor.view.state.document.images,
+                    original.document.images
+                );
+                assert_eq!(window.editor.canvas.selection, ["a"]);
+                redo(&mut window);
+                window.commit_with_history(Some((undo_first, &restore_first)));
+                assert_eq!(
+                    window.editor.view.state.document.pages,
+                    after_first.document.pages
+                );
+                assert_eq!(
+                    window.editor.view.state.document.images,
+                    after_first.document.images
+                );
+                assert_eq!(window.editor.canvas.selection, first_ids);
+                redo(&mut window);
+                window.commit_with_history(Some((undo_second, &restore_second)));
+                assert_eq!(
+                    window.editor.view.state.document.pages,
+                    after_second.document.pages
+                );
+                assert_eq!(
+                    window.editor.view.state.document.images,
+                    after_second.document.images
+                );
+                assert_eq!(window.editor.canvas.selection, second_ids);
+            }
+
+            #[test]
+            fn a_remote_change_before_confirmation_stops_the_batch_and_preserves_a_new_selection() {
+                use super::{Action, Write};
+                let mut window = card();
+                let files = [
+                    photo(&window, "png", 54., 38.),
+                    photo(&window, "webp", 63., 27.),
+                ];
+                drop_files(&mut window, &files);
+                super::wait(&mut window);
+                let operations = window
+                    .commands
+                    .try_iter()
+                    .find_map(|command| match command {
+                        Command::Write(Write {
+                            action: Action::Edit { operations, .. },
+                            ..
+                        }) => Some(operations),
+                        _ => None,
+                    })
+                    .expect("first photo");
+                window.remote(&operations);
+                let state = &window.editor.view.state;
+                let receipt = etch_core::protocol::Receipt {
+                    revision: state.revision,
+                    document: state.document.id.clone(),
+                    sequence: state.sequence,
+                    thread: None,
+                };
+                set(
+                    &mut window,
+                    "a",
+                    &serde_json::json!({"name":"Новая подпись"}),
+                );
+                window.editor.canvas.selection = vec!["b".into()];
+                window
+                    .updates
+                    .send(super::super::Event::Committed(receipt))
+                    .expect("late receipt");
+                window.draw(Vec::new());
+                assert_eq!(window.editor.canvas.selection, ["b"]);
+                assert_eq!(window.editor.view.state.document.images.len(), 1);
+                assert!(
+                    window
+                        .editor
+                        .error
+                        .as_deref()
+                        .is_some_and(|s| s.contains("остановлено"))
+                );
+                assert!(
+                    window
+                        .commands
+                        .try_iter()
+                        .all(|command| !matches!(command, Command::Write(_)))
+                );
+            }
+
+            #[test]
+            fn undoing_an_image_on_a_different_page_preserves_the_visible_selection() {
+                let mut window = card();
+                window.editor.canvas.selection = vec!["a".into()];
+                let files = [
+                    photo(&window, "png", 54., 38.),
+                    photo(&window, "webp", 63., 27.),
+                ];
+                drop_files(&mut window, &files);
+                super::wait(&mut window);
+                window.editor.go_to("posters");
+                window.editor.canvas.selection = vec!["listing".into()];
+                let first = window.commit_with_history(None);
+                assert_eq!(window.editor.canvas.selection, ["listing"]);
+                assert_eq!(window.editor.view.state.document.images.len(), 1);
+                assert!(
+                    window
+                        .editor
+                        .error
+                        .as_deref()
+                        .is_some_and(|s| s.contains("остановлено"))
+                );
+                assert!(
+                    window
+                        .commands
+                        .try_iter()
+                        .all(|command| !matches!(command, Command::Write(_)))
+                );
+                let revision = window.editor.view.state.revision;
+                window.chord(egui::Key::Z, egui::Modifiers::COMMAND);
+                window.commit_with_history(Some((revision, &first)));
+                assert_eq!(window.editor.canvas.selection, ["listing"]);
+                assert!(window.editor.view.state.document.images.is_empty());
+            }
+
+            #[test]
+            fn a_new_edit_discards_the_selection_associated_with_an_abandoned_redo() {
+                let mut window = card();
+                window.editor.canvas.selection = vec!["a".into()];
+                let files = [photo(&window, "png", 54., 38.)];
+                drop_files(&mut window, &files);
+                super::wait(&mut window);
+                let first = window.commit_with_history(None);
+                let first_revision = window.editor.view.state.revision;
+                window.chord(egui::Key::Z, egui::Modifiers::COMMAND);
+                let restore = window.commit_with_history(Some((first_revision, &first)));
+                let undo_revision = window.editor.view.state.revision;
+                assert_eq!(window.editor.canvas.selection, ["a"]);
+                window.editor.canvas.selection = vec!["b".into()];
+                window.press(egui::Key::ArrowRight);
+                window.commit_with_history(None);
+                window.chord(
+                    egui::Key::Z,
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                );
+                assert!(
+                    window
+                        .commands
+                        .try_iter()
+                        .all(|command| !matches!(command, Command::Write(_)))
+                );
+                window.editor.revert(undo_revision);
+                window.commit_with_history(Some((undo_revision, &restore)));
+                assert_eq!(window.editor.view.state.document.images.len(), 1);
+                assert_eq!(window.editor.canvas.selection, ["b"]);
+            }
+
+            #[test]
+            fn one_bad_or_unsupported_photo_cancels_the_whole_drop_and_names_the_file() {
+                let mut window = card();
+                let valid = photo(&window, "png", 24., 16.);
+                for ext in ["jpg", "svg"] {
+                    let path = std::env::temp_dir().join(format!("etch-{}.{ext}", new_id()));
+                    fs::write(&path, "broken image").expect("bad fixture");
+                    let invalid = Arc::new(Fixture(path));
+                    drop_files(&mut window, &[Arc::clone(&valid), Arc::clone(&invalid)]);
+                    wait_for_rejection(&mut window);
+                    let name = invalid.0.file_name().expect("bad file").to_string_lossy();
+                    assert!(
+                        window
+                            .editor
+                            .error
+                            .as_deref()
+                            .is_some_and(|s| s.contains(name.as_ref()))
+                    );
+                    assert!(window.editor.view.state.document.images.is_empty());
+                }
+            }
+
+            #[test]
+            fn a_dropped_image_cannot_write_after_a_remote_edit_or_page_change() {
+                for remote in [false, true] {
+                    let mut window = card();
+                    let file = photo(&window, "png", 48., 34.);
+                    window.editor.import_file(&window.ctx, file.0.clone(), true);
+                    if remote {
+                        window.remote(&[serde_json::from_value(serde_json::json!({
+                            "op":"set","id":"board","fields":{"name":"После правки"}
+                        }))
+                        .expect("remote edit")]);
+                    } else {
+                        window.editor.go_to("posters");
+                    }
+                    wait_for_rejection(&mut window);
+                    assert!(window.editor.view.state.document.images.is_empty());
+                }
+            }
+        }
+
+        /// Заливка новой картинкой меняет режим на пропорциональное заполнение. Отмена возвращает исходное фото и его кадр.
+        /// Смена типа краски не должна потерять ни сам эллипс, ни локальную прозрачность.
+        #[test]
+        fn choosing_an_image_in_the_fill_palette_preserves_the_avatar_and_its_opacity() {
+            use etch_core::document::Kind;
+            let mut window = super::image_window();
+            window.remote(&[serde_json::from_value(
+                json!({"op":"insert","parent":"board","layer":{
+                    "id":"avatar","name":"Avatar","bounds":{"x":14,"y":44,"width":96,"height":96},
+                    "kind":{"type":"ellipse"},"fill":"#146AEF","fill_opacity":0.35
+                }}),
+            )
+            .expect("avatar")]);
+            window.editor.canvas.select("avatar", false);
+            window.draw(vec![]);
+            let before = window.editor.view.state.document.clone();
+            window.button("Сплошной · заливка 1");
+            window.draw(vec![]);
+            window.button("Тип заливки");
+            for _ in 0..15 {
+                window.draw(vec![]);
+            }
+            window.button("Изображение");
+            window.draw(vec![]);
+            assert!(window.controls.contains_key("Выбрать изображение"));
+            assert!(!window.controls.contains_key("Сохранять соотношение сторон"));
+            assert!(window.editor.pending.is_none());
+            assert_eq!(window.editor.view.state.document, before);
+
+            let path = std::env::temp_dir().join(format!("etch-{}.png", new_id()));
+            fs::write(&path, before.images["original"].png().expect("photo")).expect("file");
+            let file = Fixture(path);
+            let chosen = file.0.clone();
+            window
+                .editor
+                .replace_image(&window.ctx, "avatar", 0, move || Some(chosen));
+            wait(&mut window);
+            let undo = window.commit_with_history(None);
+            let doc = &window.editor.view.state.document;
+            let avatar = doc.layer("avatar").expect("avatar");
+            assert!(matches!(avatar.kind, Kind::Ellipse));
+            assert_eq!(avatar.fill_opacity.to_bits(), 0.35_f32.to_bits());
+            assert_eq!(
+                avatar.primary_image(),
+                Some(("original", etch_core::media::Fit::Cover))
+            );
+            assert_eq!(doc.images, before.images);
+            let revision = window.editor.view.state.revision;
+            window.chord(eframe::egui::Key::Z, eframe::egui::Modifiers::COMMAND);
+            window.commit_with_history(Some((revision, &undo)));
+            assert_eq!(window.editor.view.state.document, before);
+        }
+
+        /// Цвет над фото, перенос фото наверх, удаление фона и последней заливки.
+        #[test]
+        fn the_designer_can_reorder_a_tint_and_a_picture_then_clear_and_refill_the_frame() {
+            use etch_core::document::Kind;
+            let mut window = super::image_window();
+            window.size.y = 1100.;
+            window.draw(vec![]);
+            let layer = |w: &super::Window| {
+                w.editor
+                    .view
+                    .state
+                    .document
+                    .layer("photo")
+                    .expect("same frame")
+                    .clone()
+            };
+            let original = layer(&window);
+            window.button("Добавить заливку");
+            window.commit();
+            let tinted = layer(&window);
+            assert!(matches!(tinted.kind, Kind::Rectangle));
+            assert_eq!(tinted.fill, "#B1B2B5");
+            assert_eq!(tinted.additional_fills, [original.primary_fill()]);
+            window.button("Заливка, %");
+            window.chord(eframe::egui::Key::A, eframe::egui::Modifiers::COMMAND);
+            window.draw(vec![eframe::egui::Event::Text("35".into())]);
+            window.press(eframe::egui::Key::Enter);
+            window.commit();
+            assert_eq!(layer(&window).fill_opacity.to_bits(), 0.35_f32.to_bits());
+            window.move_fill(2, 1);
+            window.commit();
+            let reordered = layer(&window);
+            assert_eq!(reordered.primary_fill(), original.primary_fill());
+            assert_eq!(
+                reordered.additional_fills[0].opacity.to_bits(),
+                0.35_f32.to_bits()
+            );
+            window.button("Удалить заливку 2");
+            window.commit();
+            assert_eq!(layer(&window), original);
+            window.button("Удалить заливку 1");
+            window.commit();
+            assert!(!layer(&window).has_fill());
+            assert!(!window.controls.contains_key("Удалить заливку 1"));
+            window.button("Добавить заливку");
+            window.commit();
+            let clean = layer(&window);
+            assert!(clean.has_fill() && clean.additional_fills.is_empty());
+            assert_eq!(clean.fill, "#B1B2B5");
+            assert!(clean.primary_image().is_none());
+            assert_eq!(window.editor.canvas.selection, ["photo"]);
+        }
+
+        #[test]
+        fn choosing_a_new_image_fill_keeps_the_layer_and_undo_restores_the_original_crop() {
+            use eframe::egui;
+            use etch_core::document::Kind;
+            let mut window = super::image_window();
+            window.button("Кадрировать…");
+            window.draw(vec![]);
+            window.button("Увеличить");
+            window.button("Применить кадр");
+            window.commit();
+            let original = window.editor.view.state.document.clone();
+            let photo = original.layer("photo").expect("original");
+            let path = std::env::temp_dir().join(format!("etch-{}.png", new_id()));
+            let bytes = etch_exchange::Region {
+                document: original.id.clone(),
+                page: "sample".into(),
+                layer: Some("board".into()),
+                bounds: None,
+                scale: Some(0.2),
+            }
+            .png(&original)
+            .expect("new photo");
+            fs::write(&path, &bytes).expect("fixture");
+            let file = Fixture(path);
+            window.button("Изображение");
+            window.draw(vec![]);
+            assert!(window.controls.contains_key("Выбрать изображение"));
+            assert!(window.controls.contains_key("Сохранять соотношение сторон"));
+            window.press(egui::Key::Escape);
+            let chosen = file.0.clone();
+            window
+                .editor
+                .replace_image(&window.ctx, "photo", 0, move || Some(chosen));
+            wait(&mut window);
+            let undo = window.commit_with_history(None);
+            let revision = window.editor.view.state.revision;
+            let doc = &window.editor.view.state.document;
+            let changed = doc.layer("photo").expect("same ID");
+            let Kind::Image { asset, .. } = &changed.kind else {
+                panic!("image")
+            };
+            assert_eq!(doc.images.len(), 2);
+            assert_eq!(doc.images[asset].png().expect("new source"), bytes);
+            let mut expected = photo.clone();
+            let Kind::Image {
+                asset: previous,
+                fit,
+            } = &mut expected.kind
+            else {
+                panic!("old image")
+            };
+            previous.clone_from(asset);
+            *fit = etch_core::media::Fit::Cover;
+            assert_eq!(changed, &expected);
+            assert_eq!(window.editor.canvas.selection, ["photo"]);
+            let replaced = doc.clone();
+            window.chord(egui::Key::Z, egui::Modifiers::COMMAND);
+            let redo = window.commit_with_history(Some((revision, &undo)));
+            let restored = &window.editor.view.state.document;
+            assert_eq!(restored.pages, original.pages);
+            assert_eq!(restored.images, original.images);
+            window.chord(
+                egui::Key::Z,
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            );
+            window.commit_with_history(Some((revision + 1, &redo)));
+            assert_eq!(window.editor.view.state.document, replaced);
+        }
+
+        /// Переключатель пропорций меняет заполнение, сохраняя исходные границы окна.
+        #[test]
+        fn toggling_image_fill_proportions_keeps_the_existing_window() {
+            use etch_core::{
+                document::Bounds,
+                edit::{Operation, Properties},
+                media::Fit,
+            };
+            let mut window = super::image_window();
+            let frame = Bounds::new(0.125, 0., 0.875, 1.);
+            let original = Fit::window(frame, false).expect("frame");
+            window.remote(&[Operation::set(
+                "photo".into(),
+                Properties {
+                    fit: Some(original),
+                    ..Properties::default()
+                },
+            )]);
+            for expected in [Fit::window(frame, true).expect("fit"), original] {
+                window.button("Изображение");
+                window.draw(vec![]);
+                window.button("Сохранять соотношение сторон");
+                window.commit();
+                assert_eq!(super::image_fit(&window), expected);
+            }
+            window
+                .editor
+                .replace_image(&window.ctx, "photo", 0, || None);
+            wait(&mut window);
+            assert!(window.editor.pending.is_none());
+            assert_eq!(super::image_fit(&window), original);
+        }
+
+        /// Новое кадрирование от агента не должно исчезнуть после выбора файла при открытой палитре.
+        #[test]
+        fn a_remote_change_cancels_the_open_image_replacement() {
+            use etch_core::{
+                edit::{Operation, Properties},
+                media::Fit,
+            };
+            let mut window = super::image_window();
+            window.button("Изображение");
+            window.draw(vec![]);
+            assert!(window.controls.contains_key("Выбрать изображение"));
+            let path = std::env::temp_dir().join(format!("etch-{}.png", new_id()));
+            let bytes = window.editor.view.state.document.images["original"]
+                .png()
+                .expect("png");
+            fs::write(&path, bytes).expect("fixture");
+            let file = Fixture(path);
+            let chosen = file.0.clone();
+            window
+                .editor
+                .replace_image(&window.ctx, "photo", 0, move || Some(chosen));
+            window.remote(&[Operation::set(
+                "photo".into(),
+                Properties {
+                    fit: Some(Fit::Contain),
+                    ..Properties::default()
+                },
+            )]);
+            window.draw(vec![]);
+            wait(&mut window);
+            assert!(!window.controls.contains_key("Выбрать изображение"));
+            assert_eq!(super::image_fit(&window), Fit::Contain);
+            assert!(window.editor.pending.is_none());
+        }
+
+        /// Через запуск приложения пользователь сначала проверяет архив и лишь затем создаёт документ.
+        #[test]
+        fn opening_a_layout_archive_then_a_portable_copy_keeps_stacking_and_named_cells() {
+            let source = archive_with_layers(
+                &["page"],
+                false,
+                &[
+                    json!({"id":"panel","name":"Panel","parentId":"00000000-0000-0000-0000-000000000000",
+                    "type":"frame","shapes":["tile","label"],"x":20,"y":0,"width":200,"height":120,
+                    "layout":"grid","layoutGridDir":"column",
+                    "layoutGridColumns":[{"type":"flex","value":1},{"type":"flex","value":1}],
+                    "layoutGridRows":[{"type":"flex","value":1}],
+                    "layoutGridCells":{
+                      "first":{"row":1,"column":1,"rowSpan":1,"columnSpan":1,"position":"area","areaName":"Actions","shapes":[]},
+                      "second":{"row":1,"column":2,"rowSpan":1,"columnSpan":1,"position":"manual","shapes":["tile"]}
+                    }}),
+                    json!({"id":"tile","name":"Tile","parentId":"panel","type":"rect","x":120,"y":0,"width":100,"height":40,"layoutItemZIndex":3}),
+                    json!({"id":"label","name":"Label","parentId":"panel","type":"rect","x":120,"y":0,"width":100,"height":40,"layoutItemAbsolute":true}),
+                ],
+            );
+            let open = |path: &PathBuf, action: &str| {
+                let mut window = Window::new();
+                let target = crate::Focus::Import(path.clone())
+                    .resolve(&window.editor.view)
+                    .expect("target");
+                target.show(&mut window.editor, false, &window.ctx);
+                wait(&mut window);
+                assert!(window.editor.pending.is_none());
+                assert!(
+                    window
+                        .commands
+                        .try_iter()
+                        .all(|command| !matches!(command, Command::Write(_)))
+                );
+                window.button(action);
+                let document = window
+                    .commands
+                    .try_iter()
+                    .find_map(|command| match command {
+                        Command::Write(Write {
+                            action: Action::Create { document, .. },
+                            ..
+                        }) => Some(document),
+                        _ => None,
+                    })
+                    .expect("confirmed import");
+                let scene = etch_core::scene::Scene::for_document(&document, &document.pages[0])
+                    .expect("layout");
+                assert_eq!(scene.hit((130., 22.)).expect("overlap").layer.id, "tile");
+                assert_eq!(scene.get("tile").expect("placed").bounds.x, 120.);
+                let grid = json!(&scene.get("panel").expect("grid").layer.layout);
+                assert_eq!(grid["direction"], "column");
+                assert_eq!(grid["cells"][0]["area_name"], "Actions");
+                document
+            };
+            let imported = open(&source.0, "Импортировать");
+            let path = source.0.with_extension("etch");
+            etch_exchange::portable::save(&imported, &path).expect("portable copy");
+            let copy = Fixture(path);
+            let restored = open(&copy.0, "Открыть как копию");
+            assert_eq!(restored.pages, imported.pages);
+        }
+
+        /// Из диалога импорта создаётся один документ только после проверки двух архивов.
+        #[test]
+        fn a_separate_penpot_library_can_be_added_before_the_import_is_confirmed() {
+            let app = archive(&["alpha"], true);
+            let lib = archive(&["palette"], false);
+            let mut window = Window::new();
+            window.editor.dialog =
+                Some(Dialog::Source(app.0.to_string_lossy().into_owned().into()));
+            window.draw(vec![]);
+            window.draw(vec![]);
+            window.button("Проверить файл");
+            wait(&mut window);
+            window.button("Архив библиотеки 1");
+            window.draw(vec![eframe::egui::Event::Text(
+                lib.0.to_string_lossy().into_owned(),
+            )]);
+            window.button("Афиша · alpha");
+            wait(&mut window);
+            assert!(
+                !window
+                    .commands
+                    .try_iter()
+                    .any(|cmd| matches!(cmd, Command::Write(_)))
+            );
+            window.button("Импортировать");
+            let created = window
+                .commands
+                .try_iter()
+                .find_map(|cmd| match cmd {
+                    Command::Write(Write {
+                        action: Action::Create { document, .. },
+                        ..
+                    }) => Some(document),
+                    _ => None,
+                })
+                .expect("create");
+            assert_eq!(created.pages.len(), 2);
+            assert_eq!(created.pages[1].id, "palette");
+            assert!(created.external_libraries.is_empty());
+        }
+
         #[test]
         fn opening_an_archive_at_launch_previews_the_choices_without_creating_a_document() {
-            let source = two_files();
+            let source = archive(&["alpha", "beta"], false);
             let mut window = Window::new();
             window
                 .updates
@@ -5407,7 +8218,7 @@ mod tests {
 
         #[test]
         fn opening_a_multi_document_archive_requires_a_choice_before_review_and_write() {
-            let source = two_files();
+            let source = archive(&["alpha", "beta"], false);
             let mut window = Window::new();
             let open = |window: &mut Window| {
                 window.editor.dialog = Some(Dialog::Source(
@@ -5570,6 +8381,40 @@ mod tests {
         }
     }
 
+    fn sample_photo() -> std::sync::Arc<etch_core::media::Raster> {
+        let pixels = (0..184 * 108).map(|p| {
+            if p % 184 < 92 {
+                [254, 33, 8, 255]
+            } else if p / 184 < 54 {
+                [18, 110, 223, 255]
+            } else {
+                [5, 149, 101, 128]
+            }
+        });
+
+        std::sync::Arc::new(etch_core::media::Raster::from_rgba([184, 108], pixels).expect("png"))
+    }
+
+    fn open_sample_menu(window: &mut Window) {
+        window.draw(Vec::new());
+        let rect = window.editor.viewport.expect("canvas");
+        let item = window.editor.view.scenes[1].get("a").expect("rectangle");
+        let pos = window.editor.canvas.screen(rect, item.bounds).center();
+        for pressed in [true, false] {
+            window.draw(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        window.draw(Vec::new());
+        assert_eq!(window.editor.canvas.selection, ["a"]);
+    }
+
     mod clipboard {
         use super::Window;
         use eframe::egui;
@@ -5607,6 +8452,10 @@ mod tests {
 
             fn copy_event(&mut self, event: egui::Event) -> String {
                 let cut = matches!(event, egui::Event::Cut);
+                self.copy_and_check_readback(event, cut)
+            }
+
+            fn copy_and_check_readback(&mut self, event: egui::Event, cut: bool) -> String {
                 let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
                 let mut events = vec![event];
                 loop {
@@ -5640,6 +8489,293 @@ mod tests {
                     );
                     self.draw(Vec::new());
                 }
+            }
+        }
+
+        mod copy_as {
+            use super::super::{copied, inspect_frame};
+            use super::{Window, egui};
+            use etch_core::{
+                document::{Bounds, Kind, Layer},
+                edit::Operation,
+                media::Fit,
+            };
+            use serde_json::json;
+            use std::{
+                sync::Arc,
+                time::{Duration, Instant},
+            };
+
+            fn card() -> Window {
+                let mut window = Window::new();
+                window.editor.go_to("sample");
+                let mut operations=serde_json::from_value::<Vec<Operation>>(json!([
+                    {"op":"insert","parent":"sample","layer":{
+                        "id":"card","name":"Board","bounds":{"x":710,"y":0,"width":640,"height":480},
+                        "fill":"#FFFFFF","kind":{"type":"board","children":[
+                            {"id":"shape","name":"Rectangle","bounds":{"x":87,"y":108,"width":112,"height":94},
+                             "fill":"#B1B2B5","radius":8,"kind":{"type":"rectangle"}},
+                            {"id":"example","name":"Example","bounds":{"x":24,"y":270,"width":150,"height":23},
+                             "fill":"#141416","kind":{"type":"text","text":"Example","size":14}},
+                            {"id":"00000000-0000-4000-8000-0123456789ab","name":"Batch","bounds":{"x":160,"y":306,"width":160,"height":32},
+                             "fill":"#FFFFFF","kind":{"type":"group","children":[
+                                {"id":"upper","name":"Upper","bounds":{"x":4,"y":4,"width":150,"height":23},
+                                 "fill":"#141416","kind":{"type":"text","text":"Upper","size":14}}
+                             ]}}
+                        ]}
+                    }}
+                ])).expect("sample card");
+                operations.push(Operation::AddImage {
+                    id: "tile".into(),
+                    image: super::super::sample_photo(),
+                });
+                operations.push(Operation::Insert {
+                    parent: "card".into(),
+                    index: None,
+                    layer: Arc::new(Layer::new(
+                        "source",
+                        "Swatch",
+                        Kind::Image {
+                            asset: "tile".into(),
+                            fit: Fit::Cover,
+                        },
+                        Bounds::new(296., 94., 184., 108.),
+                        "#FFFFFF",
+                    )),
+                });
+                window.remote(&operations);
+                window.editor.canvas.select("card", false);
+                window.editor.zoom = Some(crate::Zoom::All);
+                window.draw(vec![]);
+                window
+            }
+
+            fn open(window: &mut Window) {
+                let expected = window.editor.canvas.selection.clone();
+                let area = window.editor.viewport.expect("visible canvas");
+                let layer = window.editor.view.scenes[1].get("card").expect("card");
+                let pos = window.editor.canvas.screen(area, layer.bounds).center();
+                for pressed in [true, false] {
+                    window.draw(vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Secondary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]);
+                }
+                window.draw(vec![]);
+                assert_eq!(window.editor.canvas.selection, expected);
+                window.button("Скопировать/Вставить как...");
+                window.draw(vec![]);
+            }
+
+            fn copy(window: &mut Window) -> egui::FullOutput {
+                let pos = window.controls["Скопировать как изображение"];
+                let event = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                window.draw(vec![egui::Event::PointerMoved(pos), event(true)]);
+                inspect_frame(window, vec![event(false)])
+            }
+
+            fn assert_no_image(output: &egui::FullOutput) {
+                assert!(
+                    !output
+                        .platform_output
+                        .commands
+                        .iter()
+                        .any(|cmd| matches!(cmd, egui::OutputCommand::CopyImage(_)))
+                );
+            }
+
+            #[test]
+            fn copying_a_board_as_an_image_outputs_only_its_contents_at_twice_the_size() {
+                let mut window = card();
+                open(&mut window);
+                let mut output = copy(&mut window);
+                let deadline = Instant::now() + Duration::from_secs(8);
+                let image = loop {
+                    if let Some(image) = output.platform_output.commands.into_iter().find_map(
+                        |command| match command {
+                            egui::OutputCommand::CopyImage(image) => Some(image),
+                            _ => None,
+                        },
+                    ) {
+                        break image;
+                    }
+                    assert!(
+                        window.editor.error.is_none() && Instant::now() < deadline,
+                        "missing image {:?}",
+                        window.editor.error
+                    );
+                    output = inspect_frame(&mut window, vec![]);
+                };
+                assert_eq!(image.resolution(), [1280, 960]);
+                for (point, rgb) in [
+                    ((8, 8), [255, 255, 255]),
+                    ((260, 296), [177, 178, 181]),
+                    ((694, 246), [254, 33, 8]),
+                    ((852, 246), [18, 110, 223]),
+                    ((852, 340), [130, 202, 178]),
+                ] {
+                    let [red, green, blue] = rgb;
+                    assert_eq!(image[point], egui::Color32::from_rgb(red, green, blue));
+                }
+                let mut other = Window::new();
+                other.editor.go_to("sample");
+                other.draw(vec![]);
+                let before = Arc::clone(&other.editor.view.state);
+                other.draw(vec![egui::Event::PasteImage(Arc::new(image))]);
+                other.wait_for_paste();
+                let undo = other.commit_with_history(None);
+                let [id] = other.editor.canvas.selection.as_slice() else {
+                    panic!("one pasted layer")
+                };
+                let after = &other.editor.view.state;
+                let (asset, _) = after
+                    .document
+                    .layer(id)
+                    .expect("pasted")
+                    .primary_image()
+                    .expect("raster");
+                assert_eq!(after.document.images[asset].size(), [1280, 960]);
+                // Отмена вставки резервирует оба идентификатора для повтора, как при удалении.
+                let reverted = after
+                    .document
+                    .apply(&[
+                        Operation::Delete { id: id.clone() },
+                        Operation::RemoveImage {
+                            id: asset.to_owned(),
+                        },
+                    ])
+                    .expect("remove the image and its layer")
+                    .document;
+                assert_eq!(reverted.pages, before.document.pages);
+                assert_eq!(reverted.images, before.document.images);
+                let pasted = Arc::clone(after);
+                other.chord(egui::Key::Z, egui::Modifiers::COMMAND);
+                let redo = other.commit_with_history(Some((pasted.revision, &undo)));
+                assert_eq!(other.editor.view.state.document, reverted);
+                let revision = other.editor.view.state.revision;
+                other.chord(
+                    egui::Key::Z,
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                );
+                other.commit_with_history(Some((revision, &redo)));
+                assert_eq!(other.editor.view.state.document, pasted.document);
+                assert_eq!(window.editor.canvas.selection, ["card"]);
+                assert!(
+                    !window
+                        .commands
+                        .try_iter()
+                        .any(|cmd| matches!(cmd, crate::Command::Write(_)))
+                );
+            }
+
+            #[test]
+            fn copy_as_image_is_absent_for_shapes_and_disabled_for_two_boards() {
+                let mut shape = Window::new();
+                shape.editor.go_to("sample");
+                super::super::open_sample_menu(&mut shape);
+                shape.button("Скопировать/Вставить как...");
+                shape.draw(vec![]);
+                assert!(shape.controls.contains_key("Скопировать как SVG"));
+                assert!(!shape.controls.contains_key("Скопировать как изображение"));
+                let mut pair = card();
+                pair.editor.canvas.select("board", true);
+                pair.draw(vec![]);
+                open(&mut pair);
+                let output = copy(&mut pair);
+                assert_no_image(&output);
+                assert!(pair.editor.clipboard.is_none());
+                assert_eq!(pair.editor.canvas.selection, ["card", "board"]);
+            }
+
+            #[test]
+            fn changing_the_selection_before_the_image_is_ready_does_not_replace_the_clipboard() {
+                let mut window = card();
+                open(&mut window);
+                let output = copy(&mut window);
+                assert_no_image(&output);
+                assert!(window.editor.clipboard.is_some());
+                window.editor.canvas.select("board", false);
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while window.editor.clipboard.is_some() {
+                    assert!(Instant::now() < deadline);
+                    assert_no_image(&inspect_frame(&mut window, vec![]));
+                }
+                assert_eq!(window.editor.canvas.selection, ["board"]);
+                assert!(
+                    !window
+                        .commands
+                        .try_iter()
+                        .any(|cmd| matches!(cmd, crate::Command::Write(_)))
+                );
+            }
+
+            #[test]
+            fn a_card_can_be_copied_as_its_own_css_nested_rules_svg_or_text_in_stacking_order() {
+                let mut window = card();
+                open(&mut window);
+                let only = copied(&mut window, "Скопировать как CSS");
+                assert!(only.starts_with("/* Board */\n.board-card {\n  position: relative;"));
+                assert!(only.contains("width: 640px;"));
+                assert!(!only.contains("Rectangle"));
+                assert!(!only.contains("font-size"));
+                open(&mut window);
+                let nested = copied(&mut window, "Скопировать как CSS (вложенные слои)");
+                assert!(nested.starts_with(&only));
+                assert!(nested.contains("/* Rectangle */\n.rectangle-shape {\n  position: absolute;\n  left: 87px;\n  top: 108px;"));
+                assert!(nested.contains("border-radius: 8px;"));
+                assert!(nested.contains(".example-example {"));
+                assert!(nested.contains("font-size: 14px;"));
+                assert!(nested.contains(".batch-0123456789ab {"));
+                assert!(nested.contains(".upper-upper {"));
+                assert!(nested.contains(".swatch-source {"));
+                let at = |s: &str| nested.find(s).expect("rule");
+                assert!(
+                    at(".batch-") < at(".swatch-source")
+                        && at(".swatch-source") < at(".upper-upper")
+                );
+                assert_eq!(nested.matches("/* Board */").count(), 1);
+                open(&mut window);
+                assert_eq!(
+                    copied(&mut window, "Скопировать как текст"),
+                    "Upper\nExample"
+                );
+                open(&mut window);
+                let svg = copied(&mut window, "Скопировать как SVG");
+                assert!(svg.contains("<svg") && svg.contains("#B1B2B5"));
+                assert_eq!(window.editor.canvas.selection, ["card"]);
+                assert!(
+                    !window
+                        .commands
+                        .try_iter()
+                        .any(|cmd| matches!(cmd, crate::Command::Write(_)))
+                );
+            }
+
+            #[test]
+            fn css_escapes_unsafe_names_and_keeps_same_named_layers_separate() {
+                let mut window = card();
+                let change = serde_json::from_value::<Vec<Operation>>(json!([
+                    {"op":"set","id":"example","fields":{"name":"123 */ </style>"}},
+                    {"op":"set","id":"upper","fields":{"name":"123 */ </style>"}}
+                ]))
+                .expect("rename");
+                window.remote(&change);
+                open(&mut window);
+                let css = copied(&mut window, "Скопировать как CSS (вложенные слои)");
+                assert!(!css.contains("</style>"));
+                assert!(!css.contains("/* 123 */"));
+                assert!(css.contains(".c-123-s-example {"));
+                assert!(css.contains(".c-123-s-upper {"));
             }
         }
 
@@ -5727,6 +8863,47 @@ mod tests {
                     .expect("undo")
                     .document,
                 *before
+            );
+        }
+
+        /// Выравнивание и направление первого абзаца переносятся вместе с оформлением первого слова.
+        #[test]
+        fn copied_properties_apply_the_first_paragraph_direction_and_alignment_to_the_entire_target()
+         {
+            use etch_core::text::{Align, Decoration, Direction, Growth};
+            use serde_json::json;
+            let mut window = Window::new();
+            let ops=serde_json::from_value::<Vec<etch_core::edit::Operation>>(json!([
+                {"op":"set","id":"headline","fields":{
+                    "text":"Срок оплаты\nДоставка\nИтого","width":240,"height":110,"size":16,
+                    "line_height":1.2,"text_options":{"paragraphs":[{"index":0,"align":"center","direction":"rtl","line_height":1.5}]},
+                    "ranges":[{"start":0,"end":4,"style":{"fill":"#297DFA","decoration":"underline","line_height":1.5}}]}},
+                {"op":"set","id":"event1","fields":{
+                    "text":"Билет 34!","width":170,"height":85,"text_options":{"growth":"fixed","align":"left"}}}
+            ])).expect("mixed text");
+            window.remote(&ops);
+            window.editor.canvas.select("headline", false);
+            let payload = window.copy_event(properties_key(egui::Key::C));
+            window.editor.canvas.select("event1", false);
+            window.paste_edit(payload);
+            let layer = &window.editor.view.scenes[0]
+                .get("event1")
+                .expect("target")
+                .layer;
+            let Kind::Text { text, options, .. } = &layer.kind else {
+                panic!("text")
+            };
+            assert_eq!(text, "Билет 34!");
+            assert_eq!(options.align, Align::Center);
+            assert_eq!(options.direction, Direction::Rtl);
+            assert_eq!(options.growth, Growth::Fixed);
+            assert_eq!(options.decoration, Decoration::Underline);
+            assert_eq!(layer.bounds.width.to_bits(), 170_f32.to_bits());
+            assert_eq!(layer.bounds.height.to_bits(), 85_f32.to_bits());
+            assert_eq!(layer.fill, "#297DFA");
+            assert_eq!(
+                layer.text_style().expect("text").line_height.to_bits(),
+                1.5_f32.to_bits()
             );
         }
 
@@ -5830,7 +9007,9 @@ mod tests {
             assert_eq!(run.style.weight, Some(500));
             assert_eq!(run.style.fill, None);
             assert_eq!(run.style.fill_opacity, None);
-            assert_eq!(to.stroke, etch_core::document::Stroke::default());
+            assert!(to.stroke.glyphs);
+            assert_eq!(to.stroke.width.to_bits(), 4_f32.to_bits());
+            assert_eq!(to.stroke.color, "#407DB0");
             let logo = doc.layer("logo").expect("ellipse");
             assert_eq!(logo.stroke.width.to_bits(), 4_f32.to_bits());
             for layer in [to, logo] {
@@ -5954,33 +9133,62 @@ mod tests {
         }
 
         #[test]
-        fn copied_properties_menu_offers_paste_only_when_editing_and_copy_for_inspectors() {
-            fn menu(window: &mut Window) {
-                window.draw(Vec::new());
-                let rect = window.editor.viewport.expect("canvas");
-                let item = window.editor.view.scenes[1].get("a").expect("rectangle");
-                let pos = window.editor.canvas.screen(rect, item.bounds).center();
-                for pressed in [true, false] {
-                    window.draw(vec![
-                        egui::Event::PointerMoved(pos),
-                        egui::Event::PointerButton {
-                            pos,
-                            button: egui::PointerButton::Secondary,
-                            pressed,
-                            modifiers: egui::Modifiers::NONE,
-                        },
-                    ]);
-                }
-                window.draw(Vec::new());
-                assert_eq!(window.editor.canvas.selection, ["a"]);
+        fn context_menu_copy_cut_and_paste_keep_the_same_confirmation_as_keyboard_events() {
+            fn choose(window: &mut Window, label: &str) -> egui::Event {
+                super::open_sample_menu(window);
+                let pos = window.controls[label];
+                let button = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                window.draw(vec![egui::Event::PointerMoved(pos), button(true)]);
+                button(false)
             }
+            let mut window = Window::new();
+            window.ctx.set_os(egui::os::OperatingSystem::Windows);
+            window.editor.go_to("sample");
+            let release = choose(&mut window, "Скопировать    Ctrl+C");
+            let text = window.copy_event(release);
+            assert!(window.editor.view.state.document.layer("a").is_some());
+            let release = choose(&mut window, "Вставить    Ctrl+V");
+            let (copied, requested) = window.clipboard_frame(vec![release]);
+            assert!(copied.is_none() && requested);
+            window.paste_edit(text);
+            let [id] = window.editor.canvas.selection.as_slice() else {
+                panic!("one pasted layer")
+            };
+            assert_ne!(id, "a");
+            assert!(window.editor.view.state.document.layer(id).is_some());
+            let mut window = Window::new();
+            window.ctx.set_os(egui::os::OperatingSystem::Windows);
+            window.editor.go_to("sample");
+            let release = choose(&mut window, "Вырезать    Ctrl+X");
+            let payload = window.copy_and_check_readback(release, true);
+            assert!(window.editor.view.state.document.layer("a").is_some());
+            window.paste_edit(payload);
+            assert!(window.editor.view.state.document.layer("a").is_none());
+        }
+
+        #[test]
+        fn copied_properties_menu_offers_paste_only_when_editing_and_copy_for_inspectors() {
             let copy = "Копировать свойства    Ctrl+Alt+C";
             let paste = "Вставить свойства    Ctrl+Alt+V";
             let mut editor = Window::new();
+            editor.ctx.set_os(egui::os::OperatingSystem::Windows);
             editor.editor.go_to("sample");
-            menu(&mut editor);
+            super::open_sample_menu(&mut editor);
+            editor.button("Скопировать/Вставить как...");
+            editor.draw(vec![]);
             assert!(editor.controls.contains_key(copy));
             assert!(editor.controls.contains_key(paste));
+            assert!(
+                !editor
+                    .controls
+                    .keys()
+                    .any(|label| label.ends_with("Ctrl+Shift+V"))
+            );
             editor.button(paste);
             editor.draw(vec![egui::Event::Paste("ничего не менять".into())]);
             assert!(editor.editor.pending.is_none());
@@ -5992,15 +9200,33 @@ mod tests {
                     .is_some_and(|msg| msg.contains("свойств"))
             );
 
+            let copy = "Копировать свойства    Option+Cmd+C";
+            let paste = "Вставить свойства    Option+Cmd+V";
             let mut viewer = Window::new();
+            viewer.ctx.set_os(egui::os::OperatingSystem::Mac);
             viewer.editor.go_to("sample");
             viewer
                 .updates
                 .send(super::Event::Access(super::Actor::Viewer.into()))
                 .expect("viewer");
-            menu(&mut viewer);
+            super::open_sample_menu(&mut viewer);
+            viewer.button("Скопировать/Вставить как...");
+            viewer.draw(vec![]);
             assert!(viewer.controls.contains_key(copy));
+            assert!(
+                viewer
+                    .controls
+                    .contains_key("Скопировать ссылку    Shift+Option+C")
+            );
+            assert!(!viewer.controls.contains_key("Вырезать    Cmd+X"));
+            assert!(!viewer.controls.contains_key("Вставить    Cmd+V"));
             assert!(!viewer.controls.contains_key(paste));
+            assert!(
+                viewer
+                    .controls
+                    .keys()
+                    .all(|label| !label.ends_with("Shift+Cmd+V"))
+            );
             let pos = viewer.controls[copy];
             let select = |pressed| egui::Event::PointerButton {
                 pos,
@@ -6141,8 +9367,46 @@ mod tests {
             assert_eq!(result.bindings[&Slot::Typography].name(), "base");
         }
 
+        /// У круглого аватара остаётся свой силуэт и две заливки из исходной прямоугольной фотографии.
         #[test]
-        fn copied_properties_keep_image_pixels_and_skip_unsupported_gradient_text_fills() {
+        fn copied_properties_transfer_the_photo_and_its_tint_to_an_ellipse_in_palette_order() {
+            use etch_core::document::Kind;
+            let mut window = super::image_window();
+            window.remote(&[serde_json::from_value(serde_json::json!({
+                "op":"set","id":"photo","fields":{"fill_opacity":0.65,"additional_fills":[{"color":"#146AEF","opacity":0.35}]}
+            })).expect("tint")]);
+            let source = window
+                .editor
+                .view
+                .state
+                .document
+                .layer("photo")
+                .expect("photo")
+                .clone();
+            let payload = window.copy_event(properties_key(egui::Key::C));
+            window.editor.go_to("posters");
+            window.editor.canvas.select("logo", false);
+            let before = window
+                .editor
+                .view
+                .state
+                .document
+                .layer("logo")
+                .expect("disc")
+                .bounds;
+            window.paste_edit(payload);
+            let doc = &window.editor.view.state.document;
+            let avatar = doc.layer("logo").expect("avatar");
+            assert!(matches!(avatar.kind, Kind::Ellipse));
+            assert_eq!(avatar.bounds, before);
+            assert_eq!(avatar.primary_fill(), source.primary_fill());
+            assert_eq!(avatar.additional_fills, source.additional_fills);
+            assert_eq!(doc.images.len(), 1);
+        }
+
+        /// После вставки обычной заливки оригинальные пиксели остаются в документе и возвращаются при отмене.
+        #[test]
+        fn copied_properties_keep_image_pixels_and_apply_the_gradient_to_the_text() {
             use serde_json::json;
             let mut window = Window::new();
             window.editor.canvas.select("listing", false);
@@ -6167,20 +9431,44 @@ mod tests {
             window.editor.canvas.select("city", false);
             window.editor.canvas.select("logo", true);
             window.editor.canvas.select(&id, true);
-            window.paste_edit(payload);
+            window.draw(vec![egui::Event::Paste(payload)]);
+            window.wait_for_paste();
+            let undo = window.commit_with_history(None);
             let doc = &window.editor.view.state.document;
             let photo = doc.layer(&id).expect("image");
             assert_eq!(doc.images, old.images);
-            assert_eq!(photo.kind, old.layer(&id).expect("old photo").kind);
+            assert!(matches!(photo.kind, etch_core::document::Kind::Rectangle));
+            assert_eq!(
+                photo.gradient,
+                old.layer("menu-top").expect("source").gradient
+            );
             assert_eq!(photo.stroke.width.to_bits(), 2_f32.to_bits());
             let text = doc.layer("city").expect("text");
-            assert_eq!(text.fill, old.layer("city").expect("old text").fill);
-            assert!(text.gradient.is_none());
+            assert_eq!(text.fill, old.layer("menu-top").expect("source").fill);
+            assert_eq!(
+                text.gradient,
+                old.layer("menu-top").expect("source").gradient
+            );
             assert_eq!(text.opacity.to_bits(), 0.65_f32.to_bits());
             let disc = doc.layer("logo").expect("circle");
             assert_eq!(
                 disc.gradient,
                 old.layer("menu-top").expect("source").gradient
+            );
+            let revision = window.editor.view.state.revision;
+            window.chord(egui::Key::Z, egui::Modifiers::COMMAND);
+            window.commit_with_history(Some((revision, &undo)));
+            assert_eq!(&window.editor.view.state.document, old);
+            assert_eq!(
+                window
+                    .editor
+                    .view
+                    .state
+                    .document
+                    .layer(&id)
+                    .expect("restored photo")
+                    .kind,
+                old.layer(&id).expect("old photo").kind
             );
         }
 
@@ -6246,6 +9534,257 @@ mod tests {
                 Decoration::None
             );
             assert_eq!(other.text(&layer.id), "ПРИЗ");
+        }
+
+        fn request_replacement(window: &mut Window) {
+            let key = |pressed| egui::Event::Key {
+                key: egui::Key::V,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            };
+            let (copied, requested) = window.clipboard_frame(vec![key(true), key(false)]);
+            assert!(requested && copied.is_none(), "read the system clipboard");
+        }
+
+        #[test]
+        fn pasting_svg_source_into_a_card_creates_an_editable_icon_and_keeps_prose_as_text() {
+            let mut window = Window::new();
+            window.editor.go_to("sample");
+            window.remote(
+                &serde_json::from_value::<Vec<etch_core::edit::Operation>>(serde_json::json!([
+                    {"op":"set","id":"board","fields":{"x":162,"y":212,"height":480}},
+                    {"op":"set","id":"a","fields":{"x":48,"y":52,"width":134,"height":39}}
+                ]))
+                .expect("same geometry as the reference board"),
+            );
+            window.editor.canvas.select("board", false);
+            let svg = r##"<?xml version="1.0"?>
+                <!-- exported icon --><!-- path -->
+                <svg viewBox="0 0 24 12">
+                    <path d="M1 1 L22 6 L1 11 Z" fill="#121314"/>
+                </svg>"##;
+            window.paste_edit(svg.into());
+            let [id] = window.editor.canvas.selection.as_slice() else {
+                panic!("one new icon")
+            };
+            let doc = &window.editor.view.state.document;
+            let icon = doc
+                .layer("board")
+                .expect("card")
+                .children()
+                .last()
+                .expect("icon");
+            assert_eq!(icon.id, *id);
+            assert!(matches!(icon.kind, Kind::Board { .. }));
+            assert_eq!(icon.bounds.center(), (320., 240.));
+            assert_eq!((icon.bounds.width, icon.bounds.height), (24., 12.));
+            let [path] = icon.children() else {
+                panic!("editable contents")
+            };
+            assert_eq!(path.fill, "#121314");
+            let nodes = etch_core::vector::Nodes::for_layer(path).expect("editable path");
+            assert_eq!(nodes.0[0].nodes.len(), 3);
+            let source = id.clone();
+            let packet = window.copy_event(egui::Event::Copy);
+            window.editor.canvas.select("a", false);
+            request_replacement(&mut window);
+            window.paste_edit(packet);
+            let doc = &window.editor.view.state.document;
+            let [copy, other, icon] = doc.layer("board").expect("card").children() else {
+                panic!("same number of layers")
+            };
+            assert_eq!(icon.id, source);
+            assert_eq!(other.id, "b");
+            assert!(doc.layer("a").is_none());
+            assert_eq!(
+                copy.bounds,
+                etch_core::document::Bounds::new(103., 65.5, 24., 12.)
+            );
+            assert_eq!(
+                window.editor.canvas.selection,
+                std::slice::from_ref(&copy.id)
+            );
+            assert_ne!(copy.id, source);
+
+            window.editor.canvas.select("board", false);
+            window.paste_edit("<svgIcon> в тексте".into());
+            assert_eq!(
+                window.text(&window.editor.canvas.selection[0]),
+                "<svgIcon> в тексте"
+            );
+            window.press(egui::Key::Enter);
+            window.draw(vec![egui::Event::Paste(svg.into())]);
+            window.press(egui::Key::Escape);
+            window.commit();
+            assert_eq!(window.text(&window.editor.canvas.selection[0]), svg);
+        }
+
+        #[test]
+        fn unsupported_svg_clipboard_data_needs_review_and_malformed_xml_does_not_create_text() {
+            use crate::files::Dialog;
+            let mut window = Window::new();
+            window.editor.go_to("sample");
+            window.editor.canvas.select("board", false);
+            let svg = r#"<svg viewBox="0 0 24 12"><rect width="8" height="9"/>
+                <image href="file:///unavailable.png" width="2" height="2"/><script>x()</script></svg>"#;
+            for source in [svg, "<svg><g></svg>"] {
+                window.draw(vec![egui::Event::Paste(source.into())]);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while matches!(window.editor.dialog, Some(Dialog::Waiting { .. })) {
+                    assert!(std::time::Instant::now() < deadline);
+                    window.draw(Vec::new());
+                }
+                assert!(window.editor.pending.is_none());
+                if source == svg {
+                    assert!(matches!(window.editor.dialog, Some(Dialog::Svg(_))));
+                    window.press(egui::Key::Escape);
+                } else {
+                    assert!(
+                        window
+                            .editor
+                            .error
+                            .as_deref()
+                            .is_some_and(|s| s.contains("XML"))
+                    );
+                }
+                assert!(window.editor.dialog.is_none());
+                assert_eq!(window.editor.canvas.selection, ["board"]);
+            }
+        }
+
+        #[test]
+        fn paste_replace_keeps_the_target_center_parent_and_order_and_selects_the_copy() {
+            let mut window = Window::new();
+            window.editor.go_to("sample");
+            window.editor.canvas.select("b", false);
+            let packet = window.copy_event(egui::Event::Copy);
+            window.editor.canvas.select("a", false);
+            let previous = window
+                .editor
+                .view
+                .state
+                .document
+                .layer("a")
+                .expect("old")
+                .bounds;
+            request_replacement(&mut window);
+            window.paste_edit(packet);
+            let [id] = window.editor.canvas.selection.as_slice() else {
+                panic!("replacement selected")
+            };
+            let doc = &window.editor.view.state.document;
+            assert!(doc.layer("a").is_none());
+            let [pasted, original] = doc.layer("board").expect("parent").children() else {
+                panic!("replacement in the same slot")
+            };
+            assert_eq!(original.id, "b");
+            assert_eq!(pasted.id, *id);
+            assert_ne!(pasted.id, original.id);
+            assert_eq!(pasted.kind, original.kind);
+            assert_eq!(pasted.bounds.center(), previous.center());
+        }
+
+        #[test]
+        fn paste_replace_centers_a_set_in_a_turned_parent_and_undo_restores_the_original() {
+            let mut window = Window::new();
+            window.editor.go_to("sample");
+            window.editor.canvas.select("b", false);
+            window.editor.canvas.select("a", true);
+            let packet = window.copy_event(egui::Event::Copy);
+            window.remote(&[serde_json::from_value(serde_json::json!({
+                "op":"insert","parent":"sample","layer":{
+                    "id":"frame","name":"Destination","kind":{"type":"board","children":[
+                        {"id":"old","name":"Old","kind":{"type":"rectangle"},
+                        "bounds":{"x":200,"y":250,"width":200,"height":100},"fill":"#cccccc"}
+                    ]},
+                    "transform":{"rotation":90,"flip_y":true},"bounds":{"x":800,"y":100,"width":600,"height":600},"fill":"#aaaaaa"
+                }
+            })).expect("destination")]);
+            window.editor.canvas.select("old", false);
+            request_replacement(&mut window);
+            window.draw(vec![egui::Event::Paste(packet)]);
+            window.wait_for_paste();
+            let writes = window
+                .commands
+                .try_iter()
+                .filter_map(|command| match command {
+                    super::Command::Write(super::Write {
+                        action: super::Action::Edit { operations, .. },
+                        ..
+                    }) => Some(operations),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let [operations] = writes.as_slice() else {
+                panic!("one edit")
+            };
+            let before = &window.editor.view.state.document;
+            let applied = before.apply(operations).expect("replace");
+            let scene = etch_core::scene::Scene::new(&applied.document.pages[1]);
+            let frame = scene.get("frame").expect("frame");
+            let [a, b] = frame.layer.children() else {
+                panic!("two replacements")
+            };
+            let first = scene.get(&a.id).expect("first");
+            let second = scene.get(&b.id).expect("second");
+            assert!(first.transform.is_identity());
+            assert_eq!(first.bounds.center(), (960., 400.));
+            assert_eq!(second.bounds.center(), (1240., 400.));
+            let restored = applied.document.revert(&applied.inverse).expect("undo");
+            assert_eq!(restored.document.layer("frame"), before.layer("frame"));
+        }
+
+        #[test]
+        fn paste_replace_preserves_locked_targets_and_rejects_broken_layer_packets() {
+            let mut window = Window::new();
+            window.editor.go_to("sample");
+            window.editor.canvas.select("b", false);
+            let packet = window.copy_event(egui::Event::Copy);
+            window.remote(&[serde_json::from_value(serde_json::json!({
+                "op":"set", "id":"a", "fields":{"locked":true}
+            }))
+            .expect("locked target")]);
+            for (id, data) in [("a", packet), ("b", "ETCH-LAYERS/1\n{}".into())] {
+                window.editor.canvas.select(id, false);
+                request_replacement(&mut window);
+                window.draw(vec![egui::Event::Paste(data)]);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while window.editor.clipboard.is_some() {
+                    assert!(std::time::Instant::now() < deadline);
+                    window.draw(Vec::new());
+                }
+                assert!(window.editor.error.is_some());
+                assert!(window.editor.view.state.document.layer(id).is_some());
+                assert!(window.editor.pending.is_none());
+            }
+        }
+
+        #[test]
+        fn paste_replace_cancels_stale_reads_and_only_replaces_single_targets_with_layer_data() {
+            let mut window = Window::new();
+            window.editor.go_to("sample");
+            window.editor.canvas.select("b", false);
+            let packet = window.copy_event(egui::Event::Copy);
+            request_replacement(&mut window);
+            window.editor.canvas.select("a", false);
+            window.draw(vec![egui::Event::Paste(packet.clone())]);
+            assert!(window.editor.pending.is_none());
+            assert!(window.editor.clipboard.is_none());
+            request_replacement(&mut window);
+            window.paste_edit("Отдельная подпись".into());
+            let note = window.editor.canvas.selection[0].clone();
+            assert_eq!(window.text(&note), "Отдельная подпись");
+            window.editor.canvas.select("a", false);
+            window.editor.canvas.select("b", true);
+            request_replacement(&mut window);
+            window.paste_edit(packet);
+            let doc = &window.editor.view.state.document;
+            assert!(doc.layer("a").is_some() && doc.layer("b").is_some());
+            assert!(doc.layer(&note).is_some());
+            assert_eq!(window.editor.canvas.selection.len(), 1);
+            assert_ne!(window.editor.canvas.selection[0], "b");
         }
 
         #[test]
@@ -6361,7 +9900,7 @@ mod tests {
             assert!(window.editor.pending.is_none());
             assert!(window.editor.clipboard.is_none());
             assert_eq!(window.text("headline"), "Афиша");
-            window.chord(egui::Key::Enter, egui::Modifiers::COMMAND);
+            window.press(egui::Key::Escape);
             window.commit();
             assert!(window.text("headline").contains("Новые слова"));
         }
@@ -6446,6 +9985,126 @@ mod tests {
             );
         }
 
+        /// Повторное дублирование учитывает последнюю правку координат и исчезновение исходного слоя.
+        #[test]
+        fn duplicating_after_a_move_repeats_the_spacing_until_the_source_disappears() {
+            use eframe::egui::{Key, Modifiers};
+            use etch_core::edit::Operation;
+            let mut window = Window::new();
+            window.editor.go_to("sample");
+            window.editor.canvas.select("a", false);
+            window.chord(Key::D, Modifiers::COMMAND);
+            window.commit();
+            let moved = window.editor.canvas.selection[0].clone();
+            window.remote(&[Operation::Move {
+                id: moved.clone(),
+                dx: 11.,
+                dy: 9.,
+            }]);
+            window.chord(Key::D, Modifiers::COMMAND);
+            window.commit();
+            let layer = &window.editor.view.scenes[1]
+                .get(&window.editor.canvas.selection[0])
+                .expect("repeated copy")
+                .layer;
+            assert_eq!((layer.bounds.x, layer.bounds.y), (102., 108.));
+            window.remote(&[Operation::Delete { id: moved }]);
+            window.chord(Key::D, Modifiers::COMMAND);
+            window.commit();
+            let layer = &window.editor.view.scenes[1]
+                .get(&window.editor.canvas.selection[0])
+                .expect("new sequence")
+                .layer;
+            assert_eq!((layer.bounds.x, layer.bounds.y), (102., 108.));
+        }
+
+        /// Повтор от самого оригинала продолжает ряд, но не влияет на соседнюю фигуру.
+        #[test]
+        fn duplicating_the_original_again_steps_beyond_its_moved_copy() {
+            use eframe::egui::{Key, Modifiers};
+            use etch_core::edit::Operation;
+            let mut window = Window::new();
+            window.editor.go_to("sample");
+            window.editor.canvas.select("a", false);
+            window.chord(Key::D, Modifiers::COMMAND);
+            window.commit();
+            let id = window.editor.canvas.selection[0].clone();
+            window.remote(&[Operation::Move {
+                id,
+                dx: 11.,
+                dy: -9.,
+            }]);
+            window.editor.canvas.select("a", false);
+            window.chord(Key::D, Modifiers::COMMAND);
+            window.commit();
+            let layer = &window.editor.view.scenes[1]
+                .get(&window.editor.canvas.selection[0])
+                .expect("third rectangle")
+                .layer;
+            assert_eq!((layer.bounds.x, layer.bounds.y), (102., 72.));
+            window.editor.canvas.select("b", false);
+            window.chord(Key::D, Modifiers::COMMAND);
+            window.commit();
+            let layer = &window.editor.view.scenes[1]
+                .get(&window.editor.canvas.selection[0])
+                .expect("independent copy")
+                .layer;
+            assert_eq!((layer.bounds.x, layer.bounds.y), (360., 90.));
+        }
+
+        /// Горячая клавиша сохраняет локальную направляющую и создаёт отдельную точку входа.
+        #[test]
+        fn duplicating_a_board_keeps_the_flow_and_guide_but_a_shape_stays_in_place() {
+            use eframe::egui::{Key, Modifiers};
+            let mut window = Window::new();
+            window.editor.go_to("sample");
+            let setup =
+                serde_json::from_value::<Vec<etch_core::edit::Operation>>(serde_json::json!([
+                    {"op":"set_guides","page":"sample","guides":[
+                        {"id":"local","board":"board","position":47,"axis":"x"},
+                        {"id":"global","position":9,"axis":"y"}]},
+                    {"op":"set_flows","page":"sample","flows":[
+                        {"id":"entry","name":"Entry","start":"board"}]}
+                ]))
+                .expect("guide and flow");
+            window.remote(&setup);
+            window.editor.canvas.select("board", false);
+            window.chord(Key::D, Modifiers::COMMAND);
+            window.commit();
+            let page = &window.editor.view.state.document.pages[1];
+            let [source, copy] = page.layers.as_slice() else {
+                panic!("two boards")
+            };
+            assert_eq!(copy.bounds.x, 690.);
+            assert_eq!(copy.bounds.y, 0.);
+            assert_eq!(window.editor.canvas.selection, [copy.id.as_str()]);
+            assert_eq!(page.guides.len(), 3);
+            assert_eq!(page.guides[2].board.as_ref(), Some(&copy.id));
+            assert_eq!(page.guides[2].position, 47.);
+            assert_eq!(page.flows.len(), 2);
+            assert_eq!(page.flows[1].name, "Flow 1");
+            assert_eq!(page.flows[1].start, copy.id);
+            assert_ne!(source.children()[0].id, copy.children()[0].id);
+            window.editor.canvas.select("a", false);
+            window.chord(Key::D, Modifiers::COMMAND);
+            window.commit();
+            let children = window
+                .editor
+                .view
+                .state
+                .document
+                .layer("board")
+                .expect("board")
+                .children();
+            let [first, copy, last] = children else {
+                panic!("two originals and a copy")
+            };
+            assert_eq!(first.id, "a");
+            assert_eq!(last.id, "b");
+            assert_eq!(window.editor.canvas.selection, [copy.id.as_str()]);
+            assert_eq!(first.bounds, copy.bounds);
+        }
+
         #[test]
         fn duplicate_remaps_linked_screens_locally_without_overwriting_the_clipboard() {
             let mut window = Window::new();
@@ -6463,8 +10122,13 @@ mod tests {
             window.commit();
             assert!(window.editor.clipboard.is_none());
             let layers = &window.editor.view.state.document.pages[0].layers;
-            let [listing, event] = layers.last_chunk::<2>().expect("new screens");
+            let [first, listing, second, event] = layers.as_slice() else {
+                panic!("two screen pairs")
+            };
+            assert_eq!(first.id, "listing");
+            assert_eq!(second.id, "event");
             assert_ne!(event.id, "event");
+            assert_ne!(listing.id, "listing");
             let cover = listing
                 .children()
                 .iter()
@@ -6517,7 +10181,7 @@ mod tests {
             };
             let copy = window.editor.view.state.document.layer(id).expect("copy");
             assert!(
-                matches!(&copy.click, etch_core::prototype::Click::Navigate {target, page:Some(page), ..} if target == "event" && page == "posters")
+                matches!(&copy.click, etch_core::prototype::Click::Navigate {target:Some(target), page:Some(page), ..} if target == "event" && page == "posters")
             );
 
             window.blank_document();
@@ -6583,6 +10247,29 @@ mod tests {
             assert!(first.transform.is_identity());
             assert_eq!(first.bounds.center(), (960., 400.));
             assert_eq!(second.bounds.center(), (1240., 400.));
+        }
+
+        #[test]
+        fn copying_a_shape_brings_its_hidden_stroke_image_into_an_empty_file() {
+            let mut window = super::image_window();
+            window.remote(&[serde_json::from_value(serde_json::json!({
+                "op":"set", "id":"a", "fields":{
+                    "additional_strokes":[{"width":2,"hidden":true,"image":{"asset":"original"}}]
+                }
+            }))
+            .expect("stroke")]);
+            window.editor.canvas.select("a", false);
+            let payload = window.copy_event(egui::Event::Copy);
+            window.blank_document();
+            window.paste_edit(payload);
+            let doc = &window.editor.view.state.document;
+            let pasted = &doc.pages[0].layers[0];
+            let line = &pasted.additional_strokes[0];
+            assert!(line.hidden);
+            let asset = &line.image.as_ref().expect("image reference").asset;
+            assert_ne!(asset, "original");
+            assert!(doc.images.contains_key(asset));
+            assert_eq!(doc.images.len(), 1);
         }
 
         #[test]
@@ -6989,6 +10676,60 @@ mod tests {
             window.remote(&operations);
         }
 
+        /// Дерево читается сверху вниз. В Penpot порядок двух щелчков влияет на результат каждой из четырёх команд.
+        #[test]
+        fn raising_and_lowering_multiple_layers_follows_the_selection_and_undoes_in_one_step() {
+            let commands = [
+                (Key::ArrowUp, Modifiers::COMMAND | Modifiers::SHIFT),
+                (Key::ArrowDown, Modifiers::COMMAND | Modifiers::SHIFT),
+                (Key::ArrowUp, Modifiers::COMMAND),
+                (Key::ArrowDown, Modifiers::COMMAND),
+            ];
+            for (selection, expected) in [
+                (["a", "c"], ["caedb", "edbca", "ecdab", "edbca"]),
+                (["c", "a"], ["acedb", "edbac", "ecdab", "edbca"]),
+                (["b", "c"], ["cbeda", "edacb", "ecdba", "edacb"]),
+                (["c", "b"], ["bceda", "edabc", "ecbda", "edcab"]),
+            ] {
+                let mut window = Window::new();
+                window.editor.go_to("sample");
+                for id in ["c", "d", "e"] {
+                    edit(
+                        &mut window,
+                        json!([{"op":"insert","parent":"board","layer":{
+                            "id":id,"name":id,"kind":{"type":"rectangle"},"fill":"#2255FF",
+                            "bounds":{"x":50,"y":50,"width":80,"height":80}
+                        }}]),
+                    );
+                }
+                let before = std::sync::Arc::clone(&window.editor.view.state);
+                window.editor.canvas.selection = selection.map(String::from).to_vec();
+                window.draw(vec![]);
+                for ((key, modifiers), stack) in commands.into_iter().zip(expected) {
+                    window.chord(key, modifiers);
+                    let inverse = window.commit_with_history(None);
+                    let state = &window.editor.view.state;
+                    let board = state.document.layer("board").expect("board");
+                    let front = board
+                        .children()
+                        .iter()
+                        .rev()
+                        .map(|layer| layer.id.as_str())
+                        .collect::<String>();
+                    assert_eq!(front, stack, "{selection:?} {key:?} {modifiers:?}");
+                    assert_eq!(window.editor.canvas.selection, selection);
+                    let rev = state.revision;
+                    window.chord(Key::Z, Modifiers::COMMAND);
+                    window.commit_with_history(Some((rev, &inverse)));
+                    assert_eq!(
+                        window.editor.view.state.document.pages,
+                        before.document.pages
+                    );
+                    assert_eq!(window.editor.canvas.selection, selection);
+                }
+            }
+        }
+
         fn nested() -> Window {
             let mut window = Window::new();
             window.editor.go_to("sample");
@@ -7039,7 +10780,8 @@ mod tests {
                 .center()
         }
 
-        fn click(
+        /// Один щелчок с клавишами выбора и интервалом до следующего события.
+        pub(super) fn click(
             window: &mut Window,
             pos: Pos2,
             button: PointerButton,
@@ -7686,6 +11428,369 @@ mod tests {
             assert_eq!(marked, highlight);
         }
 
+        fn without_snapping() -> Window {
+            let mut window = sample();
+            window.editor.preferences.dynamic = false;
+            window.editor.preferences.pixels.snap = false;
+            window.editor.preferences.guides.snap = false;
+            window.editor.preferences.guides.grids = false;
+            window
+        }
+
+        /// Дублирование внутри Flex и Grid сохраняет место оригинала. Позиции проверены в Penpot при тех же размерах доски.
+        #[test]
+        fn alt_drag_into_a_flex_gap_or_occupied_grid_cell_keeps_the_original_in_flow() {
+            for (layout, x) in [
+                (
+                    json!({"type":"flex","direction":"row_reverse","settings":{"gap":{"column":20}}}),
+                    197.,
+                ),
+                (
+                    json!({"type":"grid","direction":"row","settings":{"gap":{"column":20}},
+                    "columns":[{"type":"pixels","value":200},{"type":"pixels","value":200},{"type":"pixels","value":200}],
+                    "rows":[{"type":"pixels","value":180}]}),
+                    337.,
+                ),
+            ] {
+                let mut window = sample();
+                edit(
+                    &mut window,
+                    json!([
+                        {"op":"set","id":"board","fields":{"x":162,"y":212,"width":640,"height":480,"layout":layout}},
+                        {"op":"set","id":"a","fields":{"width":200,"height":180}},
+                        {"op":"set","id":"b","fields":{"width":200,"height":180}}
+                    ]),
+                );
+                let source = if item(&window, "a").layer.bounds.x == 0. {
+                    "a"
+                } else {
+                    "b"
+                };
+                let other = if source == "a" { "b" } else { "a" };
+                window.editor.canvas.select(source, false);
+                window.draw(vec![]);
+                assert_eq!(item(&window, source).layer.bounds.x, 0.);
+                assert_eq!(item(&window, other).layer.bounds.x, 220.);
+                let before = std::sync::Arc::clone(&window.editor.view.state);
+                let start = center(&window, source);
+                let end = screen(&window, item(&window, "board").world((x, 90.)));
+                drag(&mut window, start, end, Modifiers::ALT);
+                let inverse = window.commit_with_history(None);
+                let [id] = window.editor.canvas.selection.as_slice() else {
+                    panic!("one copy")
+                };
+                assert_ne!(id, source);
+                assert_eq!(item(&window, source).layer.bounds.x, 0.);
+                assert_eq!(item(&window, id).layer.bounds.x, 220.);
+                assert_eq!(item(&window, other).layer.bounds.x, 440.);
+                let rev = window.editor.view.state.revision;
+                window.chord(Key::Z, Modifiers::COMMAND);
+                window.commit_with_history(Some((rev, &inverse)));
+                assert_eq!(window.editor.canvas.selection, [source]);
+                assert_eq!(
+                    window.editor.view.state.document.pages,
+                    before.document.pages
+                );
+            }
+        }
+
+        /// Доска (162, 212) в Penpot. Указатель попадает в соседний экземпляр.
+        #[test]
+        fn alt_drag_onto_a_second_instance_keeps_both_cards_under_their_board() {
+            let mut window = duplicate_case();
+            edit(
+                &mut window,
+                json!([
+                    {"op":"set","id":"board","fields":{"x":162,"y":212}},
+                    {"op":"set","id":"a","fields":{"hidden":true}},
+                    {"op":"insert","parent":"board","layer":{"id":"main","name":"Card","kind":{"type":"board"},
+                        "fill":"#2255FF","bounds":{"x":40,"y":40,"width":120,"height":80},
+                        "component":{"type":"main","id":"card"}}},
+                    {"op":"instantiate","component":"card","parent":"board","id":"first","x":260,"y":40},
+                    {"op":"instantiate","component":"card","parent":"board","id":"second","x":260,"y":194}
+                ]),
+            );
+            window.editor.canvas.camera = Camera {
+                x: 116.,
+                y: 114.,
+                zoom: 1.,
+            };
+            window.editor.canvas.select("second", false);
+            window.draw(vec![]);
+            let before = std::sync::Arc::clone(&window.editor.view.state);
+            let start = screen(&window, (490., 446.));
+            let end = screen(&window, (522., 312.));
+            drag(&mut window, start, end, Modifiers::ALT);
+            let inverse = window.commit_with_history(None);
+            let [id] = window.editor.canvas.selection.as_slice() else {
+                panic!("one copy")
+            };
+            assert_ne!(id, "second");
+            assert_eq!(parent(&window, id), Some("board"));
+            let copy = &item(&window, id).layer;
+            assert_eq!(copy.bounds, Bounds::new(292., 60., 120., 80.));
+            assert_eq!(copy.component.source(), Some("main"));
+            for source in ["main", "first", "second"] {
+                assert_eq!(
+                    window.editor.view.state.document.layer(source),
+                    before.document.layer(source)
+                );
+            }
+            let rev = window.editor.view.state.revision;
+            window.chord(Key::Z, Modifiers::COMMAND);
+            window.commit_with_history(Some((rev, &inverse)));
+            assert_eq!(window.editor.canvas.selection, ["second"]);
+            assert_eq!(
+                window.editor.view.state.document.pages,
+                before.document.pages
+            );
+        }
+
+        /// Та же геометрия, что в локальном Penpot. Точки внутри свободной доски задаются в координатах страницы.
+        fn duplicate_case() -> Window {
+            let mut window = sample();
+            edit(
+                &mut window,
+                json!([
+                    {"op":"set","id":"board","fields":{"x":0,"y":0,"width":640,"height":480}},
+                    {"op":"set","id":"a","fields":{"x":160,"y":120,"width":120,"height":80}},
+                    {"op":"set","id":"b","fields":{"hidden":true}}
+                ]),
+            );
+            window.editor.canvas.camera = Camera {
+                x: -80.,
+                y: -100.,
+                zoom: 1.,
+            };
+            window.draw(vec![]);
+            window
+        }
+
+        fn motion(window: &mut Window, pos: Pos2, keys: Modifiers) {
+            window.draw(vec![
+                egui::Event::ModifiersChanged(keys),
+                egui::Event::PointerMoved(pos),
+            ]);
+        }
+
+        fn copied_rectangles(window: &mut Window) -> Vec<Pos2> {
+            inspect_frame(window, vec![])
+                .shapes
+                .iter()
+                .filter_map(|entry| match &entry.shape {
+                    egui::Shape::Rect(rect)
+                        if rect.fill == crate::style::color("#5A69C3")
+                            && rect.rect.size() == vec2(120., 80.) =>
+                    {
+                        Some(rect.rect.center())
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        #[test]
+        fn alt_drag_previews_both_layers_and_undo_and_redo_select_the_original_and_the_copy() {
+            for selected in [true, false] {
+                let mut window = duplicate_case();
+                if !selected {
+                    window.editor.canvas.selection.clear();
+                }
+                let before = std::sync::Arc::clone(&window.editor.view.state);
+                let start = center(&window, "a");
+                let end = screen(&window, (370., 200.));
+                pointer(&mut window, start, true, Modifiers::ALT);
+                motion(&mut window, end, Modifiers::ALT);
+                assert_eq!(copied_rectangles(&mut window), [start, end]);
+                no_edits(&window);
+                pointer(&mut window, end, false, Modifiers::ALT);
+                assert_eq!(copied_rectangles(&mut window), [start, end]);
+                let change = window.commit_with_history(None);
+                let after = std::sync::Arc::clone(&window.editor.view.state);
+                let [id] = window.editor.canvas.selection.as_slice() else {
+                    panic!("one copy")
+                };
+                let id = id.clone();
+                assert_ne!(id, "a");
+                assert_eq!(
+                    item(&window, "a").bounds,
+                    Bounds::new(160., 120., 120., 80.)
+                );
+                assert_eq!(
+                    item(&window, &id).bounds,
+                    Bounds::new(310., 160., 120., 80.)
+                );
+                assert_eq!(parent(&window, &id), Some("board"));
+                assert_eq!(item(&window, &id).index, item(&window, "a").index + 1);
+                window.chord(Key::Z, Modifiers::COMMAND);
+                let undo = window.commit_with_history(Some((after.revision, &change)));
+                assert_eq!(window.editor.canvas.selection, ["a"]);
+                assert_eq!(
+                    window.editor.view.state.document.pages,
+                    before.document.pages
+                );
+                let revision = window.editor.view.state.revision;
+                window.chord(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+                window.commit_with_history(Some((revision, &undo)));
+                assert_eq!(window.editor.canvas.selection, [id]);
+                assert_eq!(
+                    window.editor.view.state.document.pages,
+                    after.document.pages
+                );
+                no_edits(&window);
+            }
+        }
+
+        #[test]
+        fn alt_drag_begins_beyond_ten_screen_pixels_and_shift_click_toggles_the_source() {
+            for (dx, keys) in [
+                (0., Modifiers::ALT),
+                (10., Modifiers::ALT),
+                (150., Modifiers::ALT | Modifiers::SHIFT),
+            ] {
+                let mut window = duplicate_case();
+                let start = center(&window, "a");
+                let end = start + vec2(dx, 0.);
+                pointer(&mut window, start, true, keys);
+                motion(&mut window, end, keys);
+                pointer(&mut window, end, false, keys);
+                assert_eq!(window.editor.canvas.selection.is_empty(), keys.shift);
+                assert_eq!(center(&window, "a"), start);
+                no_edits(&window);
+            }
+        }
+
+        #[test]
+        fn alt_during_a_move_keeps_the_copy_after_release_and_snaps_back_to_the_source_axis() {
+            for (y, keys) in [(163., Modifiers::NONE), (200., Modifiers::SHIFT)] {
+                let mut window = duplicate_case();
+                let start = center(&window, "a");
+                let end = screen(&window, (370., y));
+                pointer(&mut window, start, true, Modifiers::NONE);
+                motion(&mut window, start + vec2(35., 20.), Modifiers::NONE);
+                motion(&mut window, start + vec2(100., 26.), Modifiers::ALT);
+                motion(&mut window, end, keys);
+                pointer(&mut window, end, false, keys);
+                window.commit();
+                let [id] = window.editor.canvas.selection.as_slice() else {
+                    panic!("one copy")
+                };
+                assert_ne!(id, "a");
+                assert_eq!(item(&window, id).bounds, Bounds::new(310., 120., 120., 80.));
+                assert_eq!(center(&window, "a"), start);
+            }
+        }
+
+        /// После порога копирования малое расстояние до оригинала не гасит движение обратно.
+        #[test]
+        fn returning_an_alt_drag_to_six_pixels_from_the_source_keeps_the_new_offset() {
+            let mut window = duplicate_case();
+            let start = center(&window, "a");
+            pointer(&mut window, start, true, Modifiers::ALT);
+            motion(&mut window, start + vec2(140., 40.), Modifiers::ALT);
+            let end = start + vec2(6., 0.);
+            motion(&mut window, end, Modifiers::NONE);
+            pointer(&mut window, end, false, Modifiers::NONE);
+            window.commit();
+            let [id] = window.editor.canvas.selection.as_slice() else {
+                panic!("one copy")
+            };
+            assert_eq!(item(&window, id).bounds, Bounds::new(166., 120., 120., 80.));
+            assert_eq!(center(&window, "a"), start);
+        }
+
+        /// В Penpot без Alt клавиша Escape останавливает копию и снимает выделение, повтор выбирает копию.
+        #[test]
+        fn escape_after_releasing_alt_stops_the_copy_at_the_last_point_and_deselects_it() {
+            let mut window = duplicate_case();
+            let original = std::sync::Arc::clone(&window.editor.view.state);
+            let start = center(&window, "a");
+            let pause = start + vec2(140., 40.);
+            pointer(&mut window, start, true, Modifiers::ALT);
+            motion(&mut window, pause, Modifiers::ALT);
+            motion(&mut window, pause, Modifiers::NONE);
+            window.press(Key::Escape);
+            let inverse = window.commit_with_history(None);
+            let after = std::sync::Arc::clone(&window.editor.view.state);
+            assert_eq!(window.editor.canvas.selection.len(), 0);
+            let end = screen(&window, (451., 226.));
+            motion(&mut window, end, Modifiers::NONE);
+            pointer(&mut window, end, false, Modifiers::NONE);
+            no_edits(&window);
+            assert_eq!(center(&window, "a"), start);
+            window.chord(Key::Z, Modifiers::COMMAND);
+            let redo = window.commit_with_history(Some((after.revision, &inverse)));
+            assert_eq!(window.editor.canvas.selection, ["a"]);
+            assert_eq!(
+                window.editor.view.state.document.pages,
+                original.document.pages
+            );
+            let undo_rev = window.editor.view.state.revision;
+            window.chord(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+            window.commit_with_history(Some((undo_rev, &redo)));
+            let [id] = window.editor.canvas.selection.as_slice() else {
+                panic!("one copy")
+            };
+            assert_ne!(id, "a");
+            assert_eq!(item(&window, id).bounds, Bounds::new(300., 160., 120., 80.));
+            assert_eq!(
+                window.editor.view.state.document.pages,
+                after.document.pages
+            );
+        }
+
+        #[test]
+        fn escape_during_an_alt_drag_allows_the_copy_to_follow_the_pointer_until_release() {
+            let mut window = duplicate_case();
+            let start = center(&window, "a");
+            let end = screen(&window, (451., 226.));
+            pointer(&mut window, start, true, Modifiers::ALT);
+            motion(&mut window, start + vec2(150., 40.), Modifiers::ALT);
+            window.chord(Key::Escape, Modifiers::ALT);
+            motion(&mut window, end, Modifiers::ALT);
+            assert_eq!(copied_rectangles(&mut window), [start, end]);
+            pointer(&mut window, end, false, Modifiers::ALT);
+            window.commit();
+            let [id] = window.editor.canvas.selection.as_slice() else {
+                panic!("one copy")
+            };
+            assert_eq!(item(&window, id).bounds, Bounds::new(391., 186., 120., 80.));
+            assert_eq!(center(&window, "a"), start);
+        }
+
+        #[test]
+        fn alt_drag_copies_an_entire_selection_to_another_board_in_the_same_undo_step() {
+            let mut window = sample();
+            window.editor.canvas.selection = vec!["b".into(), "a".into()];
+            let original = std::sync::Arc::clone(&window.editor.view.state);
+            let start = center(&window, "a");
+            let gap = center(&window, "b") - start;
+            let end = screen(&window, (812., 100.));
+            pointer(&mut window, start, true, Modifiers::ALT);
+            motion(&mut window, end, Modifiers::ALT);
+            pointer(&mut window, end, false, Modifiers::ALT);
+            let inverse = window.commit_with_history(None);
+            let selected = &window.editor.canvas.selection;
+            assert_eq!(selected.len(), 2);
+            let children = item(&window, "east").layer.children();
+            assert_eq!(children.len(), 2);
+            let ids = children.iter().map(|l| l.id.clone()).collect::<Vec<_>>();
+            assert_eq!(selected, &ids);
+            assert!((center(&window, &ids[1]) - center(&window, &ids[0]) - gap).length() < 0.01);
+            assert_eq!(
+                window.editor.view.state.document.layer("board"),
+                original.document.layer("board")
+            );
+            let rev = window.editor.view.state.revision;
+            window.chord(Key::Z, Modifiers::COMMAND);
+            window.commit_with_history(Some((rev, &inverse)));
+            assert_eq!(window.editor.canvas.selection, ["b", "a"]);
+            assert_eq!(
+                window.editor.view.state.document.pages,
+                original.document.pages
+            );
+        }
+
         #[test]
         fn the_inspector_previews_the_new_local_frame_and_orientation_before_releasing() {
             let properties = |window: &mut Window| {
@@ -7715,7 +11820,7 @@ mod tests {
                 assert_eq!(fields.len(), 5, "{fields:?}");
                 fields
             };
-            let mut window = sample();
+            let mut window = without_snapping();
             edit(
                 &mut window,
                 json!([
@@ -7726,11 +11831,11 @@ mod tests {
             let original = properties(&mut window);
             let start = center(&window, "a");
             let end = screen(&window, item(&window, "east").world((230., 140.)));
-            pointer(&mut window, start, true, Modifiers::ALT);
+            pointer(&mut window, start, true, Modifiers::NONE);
             window.draw(vec![egui::Event::PointerMoved(end)]);
             let preview = properties(&mut window);
             no_edits(&window);
-            pointer(&mut window, end, false, Modifiers::ALT);
+            pointer(&mut window, end, false, Modifiers::NONE);
             window.commit();
             let saved = properties(&mut window);
             assert_eq!(saved["X"].0.as_deref(), Some("190"));
@@ -7743,7 +11848,7 @@ mod tests {
 
         #[test]
         fn dragging_a_selected_group_reveals_clipped_children_but_preserves_hidden_ones() {
-            let mut window = sample();
+            let mut window = without_snapping();
             edit(
                 &mut window,
                 json!([{"op":"insert","parent":"board","layer":{
@@ -7762,7 +11867,7 @@ mod tests {
             assert!(item(&window, "extra").visible_bounds.is_none());
             let start = center(&window, "handle");
             let end = screen(&window, (882., 168.));
-            pointer(&mut window, start, true, Modifiers::ALT);
+            pointer(&mut window, start, true, Modifiers::NONE);
             window.draw(vec![egui::Event::PointerMoved(end)]);
             let shapes = inspect_frame(&mut window, vec![]).shapes;
             let visible = |color: &str| {
@@ -7771,7 +11876,7 @@ mod tests {
             };
             assert!(visible("#4512A5"));
             assert!(!visible("#FF13AC"));
-            pointer(&mut window, end, false, Modifiers::ALT);
+            pointer(&mut window, end, false, Modifiers::NONE);
             window.commit();
             assert_eq!(window.editor.canvas.selection, ["group"]);
             assert_eq!(parent(&window, "group"), Some("east"));
@@ -7783,7 +11888,7 @@ mod tests {
 
         #[test]
         fn a_sibling_outside_the_viewport_enters_it_during_a_transfer() {
-            let mut window = sample();
+            let mut window = without_snapping();
             edit(
                 &mut window,
                 json!([{"op":"insert","parent":"sample","layer":{
@@ -7803,13 +11908,13 @@ mod tests {
             let expected = before + (end - start);
             let viewport = window.editor.viewport.expect("visible");
             assert!(!viewport.contains(before) && viewport.contains(expected));
-            pointer(&mut window, start, true, Modifiers::ALT);
+            pointer(&mut window, start, true, Modifiers::NONE);
             window.draw(vec![egui::Event::PointerMoved(end)]);
             assert!(inspect_frame(&mut window, vec![]).shapes.iter().any(|entry|
                         matches!(&entry.shape,egui::Shape::Rect(rect)
                             if rect.fill==crate::style::color("#4512A5") && entry.clip_rect.contains(expected)
                             && rect.rect.center().distance(expected) < 0.02)));
-            pointer(&mut window, end, false, Modifiers::ALT);
+            pointer(&mut window, end, false, Modifiers::NONE);
             window.commit();
             assert_eq!(parent(&window, "group"), Some("east"));
             assert!(center(&window, "extra").distance(expected) < 0.02);
@@ -7817,7 +11922,7 @@ mod tests {
 
         #[test]
         fn a_groups_own_board_cannot_be_chosen_as_its_new_parent() {
-            let mut window = sample();
+            let mut window = without_snapping();
             edit(
                 &mut window,
                 json!([{"op":"insert","parent":"board","layer":{
@@ -7833,7 +11938,7 @@ mod tests {
             window.draw(vec![]);
             let start = center(&window, "handle");
             let end = center(&window, "inner");
-            drag(&mut window, start, end, Modifiers::ALT);
+            drag(&mut window, start, end, Modifiers::NONE);
             window.commit();
             assert_eq!(parent(&window, "group"), Some("board"));
             assert_eq!(parent(&window, "inner"), Some("group"));
@@ -7843,7 +11948,7 @@ mod tests {
 
         #[test]
         fn shift_click_still_toggles_a_layer_and_a_managed_source_stays_in_its_layout() {
-            let mut window = sample();
+            let mut window = without_snapping();
             let pos = center(&window, "a");
             pointer(&mut window, pos, true, Modifiers::SHIFT);
             pointer(&mut window, pos, false, Modifiers::SHIFT);
@@ -7855,7 +11960,7 @@ mod tests {
             );
             let start = center(&window, "a");
             let end = center(&window, "east");
-            drag(&mut window, start, end, Modifiers::ALT);
+            drag(&mut window, start, end, Modifiers::NONE);
             assert_eq!(parent(&window, "a"), Some("board"));
             no_edits(&window);
         }
@@ -7883,14 +11988,14 @@ mod tests {
 
         #[test]
         fn the_layer_stays_above_the_destination_from_hover_until_commit() {
-            let mut window = sample();
+            let mut window = without_snapping();
             let start = center(&window, "a");
             let end = center(&window, "east");
-            pointer(&mut window, start, true, Modifiers::ALT);
+            pointer(&mut window, start, true, Modifiers::NONE);
             window.draw(vec![egui::Event::PointerMoved(end)]);
             no_edits(&window);
             visible_at(&mut window, end, true);
-            pointer(&mut window, end, false, Modifiers::ALT);
+            pointer(&mut window, end, false, Modifiers::NONE);
             visible_at(&mut window, end, false);
             window.commit();
             visible_at(&mut window, end, false);
@@ -7905,12 +12010,12 @@ mod tests {
 
         #[test]
         fn a_scene_update_before_the_ack_cannot_shift_the_next_sibling() {
-            let mut window = sample();
+            let mut window = without_snapping();
             let start = center(&window, "a");
             let end = center(&window, "east");
             let sibling = center(&window, "b");
             let color = crate::style::color(&item(&window, "b").layer.fill);
-            drag(&mut window, start, end, Modifiers::ALT);
+            drag(&mut window, start, end, Modifiers::NONE);
             let operations = window
                 .commands
                 .try_iter()
@@ -7935,7 +12040,7 @@ mod tests {
 
         #[test]
         fn a_pending_drop_never_moves_the_layer_at_the_same_index_on_another_page() {
-            let mut window = sample();
+            let mut window = without_snapping();
             edit(
                 &mut window,
                 json!([{"op":"add_page","page":{
@@ -7948,7 +12053,7 @@ mod tests {
             );
             let start = center(&window, "a");
             let end = center(&window, "east");
-            drag(&mut window, start, end, Modifiers::ALT);
+            drag(&mut window, start, end, Modifiers::NONE);
             window.editor.go_to("other");
             window.draw(vec![]);
             let chip = center(&window, "chip");
@@ -7962,10 +12067,10 @@ mod tests {
 
         #[test]
         fn a_drop_reveals_the_selected_layer_inside_its_new_collapsed_board() {
-            let mut window = sample();
+            let mut window = without_snapping();
             let start = center(&window, "a");
             let end = center(&window, "east");
-            drag(&mut window, start, end, Modifiers::ALT);
+            drag(&mut window, start, end, Modifiers::NONE);
             window.commit();
             window.draw(vec![]);
             let selected = window.controls.get("a").expect("moved row in the tree");
@@ -7976,10 +12081,10 @@ mod tests {
 
         #[test]
         fn dropping_on_an_empty_page_and_then_back_keeps_the_same_layer_identity() {
-            let mut window = sample();
+            let mut window = without_snapping();
             let start = center(&window, "a");
             let empty = screen(&window, (702., 412.));
-            drag(&mut window, start, empty, Modifiers::ALT);
+            drag(&mut window, start, empty, Modifiers::NONE);
             window.commit();
             assert_eq!(parent(&window, "a"), None);
             assert_eq!(
@@ -7987,7 +12092,7 @@ mod tests {
                 Bounds::new(662., 392., 80., 40.)
             );
             let end = screen(&window, (192., 114.));
-            drag(&mut window, empty, end, Modifiers::ALT);
+            drag(&mut window, empty, end, Modifiers::NONE);
             window.commit();
             assert_eq!(parent(&window, "a"), Some("board"));
             assert!(center(&window, "a").distance(end) < 0.01);
@@ -7996,7 +12101,7 @@ mod tests {
 
         #[test]
         fn rotated_reflected_and_nested_boards_keep_both_local_axes_in_one_undo() {
-            let mut window = sample();
+            let mut window = without_snapping();
             edit(
                 &mut window,
                 json!([
@@ -8013,7 +12118,7 @@ mod tests {
             let end = screen(&window, item(&window, "shelf").world((112.75, 84.25)));
             let before = layer.bounds;
             let points = [(0., 0.), (80., 0.), (0., 40.), (27., 13.)].map(|p| (p, layer.world(p)));
-            drag(&mut window, start, end, Modifiers::ALT);
+            drag(&mut window, start, end, Modifiers::NONE);
             let operations = window
                 .commands
                 .try_iter()
@@ -8065,12 +12170,12 @@ mod tests {
 
         #[test]
         fn moving_multiple_roots_uses_paint_order_and_keeps_their_relative_offsets() {
-            let mut window = sample();
+            let mut window = without_snapping();
             window.editor.canvas.selection = vec!["b".into(), "a".into()];
             let start = center(&window, "a");
             let gap = center(&window, "b") - start;
             let end = screen(&window, (812., 100.));
-            drag(&mut window, start, end, Modifiers::ALT);
+            drag(&mut window, start, end, Modifiers::NONE);
             window.commit();
             let ids: Vec<_> = item(&window, "east")
                 .layer
@@ -8112,12 +12217,545 @@ mod tests {
             }
         }
 
+        /// Указатель задаёт место между соседями, а не произвольное смещение в потоке.
         #[test]
-        fn a_blocked_or_managed_destination_cannot_capture_free_children() {
+        fn a_drag_reorders_flex_children_in_local_axes_and_leaves_a_noop_unwritten() {
+            for (direction, target) in [
+                ("row", (8., 20.)),
+                ("column", (32., 12.)),
+                ("row_reverse", (350., 30.)),
+                ("column_reverse", (102., 290.)),
+            ] {
+                let mut window = sample();
+                edit(
+                    &mut window,
+                    json!([{"op":"set","id":"board","fields":{
+                        "layout":{"type":"flex","direction":direction},"transform":{"rotation":8,"flip_x":true}
+                    }}]),
+                );
+                let start = center(&window, "a");
+                let end = screen(&window, item(&window, "board").world(target));
+                drag(&mut window, start, end, Modifiers::NONE);
+                window.commit();
+                assert_eq!(item(&window, "a").index, 1, "{direction}");
+                assert_eq!(item(&window, "b").index, 0);
+                assert_eq!(parent(&window, "a"), Some("board"));
+                assert_eq!(window.editor.canvas.selection, ["a"]);
+                let start = center(&window, "a");
+                drag(&mut window, start, end, Modifiers::NONE);
+                no_edits(&window);
+            }
+        }
+
+        /// Соседняя строка и абсолютные дети не меняют выбранное место вставки.
+        #[test]
+        fn a_drop_into_a_wrapping_flex_shows_the_insertion_line_and_preserves_layer_identity() {
+            let mut window = sample();
+            edit(
+                &mut window,
+                json!([
+                    {"op":"set","id":"east","fields":{"layout":{"type":"flex","wrap":true,
+                        "settings":{"gap":{"column":10,"row":20},"lines":"start"}}}},
+                    {"op":"insert","parent":"east","layer":{"id":"last","name":"Last","kind":{"type":"rectangle"},
+                        "fill":"#9043EF","bounds":{"x":0,"y":0,"width":200,"height":48}}},
+                    {"op":"insert","parent":"east","layer":{"id":"pin","name":"Pin","kind":{"type":"rectangle"},
+                        "fill":"#505050","bounds":{"x":310,"y":65,"width":10,"height":8},"item":{"absolute":true}}},
+                    {"op":"insert","parent":"east","layer":{"id":"first","name":"First","kind":{"type":"rectangle"},
+                        "fill":"#445566","bounds":{"x":0,"y":0,"width":300,"height":48}}}
+                ]),
+            );
+            let start = center(&window, "a");
+            let end = screen(&window, item(&window, "east").world((160., 91.)));
+            pointer(&mut window, start, true, Modifiers::NONE);
+            let output = inspect_frame(&mut window, vec![egui::Event::PointerMoved(end)]);
+            let marker = screen(&window, item(&window, "east").world((200., 68.)));
+            assert!(output.shapes.iter().any(|entry| matches!(&entry.shape,
+                egui::Shape::LineSegment {points, stroke} if stroke.width >= 2. && points[0].distance(marker) < 0.02)));
+            no_edits(&window);
+            pointer(&mut window, end, false, Modifiers::NONE);
+            window.commit();
+            assert_eq!(parent(&window, "a"), Some("east"));
+            assert_eq!(
+                item(&window, "a").layer.bounds,
+                Bounds::new(210., 68., 80., 40.)
+            );
+            assert_eq!(
+                item(&window, "pin").layer.bounds,
+                Bounds::new(310., 65., 10., 8.)
+            );
+        }
+
+        /// Размеры и отступы совпадают с контрольной доской на стенде Penpot.
+        fn grid_destination() -> Window {
+            let mut window = sample();
+            edit(
+                &mut window,
+                json!([
+                    {"op":"set","id":"a","fields":{"width":64,"height":32,"item":{"z_index":4}}},
+                    {"op":"set","id":"east","fields":{"width":360,"height":240,"layout":{
+                        "type":"grid","columns":[{"type":"fraction","value":1},{"type":"fraction","value":1},{"type":"fraction","value":1}],
+                        "rows":[{"type":"fraction","value":1},{"type":"fraction","value":1}],
+                        "settings":{"padding":{"left":12,"right":12,"top":12,"bottom":12},"gap":{"column":12,"row":16}},
+                        "cells":[{"cell":{"row":1,"column":1},"position":"manual"},
+                            {"cell":{"row":1,"column":2},"position":"manual"},{"cell":{"row":1,"column":3},"position":"auto"},
+                            {"cell":{"row":2,"column":1,"column_span":2},"position":"area","area_name":"Footer"},
+                            {"cell":{"row":2,"column":3},"position":"manual"}]}}},
+                    {"op":"insert","parent":"east","layer":{"id":"red","name":"Red","kind":{"type":"rectangle"},
+                        "fill":"#EA5555","bounds":{"x":12,"y":12,"width":80,"height":48},"item":{"cell":{"row":1,"column":1}}}},
+                    {"op":"insert","parent":"east","layer":{"id":"green","name":"Green","kind":{"type":"rectangle"},
+                        "fill":"#227744","bounds":{"x":128,"y":12,"width":80,"height":48},"item":{"cell":{"row":1,"column":2}}}},
+                    {"op":"insert","parent":"east","layer":{"id":"gold","name":"Gold","kind":{"type":"rectangle"},
+                        "fill":"#FFCC33","bounds":{"x":244,"y":128,"width":80,"height":48},"item":{"cell":{"row":2,"column":3}}}}
+                ]),
+            );
+            window
+        }
+
+        /// Вставка в пустую либо занятую ячейку сдвигает только нужные слои и отменяется одной записью.
+        #[test]
+        fn a_grid_drop_uses_the_point_inside_an_area_or_pushes_existing_cards_until_a_free_cell() {
+            for (point, cell, left, top, span, offset) in [
+                ((187., 175.), (2, 1), 12., 128., 2, 0.),
+                ((292., 66.), (1, 3), 244., 12., 1, 0.),
+                ((59., 79.), (1, 1), 12., 12., 1, 116.),
+            ] {
+                let mut window = grid_destination();
+                let start = center(&window, "a");
+                let end = screen(&window, item(&window, "east").world(point));
+                pointer(&mut window, start, true, Modifiers::NONE);
+                let preview = inspect_frame(&mut window, vec![egui::Event::PointerMoved(end)]);
+                let corner = screen(&window, item(&window, "east").world((left, top)));
+                assert!(preview.shapes.iter().any(|entry|matches!(&entry.shape,egui::Shape::Path(path)
+                    if path.closed && path.stroke.width>=2. && path.points.iter().any(|p|p.distance(corner)<0.02))));
+                no_edits(&window);
+                pointer(&mut window, end, false, Modifiers::NONE);
+                let before = &window.editor.view.state.document;
+                let operations = window
+                    .commands
+                    .try_iter()
+                    .find_map(|command| match command {
+                        Command::Write(Write {
+                            action: Action::Edit { operations, .. },
+                            ..
+                        }) => Some(operations),
+                        _ => None,
+                    })
+                    .expect("one drop");
+                let change = before.apply(&operations).expect("move");
+                let view = Scene::for_document(&change.document, &change.document.pages[1])
+                    .expect("reflow");
+                let moved = view.get("a").expect("moved");
+                assert_eq!(moved.parent, view.index_of("east"));
+                assert_eq!(moved.layer.bounds, Bounds::new(left, top, 64., 32.));
+                let address = moved.layer.item.cell.expect("address");
+                assert_eq!((address.row, address.column), cell);
+                assert_eq!(address.column_span, span);
+                assert_eq!(moved.layer.item.z_index, Some(4));
+                assert_eq!(view.get("red").expect("red").layer.bounds.x, 12. + offset);
+                assert_eq!(
+                    view.get("green").expect("green").layer.bounds.x,
+                    128. + offset
+                );
+                assert_eq!(view.get("gold").expect("gold").layer.bounds.x, 244.);
+                let etch_core::layout::Layout::Grid { cells, .. } =
+                    &view.get("east").expect("parent").layer.layout
+                else {
+                    panic!("grid")
+                };
+                assert_eq!(cells[3].area_name.as_deref(), Some("Footer"));
+                assert_eq!(
+                    cells
+                        .iter()
+                        .find(|slot| slot.cell == address)
+                        .expect("slot")
+                        .position,
+                    etch_core::layout::GridPosition::Manual
+                );
+                assert_eq!(
+                    &change
+                        .document
+                        .revert(&change.inverse)
+                        .expect("undo")
+                        .document,
+                    before
+                );
+            }
+        }
+
+        /// Повторный перенос в другую ячейку отражённой сетки меняет адрес без лишней смены родителя.
+        #[test]
+        fn a_grid_drop_inside_a_mirrored_board_uses_local_tracks_and_ignores_the_current_slot() {
+            let mut window = grid_destination();
+            edit(
+                &mut window,
+                json!([{"op":"set","id":"east","fields":{"transform":{"flip_x":true}}}]),
+            );
+            window.editor.canvas.select("green", false);
+            window.draw(vec![]);
+            let start = center(&window, "green");
+            let same = screen(&window, item(&window, "east").world((220., 75.)));
+            drag(&mut window, start, same, Modifiers::NONE);
+            no_edits(&window);
+            let area = screen(&window, item(&window, "east").world((190., 174.)));
+            drag(&mut window, start, area, Modifiers::NONE);
+            window.commit();
+            assert_eq!(parent(&window, "green"), Some("east"));
+            let child = item(&window, "green");
+            assert_eq!(child.layer.bounds, Bounds::new(12., 128., 80., 48.));
+            assert_eq!(child.layer.item.cell.expect("merged").column_span, 2);
+            assert_eq!(item(&window, "red").layer.bounds.x, 12.);
+            assert_eq!(item(&window, "gold").layer.bounds.x, 244.);
+        }
+
+        /// Первая вставка задаёт высоту неявной строки, у которой ещё нет содержимого.
+        #[test]
+        fn a_grid_drop_into_an_empty_grid_creates_the_first_implicit_row() {
+            let mut window = sample();
+            edit(
+                &mut window,
+                json!([{"op":"set","id":"east","fields":{"layout":{"type":"grid",
+                "columns":[{"type":"fraction","value":1},{"type":"fraction","value":1}]}}}]),
+            );
+            let start = center(&window, "a");
+            let end = screen(&window, item(&window, "east").world((287., 231.)));
+            drag(&mut window, start, end, Modifiers::NONE);
+            window.commit();
+            let moved = item(&window, "a");
+            let cell = moved.layer.item.cell.expect("placement");
+            assert_eq!((cell.row, cell.column), (1, 2));
+            assert_eq!(moved.layer.bounds, Bounds::new(220., 0., 80., 40.));
+        }
+
+        /// Размер новой фигуры не должен смещать адрес щелчка в соседнюю колонку.
+        #[test]
+        fn a_grid_drop_of_a_new_rectangle_uses_its_drawn_center_or_exact_click() {
+            for click in [false, true] {
+                let mut window = grid_destination();
+                window.press(Key::R);
+                let world = |p| screen(&window, item(&window, "east").world(p));
+                let start = world((206., 163.));
+                let end = if click { start } else { world((214., 179.)) };
+                window.drag(start, end);
+                window.commit();
+                let [id] = window.editor.canvas.selection.as_slice() else {
+                    panic!("rectangle")
+                };
+                let layer = &item(&window, id).layer;
+                let cell = layer.item.cell.expect("merged");
+                assert_eq!((cell.row, cell.column, cell.column_span), (2, 1, 2));
+                assert_eq!((layer.bounds.x, layer.bounds.y), (12., 128.));
+            }
+        }
+
+        /// При вытеснении последней карточки сначала используются свободные места в начале сетки.
+        #[test]
+        fn a_grid_drop_reuses_an_earlier_empty_slot_before_adding_a_track_and_keeps_tokens() {
+            use etch_core::tokens::Slot;
+            let mut window = grid_destination();
+            edit(
+                &mut window,
+                json!([
+                    {"op":"set_tokens","library":{"sets":[{"name":"Base","tokens":{
+                        "Акцент":{"type":"color","value":"#122233"},"Плакат":{"type":"color","value":"#778899"},
+                        "space":{"type":"number","value":18}
+                    }}],"themes":[{"name":"Day","sets":["Base"]}],"active":"Day"}},
+                    {"op":"set","id":"east","fields":{"bindings":{"column_gap":"space"}}}
+                ]),
+            );
+            let start = center(&window, "a");
+            let end = screen(&window, item(&window, "east").world((284., 154.)));
+            drag(&mut window, start, end, Modifiers::NONE);
+            window.commit();
+            let board = window
+                .editor
+                .view
+                .state
+                .document
+                .layer("east")
+                .expect("board");
+            let etch_core::layout::Layout::Grid { columns, rows, .. } = &board.layout else {
+                panic!("grid")
+            };
+            assert_eq!((columns.len(), rows.len()), (3, 2));
+            assert_eq!(board.bindings[&Slot::ColumnGap].name(), "space");
+            assert_eq!(board.layout.settings().expect("stored").gap.column, 12.);
+            assert_eq!(
+                item(&window, "east")
+                    .layer
+                    .layout
+                    .settings()
+                    .expect("active")
+                    .gap
+                    .column,
+                18.
+            );
+            let gold = item(&window, "gold").layer.item.cell.expect("wrapped");
+            assert_eq!((gold.row, gold.column), (1, 3));
+            let blue = item(&window, "a").layer.item.cell.expect("assigned");
+            assert_eq!((blue.row, blue.column), (2, 3));
+        }
+
+        /// Полная сетка 2×2 с тем же порядком слоёв, что в файле Penpot.
+        fn full_grid(direction: &str) -> Window {
+            let mut window = sample();
+            let mut edits = vec![
+                json!({"op":"set","id":"east","fields":{"width":360,"height":240,"layout":{
+                    "type":"grid","direction":direction,
+                    "columns":[{"type":"fraction","value":1},{"type":"fraction","value":1}],
+                    "rows":[{"type":"fraction","value":1},{"type":"fraction","value":1}],
+                    "settings":{"padding":{"left":12,"right":12,"top":12,"bottom":12},"gap":{"column":12,"row":16}},
+                    "cells":[{"cell":{"row":1,"column":1},"position":"manual"},{"cell":{"row":1,"column":2},"position":"manual"},
+                             {"cell":{"row":2,"column":1},"position":"manual"},{"cell":{"row":2,"column":2},"position":"manual"}]}}}),
+            ];
+            for (id, row, column) in [
+                ("red", 1, 1),
+                ("green", 1, 2),
+                ("purple", 2, 1),
+                ("gold", 2, 2),
+            ] {
+                edits.push(json!({"op":"insert","parent":"east","index":0,"layer":{"id":id,"name":id,"kind":{"type":"rectangle"},
+                        "fill":"#2255FF","bounds":{"x":0,"y":0,"width":80,"height":48},"item":{"cell":{"row":row,"column":column}}}}));
+            }
+            edit(&mut window, json!(edits));
+            window
+        }
+
+        /// При переполнении сетка расширяется на один трек по допустимой оси.
+        #[test]
+        fn a_grid_drop_into_a_full_grid_adds_a_fraction_track_in_the_direction_of_flow() {
+            use etch_core::layout::{Layout, Track};
+            for direction in ["row", "column"] {
+                let mut window = full_grid(direction);
+                let start = center(&window, "a");
+                let end = screen(&window, item(&window, "east").world((57., 57.)));
+                drag(&mut window, start, end, Modifiers::NONE);
+                window.commit();
+                let board = &item(&window, "east").layer;
+                let Layout::Grid {
+                    rows,
+                    columns,
+                    cells,
+                    ..
+                } = &board.layout
+                else {
+                    panic!("grid")
+                };
+                assert_eq!(cells.len(), 6);
+                assert_eq!(
+                    (rows.len(), columns.len()),
+                    if direction == "row" { (2, 3) } else { (3, 2) }
+                );
+                assert!(
+                    rows.iter()
+                        .chain(columns)
+                        .all(|track| *track == Track::Fraction { value: 1. })
+                );
+                let address = |id| {
+                    let cell = item(&window, id).layer.item.cell.expect("address");
+                    (cell.row, cell.column)
+                };
+                assert_eq!(address("a"), (1, 1));
+                assert_eq!(
+                    address("red"),
+                    if direction == "row" { (1, 2) } else { (2, 1) }
+                );
+                assert_eq!(
+                    address("green"),
+                    if direction == "row" { (2, 1) } else { (2, 2) }
+                );
+                assert_eq!(
+                    address("purple"),
+                    if direction == "row" { (2, 2) } else { (1, 2) }
+                );
+                assert_eq!(
+                    address("gold"),
+                    if direction == "row" { (1, 3) } else { (3, 1) }
+                );
+            }
+        }
+
+        /// Обе новые позиции вычисляются до переноса каждой карточки в общей сетке.
+        #[test]
+        fn a_grid_drop_of_a_pair_grows_once_and_uses_the_same_visible_order_as_penpot() {
+            for (direction, point, expected) in [
+                (
+                    "row",
+                    (52., 36.),
+                    [(1, 1), (1, 2), (2, 1), (2, 2), (2, 3), (1, 3)],
+                ),
+                (
+                    "column",
+                    (52., 36.),
+                    [(1, 1), (2, 1), (1, 2), (3, 2), (2, 2), (3, 1)],
+                ),
+                (
+                    "row",
+                    (280., 152.),
+                    [(2, 2), (2, 3), (1, 1), (1, 2), (2, 1), (1, 3)],
+                ),
+            ] {
+                let mut window = full_grid(direction);
+                edit(
+                    &mut window,
+                    json!([
+                        {"op":"set","id":"a","fields":{"width":64,"height":32}},
+                        {"op":"insert","parent":"board","index":0,"layer":{"id":"orange","name":"Orange","kind":{"type":"rectangle"},
+                            "fill":"#FF8200","bounds":{"x":120,"y":158,"width":64,"height":32}}}
+                    ]),
+                );
+                window.editor.canvas.select("orange", false);
+                window.editor.canvas.select("a", true);
+                window.draw(vec![]);
+                let start = center(&window, "a");
+                let end = screen(&window, item(&window, "east").world(point));
+                drag(&mut window, start, end, Modifiers::NONE);
+                window.commit();
+                for (id, (row, col)) in ["orange", "a", "red", "green", "purple", "gold"]
+                    .into_iter()
+                    .zip(expected)
+                {
+                    let cell = item(&window, id).layer.item.cell.expect("position");
+                    assert_eq!(
+                        (cell.row, cell.column),
+                        (row, col),
+                        "{id} at {point:?} in {direction}"
+                    );
+                }
+                let etch_core::layout::Layout::Grid {
+                    columns,
+                    rows,
+                    cells,
+                    ..
+                } = &item(&window, "east").layer.layout
+                else {
+                    panic!("grid")
+                };
+                assert_eq!(cells.len(), 6);
+                assert_eq!(
+                    (rows.len(), columns.len()),
+                    if direction == "row" { (2, 3) } else { (3, 2) }
+                );
+                no_edits(&window);
+            }
+        }
+
+        /// При переносе верхнего ряда вниз вытесненные слои заполняют освободившиеся места.
+        #[test]
+        fn a_grid_drop_of_existing_siblings_reuses_their_positions_and_is_one_undo_step() {
+            let mut window = full_grid("row");
+            window.editor.canvas.select("red", false);
+            window.editor.canvas.select("green", true);
+            window.draw(vec![]);
+            let start = center(&window, "red");
+            let end = center(&window, "purple");
+            drag(&mut window, start, end, Modifiers::NONE);
+            let operations = window
+                .commands
+                .try_iter()
+                .find_map(|command| match command {
+                    Command::Write(Write {
+                        action: Action::Edit { operations, .. },
+                        ..
+                    }) => Some(operations),
+                    _ => None,
+                })
+                .expect("one drop");
+            let before = &window.editor.view.state.document;
+            let change = before.apply(&operations).expect("multi drop");
+            let view =
+                Scene::for_document(&change.document, &change.document.pages[1]).expect("reflow");
+            for (id, row, col) in [
+                ("gold", 1, 1),
+                ("purple", 1, 2),
+                ("red", 2, 1),
+                ("green", 2, 2),
+            ] {
+                let cell = view
+                    .get(id)
+                    .expect("item")
+                    .layer
+                    .item
+                    .cell
+                    .expect("position");
+                assert_eq!((cell.row, cell.column), (row, col), "{id}");
+            }
+            let etch_core::layout::Layout::Grid { cells, .. } =
+                &view.get("east").expect("board").layer.layout
+            else {
+                panic!("grid")
+            };
+            assert_eq!(cells.len(), 4);
+            for slot in cells {
+                assert_eq!(
+                    slot.position,
+                    if slot.cell.row == 1 {
+                        etch_core::layout::GridPosition::Auto
+                    } else {
+                        etch_core::layout::GridPosition::Manual
+                    }
+                );
+            }
+            let restored = change.document.revert(&change.inverse).expect("undo");
+            assert_eq!(&restored.document, before);
+        }
+
+        /// Два выделенных слоя входят в сетку одним жестом и вытесняют соседей до свободной позиции.
+        #[test]
+        fn a_grid_drop_of_two_layers_uses_visual_order_and_preserves_a_merged_area() {
+            for (point, expected) in [
+                ((52., 36.), [(1, 1), (1, 2), (1, 3), (2, 1), (2, 3)]),
+                ((280., 36.), [(1, 3), (2, 1), (1, 1), (1, 2), (2, 3)]),
+                ((52., 152.), [(2, 1), (2, 3), (1, 1), (1, 2), (1, 3)]),
+                ((280., 152.), [(2, 3), (2, 1), (1, 1), (1, 2), (1, 3)]),
+            ] {
+                let mut window = grid_destination();
+                edit(
+                    &mut window,
+                    json!([
+                        {"op":"insert","parent":"board","index":0,"layer":{"id":"orange","name":"Orange","kind":{"type":"rectangle"},
+                            "fill":"#FF8200","bounds":{"x":120,"y":158,"width":64,"height":32}}}
+                    ]),
+                );
+                window.editor.canvas.select("orange", true);
+                window.draw(vec![]);
+                let start = center(&window, "a");
+                let end = screen(&window, item(&window, "east").world(point));
+                drag(&mut window, start, end, Modifiers::NONE);
+                window.commit();
+                for (id, (row, col)) in ["orange", "a", "red", "green", "gold"]
+                    .into_iter()
+                    .zip(expected)
+                {
+                    assert_eq!(parent(&window, id), Some("east"));
+                    let cell = item(&window, id).layer.item.cell.expect("position");
+                    assert_eq!((cell.row, cell.column), (row, col), "{id} at {point:?}");
+                    assert_eq!(cell.column_span, if (row, col) == (2, 1) { 2 } else { 1 });
+                }
+                assert_eq!(item(&window, "a").layer.item.z_index, Some(4));
+                no_edits(&window);
+            }
+        }
+
+        /// Блокировка одного сдвигаемого слоя отменяет весь перенос.
+        #[test]
+        fn a_grid_drop_never_displaces_a_locked_sibling() {
+            let mut window = grid_destination();
+            edit(
+                &mut window,
+                json!([{"op":"set","id":"green","fields":{"locked":true}}]),
+            );
+            let start = center(&window, "a");
+            let end = screen(&window, item(&window, "east").world((59., 79.)));
+            drag(&mut window, start, end, Modifiers::NONE);
+            no_edits(&window);
+            assert_eq!(parent(&window, "a"), Some("board"));
+        }
+
+        #[test]
+        fn a_locked_destination_cannot_capture_free_children() {
             for fields in [
                 json!({"locked":true}),
-                json!({"layout":{"type":"flex"}}),
-                json!({"layout":{"type":"grid","columns":[{"type":"fraction","value":1}]}}),
+                json!({"locked":true,"layout":{"type":"grid","columns":[{"type":"fraction","value":1}]}}),
             ] {
                 let mut window = sample();
                 edit(
@@ -8134,14 +12772,14 @@ mod tests {
 
         #[test]
         fn zooming_the_canvas_mid_drag_keeps_the_grabbed_point_under_the_pointer() {
-            let mut window = sample();
+            let mut window = without_snapping();
             let start = screen(&window, item(&window, "a").world((27., 12.)));
             let end = center(&window, "east");
-            pointer(&mut window, start, true, Modifiers::ALT);
+            pointer(&mut window, start, true, Modifiers::NONE);
             window.draw(vec![egui::Event::PointerMoved(end)]);
             window.draw(vec![egui::Event::Zoom(1.25)]);
             assert!(window.editor.canvas.camera.zoom > 0.7);
-            pointer(&mut window, end, false, Modifiers::ALT);
+            pointer(&mut window, end, false, Modifiers::NONE);
             window.commit();
             assert_eq!(parent(&window, "a"), Some("east"));
             let saved = screen(&window, item(&window, "a").world((27., 12.)));
@@ -8149,16 +12787,733 @@ mod tests {
         }
 
         #[test]
-        fn shift_constrains_page_axes_and_alt_keeps_a_subpixel_offset() {
-            let mut window = sample();
+        fn shift_constrains_page_axes_and_preserves_a_subpixel_offset_with_snapping_off() {
+            let mut window = without_snapping();
             let start = center(&window, "a");
-            let shift = Modifiers::SHIFT | Modifiers::ALT;
+            let shift = Modifiers::SHIFT;
             let end = screen(&window, (851.25, 172.5));
             drag(&mut window, start, end, shift);
             window.commit();
             assert_eq!(parent(&window, "a"), Some("east"));
             let expected = pos2(end.x, start.y);
             assert!(center(&window, "a").distance(expected) < 0.001);
+        }
+
+        mod grid_editor {
+            use super::{
+                Camera, Window, drag, edit, full_grid, grid_destination, item, no_edits, pointer,
+                scene, screen,
+            };
+            use eframe::egui::{self, Key, Modifiers, PointerButton, Pos2};
+            use etch_core::layout::{Layout, Track};
+            use serde_json::json;
+
+            /// Вход в режим через настоящий инспектор с камерой на дробном масштабе.
+            fn open(mut window: Window) -> Window {
+                window.editor.canvas.camera = Camera {
+                    x: 540.,
+                    y: -190.,
+                    zoom: 1.25,
+                };
+                window.editor.canvas.select("east", false);
+                window.draw(vec![]);
+                window.draw(vec![]);
+                window.button("Редактировать сетку");
+                assert!(window.controls.contains_key("Готово"));
+                window
+            }
+
+            /// Локальные точки сохраняют смысл при смене масштаба и повороте доски.
+            fn point(window: &Window, x: f32, y: f32) -> Pos2 {
+                screen(window, item(window, "east").world((x, y)))
+            }
+
+            /// Щелчок внутри ячейки действует на сетку и не выделяет её содержимое.
+            fn select(window: &mut Window, x: f32, y: f32, keys: Modifiers) {
+                let pos = point(window, x, y);
+                for pressed in [true, false] {
+                    pointer(window, pos, pressed, keys);
+                }
+                assert_eq!(window.editor.canvas.selection, ["east"]);
+            }
+
+            /// Открывает меню по экранной точке, включая область заголовка.
+            fn context(window: &mut Window, x: f32, y: f32) {
+                let pos = point(window, x, y);
+                for pressed in [true, false] {
+                    window.draw(vec![
+                        egui::Event::ModifiersChanged(Modifiers::NONE),
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: PointerButton::Secondary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ]);
+                }
+                window.draw(vec![]);
+                window.draw(vec![]);
+            }
+
+            /// Сравниваем опубликованные адреса и видимую геометрию, а не поля жеста.
+            fn address(window: &Window, id: &str) -> (i16, i16, u16, u16) {
+                let cell = item(window, id).layer.item.cell.expect("assigned cell");
+                (cell.row, cell.column, cell.row_span, cell.column_span)
+            }
+
+            /// Повторное открытие и отмена должны возвращать в ту же сетку.
+            fn undo(window: &mut Window, steps: &[etch_core::edit::Step]) {
+                let revision = window.editor.view.state.revision;
+                window.chord(Key::Z, Modifiers::COMMAND);
+                window.commit_with_history(Some((revision, steps)));
+            }
+
+            /// Взято из живого редактора на сетке с областью Footer во второй строке.
+            #[test]
+            fn a_cell_edge_previews_the_displaced_neighbor_and_preserves_a_named_area_in_one_undo()
+            {
+                let mut window = open(grid_destination());
+                let original = window.editor.view.state.document.clone();
+                select(&mut window, 46., 33., Modifiers::NONE);
+                let from = point(&window, 116., 56.);
+                let to = point(&window, 200., 56.);
+                pointer(&mut window, from, true, Modifiers::NONE);
+                window.draw(vec![egui::Event::PointerMoved(to)]);
+                no_edits(&window);
+                let card = item(&window, "green");
+                let predicted = window.editor.canvas.preview(scene(&window), card);
+                assert_eq!(predicted.x, 1004.);
+                assert_eq!(card.bounds.x, 888.);
+                pointer(&mut window, to, false, Modifiers::NONE);
+                let undo_steps = window.commit_with_history(None);
+                assert_eq!(address(&window, "red"), (1, 1, 1, 2));
+                assert_eq!(address(&window, "green"), (1, 3, 1, 1));
+                assert_eq!(address(&window, "gold"), (2, 3, 1, 1));
+                assert_eq!(item(&window, "green").bounds, predicted);
+                let Layout::Grid { cells, .. } = &item(&window, "east").layer.layout else {
+                    panic!("grid")
+                };
+                assert_eq!(cells.len(), 4);
+                let footer = cells
+                    .iter()
+                    .find(|c| c.area_name.as_deref() == Some("Footer"))
+                    .expect("area");
+                assert_eq!((footer.cell.row, footer.cell.column_span), (2, 2));
+                undo(&mut window, &undo_steps);
+                assert_eq!(window.editor.view.state.document, original);
+                window.button("Готово");
+                assert!(window.controls.contains_key("Редактировать сетку"));
+            }
+
+            /// После вытеснения полного ряда все четыре исходных слоя остаются в сетке.
+            #[test]
+            fn resizing_a_full_cell_adds_space_in_grid_order_and_can_shrink_again() {
+                for horizontal in [false, true] {
+                    let mut window = open(full_grid("row"));
+                    select(&mut window, 53., 46., Modifiers::NONE);
+                    let (from, to) = if horizontal {
+                        (point(&window, 174., 56.), point(&window, 295., 56.))
+                    } else {
+                        (point(&window, 72., 112.), point(&window, 72., 166.))
+                    };
+                    drag(&mut window, from, to, Modifiers::NONE);
+                    window.commit();
+                    let expected = if horizontal {
+                        (1, 1, 1, 2)
+                    } else {
+                        (1, 1, 2, 1)
+                    };
+                    assert_eq!(address(&window, "red"), expected);
+                    assert_eq!(
+                        address(&window, "green"),
+                        if horizontal {
+                            (2, 1, 1, 1)
+                        } else {
+                            (1, 2, 1, 1)
+                        }
+                    );
+                    assert_eq!(address(&window, "purple"), (2, 2, 1, 1));
+                    assert_eq!(address(&window, "gold"), (1, 3, 1, 1));
+                    let (from, to) = if horizontal {
+                        (point(&window, 232., 56.), point(&window, 31., 56.))
+                    } else {
+                        (point(&window, 72., 223.), point(&window, 72., 56.))
+                    };
+                    drag(&mut window, from, to, Modifiers::NONE);
+                    window.commit();
+                    assert_eq!(address(&window, "red"), (1, 1, 1, 1));
+                }
+            }
+
+            /// Полная строка добавляется после источника при дублировании и в конец при вставке.
+            #[test]
+            fn a_track_duplicate_and_a_cell_menu_paste_create_independent_children_in_one_undo() {
+                for paste in [false, true] {
+                    let mut window = open(full_grid("row"));
+                    let original = window.editor.view.state.document.clone();
+                    if paste {
+                        select(&mut window, 48., 55., Modifiers::NONE);
+                        select(&mut window, 270., 55., Modifiers::SHIFT);
+                        context(&mut window, 48., 55.);
+                        window.button("Копировать строки");
+                        no_edits(&window);
+                        context(&mut window, 270., 152.);
+                        window.button("Вставить");
+                    } else {
+                        context(&mut window, -20., 62.);
+                        window.button("Дублировать строку");
+                    }
+                    let steps = window.commit_with_history(None);
+                    let board = &item(&window, "east").layer;
+                    assert_eq!(board.children().len(), 6);
+                    assert_eq!(address(&window, "purple").0, if paste { 2 } else { 3 });
+                    let extra: Vec<_> = board
+                        .children()
+                        .iter()
+                        .filter(|child| original.layer(&child.id).is_none())
+                        .collect();
+                    assert_eq!(extra.len(), 2);
+                    let retired = extra
+                        .iter()
+                        .map(|child| child.id.clone())
+                        .collect::<std::collections::BTreeSet<_>>();
+                    for child in extra {
+                        let source = item(&window, &child.name);
+                        assert_eq!(
+                            child.item.cell.expect("copy").row,
+                            if paste { 3 } else { 2 }
+                        );
+                        assert_eq!(
+                            child.item.cell.expect("copy").column,
+                            source.layer.item.cell.expect("original").column
+                        );
+                        assert_ne!(child.id, source.layer.id);
+                    }
+                    undo(&mut window, &steps);
+                    let mut expected = json!(original);
+                    expected["retired"] = json!(retired);
+                    assert_eq!(json!(window.editor.view.state.document), expected);
+                }
+            }
+
+            /// На стыке колонок маркер и внутренняя часть зазора меняют размеры, а не охват ячейки.
+            #[test]
+            fn a_numbered_marker_and_the_gutter_resize_both_grid_tracks_in_pixels() {
+                for (start, end, rows) in [
+                    ((180., -20.), (218., -20.), false),
+                    ((180., 55.), (218., 55.), false),
+                    ((-20., 120.), (-20., 136.), true),
+                ] {
+                    let mut window = open(full_grid("row"));
+                    let original = window.editor.view.state.document.clone();
+                    select(&mut window, 60., 53., Modifiers::NONE);
+                    let from = point(&window, start.0, start.1);
+                    let to = point(&window, end.0, end.1);
+                    pointer(&mut window, from, true, Modifiers::NONE);
+                    window.draw(vec![egui::Event::PointerMoved(to)]);
+                    no_edits(&window);
+                    let card = item(&window, if rows { "purple" } else { "green" });
+                    let expected = window.editor.canvas.preview(scene(&window), card);
+                    assert_eq!(
+                        (expected.x, expected.y),
+                        if rows { (772., 164.) } else { (984., 32.) }
+                    );
+                    pointer(&mut window, to, false, Modifiers::NONE);
+                    let steps = window.commit_with_history(None);
+                    assert_eq!(address(&window, "red"), (1, 1, 1, 1));
+                    let Layout::Grid {
+                        columns,
+                        rows: heights,
+                        ..
+                    } = &item(&window, "east").layer.layout
+                    else {
+                        panic!("grid")
+                    };
+                    let (changed, unchanged, values) = if rows {
+                        (heights, columns, [116., 84.])
+                    } else {
+                        (columns, heights, [200., 124.])
+                    };
+                    assert_eq!(changed, &values.map(|value| Track::Pixels { value }));
+                    assert_eq!(unchanged, &[Track::Fraction { value: 1. }; 2]);
+                    undo(&mut window, &steps);
+                    assert_eq!(window.editor.view.state.document, original);
+                }
+            }
+
+            /// При сжатии трека до нуля адрес ребёнка остаётся прежним, сосед по-прежнему гибкий.
+            #[test]
+            fn an_outer_grid_marker_collapses_only_its_neighbor_and_can_restore_it() {
+                let mut window = open(full_grid("row"));
+                let first = point(&window, 12., -20.);
+                let end = point(&window, 224., -20.);
+                drag(&mut window, first, end, Modifiers::NONE);
+                window.commit();
+                let Layout::Grid { columns, .. } = &item(&window, "east").layer.layout else {
+                    panic!("grid")
+                };
+                assert_eq!(
+                    columns,
+                    &[Track::Pixels { value: 0. }, Track::Fraction { value: 1. }]
+                );
+                assert_eq!(address(&window, "red"), (1, 1, 1, 1));
+                assert_eq!(item(&window, "green").layer.bounds.x, 24.);
+                let end = point(&window, -60., -20.);
+                drag(&mut window, first, end, Modifiers::NONE);
+                window.commit();
+                assert_eq!(item(&window, "green").layer.bounds.x, 96.);
+            }
+
+            /// Именованная область может уменьшаться за внутреннюю часть левого края.
+            #[test]
+            fn pulling_an_empty_area_releases_the_old_slot_and_keeps_its_label() {
+                let mut window = open(grid_destination());
+                select(&mut window, 44., 165., Modifiers::NONE);
+                let from = point(&window, 18., 165.);
+                let to = point(&window, 170., 165.);
+                drag(&mut window, from, to, Modifiers::NONE);
+                window.commit();
+                let Layout::Grid { cells, columns, .. } = &item(&window, "east").layer.layout
+                else {
+                    panic!("grid")
+                };
+                assert_eq!(columns, &[Track::Fraction { value: 1. }; 3]);
+                assert_eq!(cells.len(), 6);
+                let named = cells
+                    .iter()
+                    .find(|c| c.area_name.as_deref() == Some("Footer"))
+                    .expect("area");
+                assert_eq!(
+                    (named.cell.row, named.cell.column, named.cell.column_span),
+                    (2, 2, 1)
+                );
+                assert_eq!(named.position, etch_core::layout::GridPosition::Manual);
+                assert!(
+                    cells
+                        .iter()
+                        .any(|c| c.cell.row == 2 && c.cell.column == 1 && c.flows())
+                );
+            }
+
+            /// Контекст головки доступен и по левой кнопке на троеточии.
+            #[test]
+            fn the_grid_header_menu_repeats_a_column_in_place_and_the_cell_menu_appends_it() {
+                for paste in [false, true] {
+                    let mut window = open(full_grid("row"));
+                    if paste {
+                        select(&mut window, 54., 50., Modifiers::NONE);
+                        select(&mut window, 54., 184., Modifiers::COMMAND);
+                        context(&mut window, 54., 184.);
+                        window.button("Копировать колонки");
+                        no_edits(&window);
+                        context(&mut window, 218., 184.);
+                        window.button("Вставить");
+                    } else {
+                        let menu = point(&window, 150., -16.);
+                        window.click(menu.x, menu.y);
+                        window.draw(vec![]);
+                        window.button("Дублировать колонку");
+                    }
+                    window.commit();
+                    let board = &item(&window, "east").layer;
+                    assert_eq!(board.children().len(), 6);
+                    assert_eq!(address(&window, "green").1, if paste { 2 } else { 3 });
+                    let copies: Vec<_> = board
+                        .children()
+                        .iter()
+                        .filter(|child| child.name != child.id)
+                        .collect();
+                    assert_eq!(copies.len(), 2);
+                    for copy in copies {
+                        assert_eq!(
+                            copy.item.cell.expect("copy").column,
+                            if paste { 3 } else { 2 }
+                        );
+                        assert!(matches!(copy.name.as_str(), "red" | "purple"));
+                    }
+                }
+            }
+
+            /// Вставка нескольких строк не должна присваивать двум ячейкам один идентификатор.
+            #[test]
+            fn copying_two_complete_rows_creates_each_card_once_and_undo_removes_the_entire_block()
+            {
+                let mut window = open(full_grid("row"));
+                let before = window.editor.view.state.document.clone();
+                select(&mut window, 54., 50., Modifiers::NONE);
+                select(&mut window, 218., 184., Modifiers::SHIFT);
+                context(&mut window, 54., 184.);
+                window.button("Копировать строки");
+                context(&mut window, 54., 50.);
+                window.button("Вставить");
+                let steps = window.commit_with_history(None);
+                let board = &item(&window, "east").layer;
+                assert_eq!(board.children().len(), 8);
+                let unique: std::collections::HashSet<_> = board
+                    .children()
+                    .iter()
+                    .map(|child| child.item.cell.expect("cell"))
+                    .collect();
+                assert_eq!(unique.len(), 8);
+                for child in board.children() {
+                    let source = address(&window, &child.name);
+                    let cell = child.item.cell.expect("cell");
+                    let offset = if before.layer(&child.id).is_none() {
+                        2
+                    } else {
+                        0
+                    };
+                    assert_eq!((cell.row, cell.column), (source.0 + offset, source.1));
+                }
+                undo(&mut window, &steps);
+                assert_eq!(window.editor.view.state.document.pages, before.pages);
+            }
+
+            /// После отмены или смены ревизии запоздалое отпускание не должно перезаписать документ.
+            #[test]
+            fn a_cancelled_or_outdated_cell_drag_never_commits_a_stale_grid() {
+                for remote in [false, true] {
+                    let mut window = open(grid_destination());
+                    select(&mut window, 46., 33., Modifiers::NONE);
+                    let from = point(&window, 116., 56.);
+                    let to = point(&window, 200., 56.);
+                    pointer(&mut window, from, true, Modifiers::NONE);
+                    window.draw(vec![egui::Event::PointerMoved(to)]);
+                    if remote {
+                        edit(
+                            &mut window,
+                            json!([{"op":"set","id":"east","fields":{"name":"Changed"}}]),
+                        );
+                    } else {
+                        window.press(Key::Escape);
+                    }
+                    pointer(&mut window, to, false, Modifiers::NONE);
+                    no_edits(&window);
+                    assert_eq!(address(&window, "red"), (1, 1, 1, 1));
+                    assert_eq!(address(&window, "green"), (1, 2, 1, 1));
+                    assert_eq!(item(&window, "green").bounds.x, 888.);
+                }
+            }
+
+            /// Заблокированные соседи и движения в пределах текущей ячейки не создают запись.
+            #[test]
+            fn moving_a_locked_neighbor_or_returning_a_cell_edge_to_its_track_writes_nothing() {
+                for locked in [false, true] {
+                    let mut window = grid_destination();
+                    if locked {
+                        edit(
+                            &mut window,
+                            json!([{"op":"set","id":"green","fields":{"locked":true}}]),
+                        );
+                    }
+                    let mut window = open(window);
+                    select(&mut window, 46., 33., Modifiers::NONE);
+                    let from = point(&window, 116., 56.);
+                    let to = point(&window, 200., 56.);
+                    pointer(&mut window, from, true, Modifiers::NONE);
+                    window.draw(vec![egui::Event::PointerMoved(to)]);
+                    pointer(
+                        &mut window,
+                        if locked { to } else { from },
+                        false,
+                        Modifiers::NONE,
+                    );
+                    no_edits(&window);
+                    assert_eq!(address(&window, "green"), (1, 2, 1, 1));
+                    assert_eq!(item(&window, "green").bounds.x, 888.);
+                }
+            }
+
+            /// Увеличение влево либо вверх не создаёт вторую ссылку на один и тот же слой.
+            #[test]
+            fn growing_into_an_earlier_cell_keeps_each_card_once_and_follows_the_grid_direction() {
+                for column in [false, true] {
+                    let mut window = open(full_grid(if column { "column" } else { "row" }));
+                    let (from, to) = if column {
+                        select(&mut window, 62., 171., Modifiers::NONE);
+                        (point(&window, 65., 128.), point(&window, 65., 52.))
+                    } else {
+                        select(&mut window, 242., 53., Modifiers::NONE);
+                        (point(&window, 186., 53.), point(&window, 58., 53.))
+                    };
+                    drag(&mut window, from, to, Modifiers::NONE);
+                    window.commit();
+                    let board = &item(&window, "east").layer;
+                    let Layout::Grid {
+                        columns,
+                        rows,
+                        cells,
+                        ..
+                    } = &board.layout
+                    else {
+                        panic!("grid")
+                    };
+                    assert_eq!(board.children().len(), 4);
+                    assert_eq!(cells.len(), 5);
+                    let empty = cells
+                        .iter()
+                        .find(|c| c.cell.row == 1 && c.cell.column == 1)
+                        .expect("merged");
+                    assert_eq!(empty.position, etch_core::layout::GridPosition::Manual);
+                    if column {
+                        assert_eq!((columns.len(), rows.len()), (2, 3));
+                        assert_eq!((empty.cell.row_span, empty.cell.column_span), (2, 1));
+                        assert_eq!(address(&window, "purple"), (1, 2, 1, 1));
+                        assert_eq!(address(&window, "green"), (2, 2, 1, 1));
+                        assert_eq!(address(&window, "gold"), (3, 1, 1, 1));
+                        assert_eq!(address(&window, "red"), (3, 2, 1, 1));
+                    } else {
+                        assert_eq!((columns.len(), rows.len()), (3, 2));
+                        assert_eq!((empty.cell.row_span, empty.cell.column_span), (1, 2));
+                        assert_eq!(address(&window, "green"), (2, 1, 1, 1));
+                        assert_eq!(address(&window, "purple"), (2, 2, 1, 1));
+                        assert_eq!(address(&window, "gold"), (1, 3, 1, 1));
+                        assert_eq!(address(&window, "red"), (2, 3, 1, 1));
+                    }
+                }
+            }
+
+            /// Добавление колонки расширяет пересекаемую область, но оставляет имя только у одной ячейки.
+            #[test]
+            fn inserting_between_two_columns_of_a_named_area_grows_it_and_moves_the_later_cards() {
+                for (x, label) in [
+                    (56., "Добавить колонку справа"),
+                    (164., "Добавить колонку слева"),
+                ] {
+                    let mut window = open(grid_destination());
+                    let before = window.editor.view.state.document.clone();
+                    context(&mut window, x, -20.);
+                    window.button(label);
+                    let steps = window.commit_with_history(None);
+                    let Layout::Grid { columns, cells, .. } = &item(&window, "east").layer.layout
+                    else {
+                        panic!("grid")
+                    };
+                    assert_eq!(columns, &[Track::Fraction { value: 1. }; 4]);
+                    assert_eq!(cells.len(), 6);
+                    let named = cells
+                        .iter()
+                        .find(|c| c.area_name.as_deref() == Some("Footer"))
+                        .expect("area");
+                    assert_eq!(
+                        (named.cell.row, named.cell.column, named.cell.column_span),
+                        (2, 1, 3)
+                    );
+                    assert!(
+                        cells
+                            .iter()
+                            .any(|c| c.cell.row == 1 && c.cell.column == 2 && c.flows())
+                    );
+                    assert_eq!(address(&window, "red"), (1, 1, 1, 1));
+                    assert_eq!(address(&window, "green"), (1, 3, 1, 1));
+                    assert_eq!(address(&window, "gold"), (2, 4, 1, 1));
+                    undo(&mut window, &steps);
+                    assert_eq!(window.editor.view.state.document, before);
+                }
+            }
+
+            /// Перенос влево разрезает объединение в точке вставки, исходное имя остаётся на первой части.
+            #[test]
+            fn moving_the_last_column_into_an_area_splits_its_address_without_repeating_the_name() {
+                let mut window = open(grid_destination());
+                let from = point(&window, 278., -20.);
+                let to = point(&window, 142., -20.);
+                drag(&mut window, from, to, Modifiers::NONE);
+                window.commit();
+                assert_eq!(address(&window, "red"), (1, 1, 1, 1));
+                assert_eq!(address(&window, "gold"), (2, 2, 1, 1));
+                assert_eq!(address(&window, "green"), (1, 3, 1, 1));
+                let Layout::Grid { cells, .. } = &item(&window, "east").layer.layout else {
+                    panic!("grid")
+                };
+                assert_eq!(cells.len(), 6);
+                let mut named = cells.iter().filter(|c| c.area_name.is_some());
+                let first = named.next().expect("area");
+                assert_eq!(first.area_name.as_deref(), Some("Footer"));
+                assert_eq!(
+                    (first.cell.row, first.cell.column, first.cell.column_span),
+                    (2, 1, 1)
+                );
+                assert_eq!(named.next(), None);
+            }
+
+            /// Пока выделена лишь угловая ячейка, вставка целых дорожек не создаёт изменений.
+            #[test]
+            fn copying_a_single_corner_from_a_two_by_two_grid_cannot_paste_a_whole_track() {
+                for label in ["Копировать строки", "Копировать колонки"]
+                {
+                    let mut window = open(full_grid("row"));
+                    select(&mut window, 52., 54., Modifiers::NONE);
+                    context(&mut window, 52., 54.);
+                    window.button(label);
+                    context(&mut window, 228., 185.);
+                    window.button("Вставить");
+                    no_edits(&window);
+                    assert_eq!(item(&window, "east").layer.children().len(), 4);
+                }
+            }
+
+            /// Дальняя свободная строка не пересекается с расширением первой.
+            #[test]
+            fn merging_across_the_top_row_leaves_a_distant_empty_row_available() {
+                let mut window = open(full_grid("row"));
+                context(&mut window, -20., 166.);
+                window.button("Добавить строку ниже");
+                window.commit();
+                select(&mut window, 53., 38., Modifiers::NONE);
+                let from = point(&window, 174., 42.);
+                let to = point(&window, 235., 42.);
+                drag(&mut window, from, to, Modifiers::NONE);
+                window.commit();
+                let Layout::Grid {
+                    cells,
+                    rows,
+                    columns,
+                    ..
+                } = &item(&window, "east").layer.layout
+                else {
+                    panic!("grid")
+                };
+                assert_eq!((columns.len(), rows.len(), cells.len()), (2, 3, 5));
+                assert_eq!(address(&window, "red"), (1, 1, 1, 2));
+                assert_eq!(address(&window, "green"), (2, 1, 1, 1));
+                assert_eq!(address(&window, "purple"), (2, 2, 1, 1));
+                assert_eq!(address(&window, "gold"), (3, 1, 1, 1));
+                assert!(
+                    cells
+                        .iter()
+                        .any(|c| c.cell.row == 3 && c.cell.column == 2 && c.flows())
+                );
+            }
+
+            /// Перенос или дублирование первой колонки не увлекает вторую половину пустой области.
+            #[test]
+            fn moving_or_duplicating_the_first_half_of_a_named_area_splits_after_the_source() {
+                for duplicate in [false, true] {
+                    let mut window = open(grid_destination());
+                    if duplicate {
+                        context(&mut window, 55., -20.);
+                        window.button("Дублировать колонку");
+                    } else {
+                        let from = point(&window, 55., -20.);
+                        let to = point(&window, 335., -20.);
+                        drag(&mut window, from, to, Modifiers::NONE);
+                    }
+                    window.commit();
+                    let board = &item(&window, "east").layer;
+                    let Layout::Grid { cells, columns, .. } = &board.layout else {
+                        panic!("grid")
+                    };
+                    assert_eq!(columns.len(), if duplicate { 4 } else { 3 });
+                    assert_eq!(cells.len(), columns.len() * 2);
+                    let mut named = cells.iter().filter(|c| c.area_name.is_some());
+                    let first = named.next().expect("area");
+                    assert_eq!(first.area_name.as_deref(), Some("Footer"));
+                    let target = if duplicate { 1 } else { 3 };
+                    assert_eq!(
+                        (first.cell.row, first.cell.column, first.cell.column_span),
+                        (2, target, 1)
+                    );
+                    assert_eq!(named.next(), None);
+                    assert_eq!(address(&window, "red"), (1, target, 1, 1));
+                    assert_eq!(address(&window, "green").1, if duplicate { 3 } else { 1 });
+                    assert_eq!(board.children().len(), if duplicate { 4 } else { 3 });
+                }
+            }
+
+            /// Уход и возврат разделителя не заменяют относительные размеры фиксированными.
+            #[test]
+            fn returning_the_marker_to_its_origin_keeps_both_fraction_tracks() {
+                let mut window = open(full_grid("row"));
+                let from = point(&window, 180., -20.);
+                let to = point(&window, 208., -20.);
+                pointer(&mut window, from, true, Modifiers::NONE);
+                window.draw(vec![egui::Event::PointerMoved(to)]);
+                let green = item(&window, "green");
+                assert_eq!(
+                    window.editor.canvas.preview(scene(&window), green).x,
+                    green.bounds.x + 28.
+                );
+                pointer(&mut window, from, false, Modifiers::NONE);
+                no_edits(&window);
+                let green = item(&window, "green");
+                assert_eq!(
+                    window.editor.canvas.preview(scene(&window), green),
+                    green.bounds
+                );
+            }
+
+            /// Дублирование второй половины не меняет исходный охват и не копирует имя области.
+            #[test]
+            fn duplicating_the_last_column_of_a_named_area_leaves_the_original_span_intact() {
+                let mut window = open(grid_destination());
+                context(&mut window, 162., -20.);
+                window.button("Дублировать колонку");
+                window.commit();
+                let Layout::Grid { columns, cells, .. } = &item(&window, "east").layer.layout
+                else {
+                    panic!("grid")
+                };
+                assert_eq!(columns.len(), 4);
+                assert_eq!(cells.len(), 7);
+                let at = |column| {
+                    cells
+                        .iter()
+                        .find(|c| c.cell.row == 2 && c.cell.column == column)
+                        .expect("cell")
+                };
+                assert_eq!(at(1).cell.column_span, 2);
+                assert_eq!(at(1).area_name.as_deref(), Some("Footer"));
+                assert_eq!(at(3).cell.column_span, 1);
+                assert_eq!(at(3).area_name, None);
+                assert_eq!(at(3).position, etch_core::layout::GridPosition::Manual);
+                assert_eq!(address(&window, "gold"), (2, 4, 1, 1));
+            }
+
+            /// Ctrl или Cmd отделяет порядок дорожек от содержимого.
+            #[test]
+            fn a_header_drag_moves_the_cards_unless_command_is_held() {
+                for keep in [false, true] {
+                    let mut window = full_grid("row");
+                    let mut layout = item(&window, "east").layer.layout.clone();
+                    let Layout::Grid { columns, .. } = &mut layout else {
+                        panic!("grid")
+                    };
+                    columns[0] = Track::Pixels { value: 112. };
+                    edit(
+                        &mut window,
+                        json!([{"op":"set","id":"east","fields":{"layout":layout}}]),
+                    );
+                    let mut window = open(window);
+                    let start = point(&window, 68., -20.);
+                    let end = point(&window, 321., -20.);
+                    let keys = if keep {
+                        Modifiers::COMMAND
+                    } else {
+                        Modifiers::NONE
+                    };
+                    drag(&mut window, start, end, keys);
+                    window.commit();
+                    let Layout::Grid { columns, .. } = &item(&window, "east").layer.layout else {
+                        panic!("grid")
+                    };
+                    assert_eq!(
+                        columns,
+                        &[Track::Fraction { value: 1. }, Track::Pixels { value: 112. }]
+                    );
+                    for id in ["red", "purple"] {
+                        assert_eq!(address(&window, id).1, if keep { 1 } else { 2 });
+                        assert_eq!(
+                            item(&window, id).layer.bounds.x,
+                            if keep { 12. } else { 236. }
+                        );
+                    }
+                    for id in ["green", "gold"] {
+                        assert_eq!(address(&window, id).1, if keep { 2 } else { 1 });
+                    }
+                }
+            }
         }
     }
 
@@ -8402,7 +13757,7 @@ mod tests {
             window.remote(&setup);
             let center = point(&window, "a", (0.5, 0.5));
             assert_eq!(cursor(&mut window, center), CursorIcon::Default);
-            drag(&mut window, center, center + vec2(20., 5.), Modifiers::ALT);
+            drag(&mut window, center, center + vec2(20., 5.), Modifiers::NONE);
             assert_eq!(
                 item(&window, "a").layer.bounds,
                 Bounds::new(112., 98., 2., 2.)
@@ -8526,6 +13881,429 @@ mod tests {
             no_write(&window);
         }
 
+        /// Карточка из примера Penpot с фиксированным значком и кнопкой на оставшуюся ширину.
+        fn responsive_card(selected: &str) -> Window {
+            let mut window = sample();
+            let ops: Vec<Operation> = serde_json::from_value(json!([
+                {"op":"set","id":"board","fields":{"width":360,"height":180,"layout":{"type":"flex",
+                    "settings":{"padding":{"left":24,"right":24,"top":24,"bottom":24},"gap":{"column":24,"row":24}}}}},
+                {"op":"delete","id":"a"},{"op":"delete","id":"b"},
+                {"op":"insert","parent":"board","layer":{"id":"stack","name":"Stack","kind":{"type":"board","children":[
+                    {"id":"green","name":"Green","kind":{"type":"rectangle"},"fill":"#227744","bounds":{"x":74,"y":12,"width":60,"height":24}}
+                ]},"bounds":{"x":128,"y":24,"width":208,"height":48},"fill":"#BED4EF","item":{"width":"fill"},
+                    "layout":{"type":"flex","settings":{"justify":"center","align":"center",
+                        "padding":{"left":12,"right":12,"top":8,"bottom":8},"gap":{"row":8,"column":8}}}}},
+                {"op":"insert","parent":"board","layer":{"id":"red","name":"Red","kind":{"type":"rectangle"},"fill":"#EA5555",
+                    "bounds":{"x":24,"y":24,"width":80,"height":48}}}
+            ])).expect("setup");
+            window.remote(&ops);
+            window.editor.canvas.select(selected, false);
+            window.draw(Vec::new());
+            window
+        }
+
+        /// При растягивании первого ребёнка соседняя кнопка и её подпись должны сдвинуться до подтверждения.
+        #[test]
+        fn resizing_a_flex_child_previews_its_fill_sibling_and_centered_grandchild_before_commit() {
+            let mut window = responsive_card("red");
+            let start = point(&window, "red", (1., 0.5));
+            let end = start + vec2(25., 0.);
+            let before = painted(&mut window, "green");
+            pointer(&mut window, start, true, Modifiers::NONE);
+            window.draw(vec![egui::Event::PointerMoved(end)]);
+            let preview = painted(&mut window, "green");
+            near(preview.center().x - before.center().x, 12.5);
+            no_write(&window);
+            pointer(&mut window, end, false, Modifiers::NONE);
+            window.commit();
+            assert_eq!(item(&window, "red").layer.bounds.width, 120.);
+            assert_eq!(item(&window, "stack").layer.bounds.width, 168.);
+            assert_eq!(painted(&mut window, "green"), preview);
+            no_write(&window);
+        }
+
+        /// Видимый промежуток и поля изменяются в координатах документа, без сдвига самой доски.
+        #[test]
+        fn flex_spacing_handles_preview_padding_and_gaps_with_shift_and_alt_at_fractional_zoom() {
+            for (keys, gap, left, right, top, width) in [
+                (Modifiers::NONE, false, 36., 24., 24., 196.),
+                (Modifiers::SHIFT, false, 36., 36., 24., 184.),
+                (Modifiers::ALT, false, 36., 36., 36., 184.),
+                (Modifiers::NONE, true, 24., 24., 24., 192.),
+            ] {
+                let mut window = responsive_card("board");
+                let before = item(&window, "board").bounds;
+                let start = if gap {
+                    point(&window, "board", (116. / 360., 48. / 180.))
+                } else {
+                    point(&window, "board", (12. / 360., 0.5))
+                };
+                assert_eq!(cursor(&mut window, start), CursorIcon::ResizeHorizontal);
+                let end = start + vec2(if gap { 10. } else { 7.5 }, 0.);
+                pointer(&mut window, start, true, keys);
+                window.draw(vec![
+                    egui::Event::ModifiersChanged(keys),
+                    egui::Event::PointerMoved(end),
+                ]);
+                let preview = painted(&mut window, "green");
+                no_write(&window);
+                pointer(&mut window, end, false, keys);
+                window.commit();
+                let board = item(&window, "board");
+                assert_eq!(board.bounds, before);
+                let settings = board.layer.layout.settings().expect("flex");
+                let pad = settings.padding;
+                assert_eq!(
+                    (pad.left, pad.right, pad.top, pad.bottom),
+                    (left, right, top, top)
+                );
+                assert_eq!(
+                    (settings.gap.column, settings.gap.row),
+                    (if gap { 40. } else { 24. }, 24.)
+                );
+                assert_eq!(item(&window, "stack").layer.bounds.width, width);
+                assert_eq!(painted(&mut window, "green"), preview);
+                no_write(&window);
+            }
+        }
+
+        /// Увеличение кнопки Fill фиксирует ширину и перецентрирует вложенный значок без отставания.
+        #[test]
+        fn resizing_a_fill_button_previews_its_new_fixed_width_and_retains_the_other_axis() {
+            let mut window = responsive_card("stack");
+            let before = painted(&mut window, "green");
+            let start = point(&window, "stack", (1., 0.5));
+            let end = start + vec2(25., 0.);
+            pointer(&mut window, start, true, Modifiers::NONE);
+            window.draw(vec![egui::Event::PointerMoved(end)]);
+            let preview = painted(&mut window, "green");
+            near(preview.center().x - before.center().x, 12.5);
+            no_write(&window);
+            pointer(&mut window, end, false, Modifiers::NONE);
+            window.commit();
+            let button = &item(&window, "stack").layer;
+            assert_eq!(button.bounds, Bounds::new(128., 24., 248., 48.));
+            assert_eq!(button.item.width, etch_core::layout::Sizing::Fixed);
+            assert_eq!(painted(&mut window, "green"), preview);
+            no_write(&window);
+        }
+
+        /// У кнопки по содержимому правое и нижнее поля увеличиваются наружу.
+        #[test]
+        fn flex_spacing_handles_expand_the_hug_button_via_its_right_and_bottom_padding() {
+            let mut window = responsive_card("stack");
+            window.remote(&serde_json::from_value::<Vec<Operation>>(json!([
+                {"op":"set","id":"stack","fields":{"item":{"width":"hug","height":"hug"},
+                    "layout":{"type":"flex","settings":{"padding":{"left":24,"right":24,"top":24,"bottom":24}}}}}
+            ])).expect("hug"));
+            assert_eq!(
+                item(&window, "stack").layer.bounds,
+                Bounds::new(128., 24., 108., 72.)
+            );
+            let original = painted(&mut window, "green");
+            let right = point(&window, "stack", (96. / 108., 0.5));
+            drag(&mut window, right, right + vec2(7.5, 0.), Modifiers::NONE);
+            let bottom = point(&window, "stack", (0.5, 60. / 72.));
+            drag(&mut window, bottom, bottom + vec2(0., 7.5), Modifiers::NONE);
+            let button = &item(&window, "stack").layer;
+            assert_eq!(button.bounds, Bounds::new(128., 24., 120., 84.));
+            let pad = button.layout.settings().expect("flex").padding;
+            assert_eq!(
+                (pad.left, pad.right, pad.top, pad.bottom),
+                (24., 36., 24., 36.)
+            );
+            assert_eq!(painted(&mut window, "green"), original);
+            no_write(&window);
+        }
+
+        /// Высота Fill меняется по нижней границе, курсор вне тонкой ручки сохраняет обычный перенос.
+        #[test]
+        fn flex_spacing_handles_leave_other_points_free_and_preview_a_vertical_fill_resize() {
+            let mut window = responsive_card("board");
+            let field = point(&window, "board", (12. / 360., 0.25));
+            assert_eq!(cursor(&mut window, field), CursorIcon::Default);
+            window.remote(
+                &serde_json::from_value::<Vec<Operation>>(json!([
+                    {"op":"set","id":"stack","fields":{"item":{"width":"fill","height":"fill"}}}
+                ]))
+                .expect("fill"),
+            );
+            window.editor.canvas.select("stack", false);
+            window.draw(vec![]);
+            let before = painted(&mut window, "green");
+            let start = point(&window, "stack", (0.5, 1.));
+            let end = start - vec2(0., 20.);
+            pointer(&mut window, start, true, Modifiers::NONE);
+            window.draw(vec![egui::Event::PointerMoved(end)]);
+            let preview = painted(&mut window, "green");
+            near(preview.center().y - before.center().y, -10.);
+            no_write(&window);
+            pointer(&mut window, end, false, Modifiers::NONE);
+            window.commit();
+            let button = &item(&window, "stack").layer;
+            assert_eq!(button.bounds, Bounds::new(128., 24., 208., 100.));
+            assert_eq!(button.item.width, etch_core::layout::Sizing::Fill);
+            assert_eq!(button.item.height, etch_core::layout::Sizing::Fixed);
+            assert_eq!(painted(&mut window, "green"), preview);
+            no_write(&window);
+        }
+
+        /// Изменение рамки или поля должно переносить строки соседней подписи уже во время жеста.
+        #[test]
+        fn the_flex_caption_wraps_before_release_during_resize_and_spacing_edits() {
+            for target in ["board", "red", "gap"] {
+                let mut window = responsive_card(if target == "red" { "red" } else { "board" });
+                let setup=serde_json::from_value::<Vec<Operation>>(json!([
+                    {"op":"delete","id":"green"},
+                    {"op":"set","id":"stack","fields":{"item":{"width":"fill","height":"hug"}}},
+                    {"op":"insert","parent":"stack","layer":{"id":"caption","name":"Caption",
+                        "kind":{"type":"text","text":"Оформить заказ с доставкой завтра","size":16,
+                            "line_height":1.25,"options":{"growth":"auto_height"}},
+                        "fill":"#137346","bounds":{"x":12,"y":8,"width":184,"height":40},"item":{"width":"fill"}}}
+                ])).expect("caption");
+                window.remote(&setup);
+                let before = painted(&mut window, "caption");
+                let (start, dx) = match target {
+                    "board" => (point(&window, "board", (1., 0.5)), -60.),
+                    "red" => (point(&window, "red", (1., 0.5)), 60.),
+                    _ => (
+                        point(
+                            &window,
+                            "board",
+                            (
+                                116. / 360.,
+                                item(&window, "stack").bounds.height.max(48.) / 360. + 24. / 180.,
+                            ),
+                        ),
+                        60.,
+                    ),
+                };
+                let end = start + vec2(dx, 0.);
+                pointer(&mut window, start, true, Modifiers::NONE);
+                window.draw(vec![egui::Event::PointerMoved(end)]);
+                let preview = painted(&mut window, "caption");
+                no_write(&window);
+                pointer(&mut window, end, false, Modifiers::NONE);
+                window.commit();
+                let after = painted(&mut window, "caption");
+                assert!(
+                    after.height() > before.height() + 10.,
+                    "{target} before {before:?} after {after:?}"
+                );
+                assert_eq!(preview, after, "{target}");
+                no_write(&window);
+            }
+        }
+
+        /// Указатель над полем показывает ручку и числовую плашку постоянного экранного размера.
+        #[test]
+        fn flex_spacing_handles_show_penpot_dimensions_and_a_live_value_only_on_an_unrotated_flex_board()
+         {
+            let mut window = responsive_card("board");
+            let start = point(&window, "board", (12. / 360., 0.5));
+            let ink = egui::Color32::from_rgb(255, 111, 224);
+            let visible = |window: &mut Window, pos, expected: &str| {
+                let frame = super::inspect_frame(window, vec![egui::Event::PointerMoved(pos)]);
+                let rects: Vec<_> = frame
+                    .shapes
+                    .iter()
+                    .filter_map(|entry| match &entry.shape {
+                        egui::Shape::Rect(r) if r.fill == ink => Some(r.rect),
+                        _ => None,
+                    })
+                    .collect();
+                if expected.is_empty() {
+                    assert_eq!(rects, Vec::<egui::Rect>::new());
+                    return;
+                }
+                assert!(rects.iter().any(|r| r.size() == vec2(2., 30.)), "{rects:?}");
+                assert!(
+                    rects
+                        .iter()
+                        .any(|r| r.min == pos - vec2(0., 40.) && r.size() == vec2(40., 20.)),
+                    "{rects:?}"
+                );
+                assert!(
+                    frame
+                        .shapes
+                        .iter()
+                        .any(|entry| matches!(&entry.shape,egui::Shape::Text(t)
+                    if t.galley.text()==expected && t.pos.x>=pos.x && t.pos.y<pos.y))
+                );
+            };
+            visible(&mut window, start, "24");
+            pointer(&mut window, start, true, Modifiers::NONE);
+            let end = start + vec2(7.5, 0.);
+            visible(&mut window, end, "36");
+            window.press(Key::Escape);
+            pointer(&mut window, end, false, Modifiers::NONE);
+            for fields in [
+                json!({"transform":{"rotation":20}}),
+                json!({"transform":{},"layout":{"type":"grid","columns":[{"type":"fraction","value":1}],"settings":{"padding":{"left":24}}}}),
+            ] {
+                window.remote(&[serde_json::from_value(
+                    json!({"op":"set","id":"board","fields":fields}),
+                )
+                .expect("fixture")]);
+                let hover = point(&window, "board", (12. / 360., 0.5));
+                visible(&mut window, hover, "");
+            }
+            no_write(&window);
+        }
+
+        /// Внешний отступ выбирается всей полосой, а знак внутреннего поля зависит от стороны.
+        #[test]
+        fn flex_spacing_handles_distinguish_margins_and_mirrored_trailing_padding() {
+            let mut window = responsive_card("red");
+            window.remote(&serde_json::from_value::<Vec<Operation>>(json!([
+                {"op":"set","id":"red","fields":{"item":{"margin":{"left":20,"right":8},"z_index":12}}}
+            ])).expect("margin"));
+            let start = point(&window, "red", (-12. / 80., 0.25));
+            assert_eq!(cursor(&mut window, start), CursorIcon::ResizeHorizontal);
+            drag(&mut window, start, start + vec2(5., 0.), Modifiers::SHIFT);
+            let icon = &item(&window, "red").layer;
+            assert_eq!((icon.item.margin.left, icon.item.margin.right), (28., 28.));
+            assert_eq!(icon.item.z_index, Some(12));
+            assert_eq!(icon.bounds.x, 52.);
+            assert_eq!(item(&window, "stack").layer.bounds.width, 152.);
+            window.remote(
+                &serde_json::from_value::<Vec<Operation>>(json!([
+                    {"op":"set","id":"board","fields":{"transform":{"flip_x":true}}}
+                ]))
+                .expect("mirror"),
+            );
+            window.editor.canvas.select("board", false);
+            window.draw(vec![]);
+            let start = point(&window, "board", (348. / 360., 0.5));
+            drag(&mut window, start, start + vec2(5., 0.), Modifiers::NONE);
+            let pad = item(&window, "board")
+                .layer
+                .layout
+                .settings()
+                .expect("flex")
+                .padding;
+            assert_eq!((pad.left, pad.right), (24., 32.));
+            let start = point(&window, "board", (0.5, 168. / 180.));
+            assert_eq!(cursor(&mut window, start), CursorIcon::ResizeVertical);
+            drag(&mut window, start, start + vec2(0., -5.), Modifiers::SHIFT);
+            let pad = item(&window, "board")
+                .layer
+                .layout
+                .settings()
+                .expect("flex")
+                .padding;
+            assert_eq!((pad.top, pad.bottom), (32., 32.));
+            no_write(&window);
+        }
+
+        /// Перенос строки и вертикальное направление меняют промежуток по Y.
+        #[test]
+        fn flex_spacing_handles_follow_columns_and_wrapped_lines_without_counting_hidden_or_absolute_layers()
+         {
+            for (direction, wrap, width) in [("column", false, 360.), ("row", true, 180.)] {
+                let mut window = responsive_card("board");
+                window.remote(&serde_json::from_value::<Vec<Operation>>(json!([
+                    {"op":"set","id":"board","fields":{"width":width,"height":200,"layout":{"type":"flex",
+                        "direction":direction,"wrap":wrap,"settings":{"gap":{"column":12,"row":20},"lines":"start"}}}},
+                    {"op":"set","id":"stack","fields":{"width":120,"item":{"width":"fixed"}}},
+                    {"op":"insert","parent":"board","layer":{"id":"absolute","name":"Absolute","kind":{"type":"rectangle"},
+                        "bounds":{"x":28,"y":44,"width":72,"height":48},"fill":"#881155","item":{"absolute":true}}},
+                    {"op":"insert","parent":"board","layer":{"id":"hidden","name":"Hidden","kind":{"type":"rectangle"},
+                        "bounds":{"x":38,"y":0,"width":72,"height":48},"fill":"#881155","hidden":true}}
+                ])).expect("vertical layout"));
+                let start = point(
+                    &window,
+                    "board",
+                    (if wrap { 0.5 } else { 60. / width }, 58. / 200.),
+                );
+                assert_eq!(
+                    cursor(&mut window, start),
+                    CursorIcon::ResizeVertical,
+                    "{direction}"
+                );
+                drag(&mut window, start, start + vec2(0., 7.5), Modifiers::ALT);
+                let gap = item(&window, "board")
+                    .layer
+                    .layout
+                    .settings()
+                    .expect("flex")
+                    .gap;
+                assert_eq!((gap.column, gap.row), (12., 32.));
+                assert_eq!(item(&window, "stack").layer.bounds.y, 80.);
+                no_write(&window);
+            }
+        }
+
+        /// Отмена, возврат к началу и смена ревизии убирают временную раскладку без записи.
+        #[test]
+        fn flex_spacing_handles_cancel_on_escape_no_change_or_remote_revision() {
+            for action in ["escape", "reset", "revision"] {
+                let mut window = responsive_card("board");
+                let before = painted(&mut window, "green");
+                let start = point(&window, "board", (12. / 360., 0.5));
+                let mut end = start + vec2(10., 0.);
+                pointer(&mut window, start, true, Modifiers::NONE);
+                window.draw(vec![egui::Event::PointerMoved(end)]);
+                near(
+                    painted(&mut window, "green").center().x - before.center().x,
+                    5.,
+                );
+                match action {
+                    "escape" => window.press(Key::Escape),
+                    "revision" => window.remote(
+                        &serde_json::from_value::<Vec<Operation>>(json!([
+                            {"op":"set","id":"red","fields":{"name":"Changed"}}
+                        ]))
+                        .expect("remote change"),
+                    ),
+                    _ => end = start,
+                }
+                pointer(&mut window, end, false, Modifiers::NONE);
+                no_write(&window);
+                assert_eq!(painted(&mut window, "green"), before);
+                assert_eq!(window.editor.canvas.selection, ["board"]);
+            }
+        }
+
+        /// Изменение пары полей сохраняет резервное значение каждой нетронутой привязки.
+        #[test]
+        fn flex_spacing_handles_keep_untouched_token_fallbacks_and_release_only_edited_sides() {
+            use etch_core::tokens::Slot;
+            let mut window = responsive_card("board");
+            window.remote(&serde_json::from_value::<Vec<Operation>>(json!([
+                {"op":"set_tokens","library":{"sets":[{"name":"Base","tokens":{
+                    "Акцент":{"type":"color","value":"#122233"},"Плакат":{"type":"color","value":"#778899"},
+                    "space":{"type":"number","value":24}
+                }}],"themes":[{"name":"Day","sets":["Base"]}],"active":"Day"}},
+                {"op":"set","id":"board","fields":{"layout":{"type":"flex","settings":{
+                    "gap":{"column":7},"padding":{"left":9,"right":11,"top":6,"bottom":8}}},
+                    "bindings":{"column_gap":"space","padding_left":"space","padding_right":"space","padding_top":"space"}}}
+            ])).expect("bindings"));
+            let start = point(&window, "board", (12. / 360., 0.5));
+            drag(&mut window, start, start + vec2(7.5, 0.), Modifiers::SHIFT);
+            let board = window
+                .editor
+                .view
+                .state
+                .document
+                .layer("board")
+                .expect("saved board");
+            let settings = board.layout.settings().expect("settings");
+            assert_eq!((settings.padding.left, settings.padding.right), (36., 36.));
+            assert_eq!((settings.padding.top, settings.gap.column), (6., 7.));
+            assert_eq!(board.bindings[&Slot::ColumnGap].name(), "space");
+            assert_eq!(board.bindings[&Slot::PaddingTop].name(), "space");
+            assert!(!board.bindings.contains_key(&Slot::PaddingLeft));
+            assert!(!board.bindings.contains_key(&Slot::PaddingRight));
+            let projected = item(&window, "board")
+                .layer
+                .layout
+                .settings()
+                .expect("layout");
+            assert_eq!((projected.padding.top, projected.gap.column), (24., 24.));
+            no_write(&window);
+        }
+
         #[test]
         fn a_flex_board_previews_both_the_managed_center_and_the_absolute_anchor() {
             let mut window = sample();
@@ -8622,8 +14400,14 @@ mod tests {
 
         fn snapped_position(window: &mut Window, modifiers: Modifiers) -> (f32, f32) {
             let start = point(window, "a", (0.5, 0.5));
+            let original = item(window, "a").bounds;
             drag(window, start, start + vec2(22.625, 2.), modifiers);
-            let bounds = item(window, "a").bounds;
+            let selected = &window.editor.canvas.selection[0];
+            assert_eq!(selected != "a", modifiers.alt);
+            if modifiers.alt {
+                assert_eq!(item(window, "a").bounds, original);
+            }
+            let bounds = item(window, selected).bounds;
             (bounds.x, bounds.y)
         }
 
@@ -8689,8 +14473,8 @@ mod tests {
             }
             let mut window = board_grids(&grids);
             let (x, y) = snapped_position(&mut window, Modifiers::ALT);
-            near(x, 116.2);
-            near(y, 93.2);
+            near(x, 116.75);
+            near(y, 90.75);
             let mut window = snapping_guides();
             window.chord(Key::Backslash, Modifiers::COMMAND);
             window.chord(Key::Quote, Modifiers::COMMAND | Modifiers::SHIFT);
@@ -8924,8 +14708,8 @@ mod tests {
             near(y, 93.2);
             let mut window = snapping_guides();
             let (x, y) = snapped_position(&mut window, Modifiers::ALT);
-            near(x, 116.2);
-            near(y, 93.2);
+            near(x, 116.75);
+            near(y, 90.75);
         }
 
         #[test]
@@ -9081,11 +14865,8 @@ mod tests {
         fn snapping_controls_fit_the_inspector_at_the_minimum_window_size() {
             let mut window = sample();
             window.press(Key::Escape);
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(940., 640.))),
-                ..egui::RawInput::default()
-            };
-            let output = window.ctx.run_ui(input, |ui| window.editor.workspace(ui));
+            window.size = vec2(940., 640.);
+            let output = super::inspect_frame(&mut window, Vec::new());
             let nodes = output
                 .platform_output
                 .accesskit_update
@@ -9133,6 +14914,478 @@ mod tests {
             window.commit();
             near(item(&window, "a").bounds.x, 116.);
             near(item(&window, "a").bounds.y, 90.75);
+        }
+
+        /// У двух фотографий разные смещения. Левый край меняет рамку, сохраняя обе позиции.
+        #[test]
+        fn command_drag_on_a_round_avatar_preserves_the_two_independent_picture_windows() {
+            let mut window = super::image_window();
+            window.remote(&[serde_json::from_value(
+                json!({"op":"insert","parent":"board","layer":{
+                    "id":"avatar","name":"Avatar","bounds":{"x":42,"y":44,"width":72,"height":96},
+                    "kind":{"type":"ellipse"},"fill":"#FFFFFF","fill_opacity":0.35,
+                    "fill_image":{"asset":"original","fit":"cover"},
+                    "additional_fills":[{"color":"#000000","image":{"asset":"original","fit":{
+                        "window":{"bounds":{"x":-0.333_333_34,"y":0,"width":1.333_333_4,"height":1}}
+                    }}}]
+                }}),
+            )
+            .expect("avatar")]);
+            window.editor.canvas.select("avatar", false);
+            window.editor.zoom = Some(crate::Zoom::Exact(1.));
+            window.draw(vec![]);
+            let original = window.editor.view.state.document.clone();
+            let start = point(&window, "avatar", (0., 0.5));
+            let end = start + vec2(12., 0.);
+            pointer(&mut window, start, true, Modifiers::COMMAND);
+            window.draw(vec![egui::Event::PointerMoved(end)]);
+            no_write(&window);
+            pointer(&mut window, end, false, Modifiers::COMMAND);
+            let undo = window.commit_with_history(None);
+            let avatar = item(&window, "avatar");
+            near(avatar.bounds.width, 60.);
+            {
+                let mut images = avatar.layer.fill_images();
+                for (shift, width, keep) in [(-0.2, 1.2, true), (-0.6, 1.6, false)] {
+                    let (_, fit) = images.next().expect("photo");
+                    let unit = Bounds::new(0., 0., 1., 1.);
+                    let dest = if keep {
+                        fit.destination(unit)
+                    } else {
+                        window.editor.view.state.document.images["original"].frame(unit, fit)
+                    };
+                    near(dest.x, shift);
+                    near(dest.width, width);
+                    near(dest.y, 0.);
+                    near(dest.height, 1.);
+                    assert_eq!(
+                        matches!(
+                            fit,
+                            etch_core::media::Fit::Window {
+                                keep_aspect_ratio: true,
+                                ..
+                            }
+                        ),
+                        keep
+                    );
+                }
+                assert!(images.next().is_none());
+            }
+            let revision = window.editor.view.state.revision;
+            window.chord(egui::Key::Z, Modifiers::COMMAND);
+            window.commit_with_history(Some((revision, &undo)));
+            assert_eq!(window.editor.view.state.document, original);
+        }
+
+        /// Сдвиг левого края должен менять окно, сохраняя исходные экранные координаты картинки.
+        #[test]
+        fn command_drag_on_an_image_crops_then_reveals_the_same_pixels() {
+            let mut window = super::image_window();
+            window.editor.zoom = Some(crate::Zoom::Exact(1.));
+            window.draw(vec![]);
+            let frame = |window: &Window| {
+                let photo = item(window, "photo");
+                window.editor.view.state.document.images["original"]
+                    .frame(photo.bounds, super::image_fit(window))
+            };
+            let original = frame(&window);
+            let start = point(&window, "photo", (0., 0.5));
+            let end = start + vec2(24., 0.);
+            drag(&mut window, start, end, Modifiers::COMMAND);
+            near(item(&window, "photo").bounds.width, 156.);
+            let cropped = frame(&window);
+            near(cropped.x, original.x);
+            near(cropped.width, original.width);
+            near(cropped.height, original.height);
+            drag(&mut window, end, start, Modifiers::COMMAND);
+            near(item(&window, "photo").bounds.width, 180.);
+            near(frame(&window).x, original.x);
+            near(frame(&window).width, original.width);
+            assert_eq!(window.editor.canvas.selection, ["photo"]);
+        }
+
+        mod color_picker {
+            use super::{
+                Bounds, Key, Modifiers, Operation, Window, item, no_write, point, pointer,
+            };
+            use eframe::egui::Event;
+            use etch_core::{
+                document::{Kind, Layer},
+                media::Fit,
+                protocol::Actor,
+            };
+            use serde_json::json;
+            use std::{
+                sync::Arc,
+                time::{Duration, Instant},
+            };
+
+            fn swatches() -> Window {
+                let mut window = Window::new();
+                window.editor.go_to("sample");
+                let mut setup:Vec<Operation>=serde_json::from_value(json!([
+                    {"op":"delete","id":"b"},
+                    {"op":"set","id":"a","fields":{"fill_opacity":0.3,"additional_fills":[{"color":"#121212"}]}},
+                    {"op":"insert","parent":"board","layer":{
+                        "id":"ticker","name":"Ticker","fill":"#000000",
+                        "kind":{"type":"text","text":"Ticker","size":14,
+                            "ranges":[{"start":3,"end":6,"style":{"fill":"#6543EE","weight":700}}]},
+                        "bounds":{"x":80,"y":38,"width":72,"height":24}
+                    }}
+                ])).expect("targets");
+                setup.push(Operation::AddImage {
+                    id: "swatch".into(),
+                    image: super::super::sample_photo(),
+                });
+                setup.push(Operation::Insert {
+                    parent: "board".into(),
+                    index: None,
+                    layer: Arc::new(Layer::new(
+                        "photo",
+                        "Swatch",
+                        Kind::Image {
+                            asset: "swatch".into(),
+                            fit: Fit::Cover,
+                        },
+                        Bounds::new(388., 94., 184., 108.),
+                        "#FFFFFF",
+                    )),
+                });
+                window.remote(&setup);
+                window.editor.canvas.select("a", false);
+                window.editor.zoom = Some(crate::Zoom::Exact(1.));
+                window.draw(Vec::new());
+                window
+            }
+
+            fn wait_for(window: &mut Window, desired: impl Fn(&Window) -> bool) {
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while !desired(window) {
+                    assert!(
+                        window.editor.error.is_none() && Instant::now() < deadline,
+                        "missing color picker result {:?}",
+                        window.editor.error
+                    );
+                    window.draw(vec![]);
+                }
+            }
+
+            #[test]
+            fn a_color_sample_distinguishes_the_blank_board_from_the_background_of_its_page() {
+                let mut window = swatches();
+                window.editor.zoom = Some(crate::Zoom::Exact(0.65));
+                window.draw(vec![]);
+                for (location, expected) in [((0.82, 0.82), "#FFFFFF"), ((-0.06, 0.6), "#E8E9EA")] {
+                    let pos = point(&window, "board", location);
+                    assert!(window.editor.viewport.expect("canvas").contains(pos));
+                    window.press(Key::I);
+                    window.click(pos.x, pos.y);
+                    wait_for(&mut window, |w| w.editor.pending.is_some());
+                    window.commit();
+                    assert_eq!(item(&window, "a").layer.fill, expected);
+                    assert_eq!(window.editor.canvas.selection, ["a"]);
+                }
+            }
+
+            #[test]
+            fn i_uses_the_photo_pixel_at_press_and_undo_restores_the_original_paints() {
+                let mut window = swatches();
+                let red = point(&window, "photo", (0.25, 0.25));
+                let blue = point(&window, "photo", (0.75, 0.25));
+                let before = Arc::clone(&window.editor.view.state);
+                window.draw(vec![Event::PointerMoved(red)]);
+                window.press(Key::I);
+                wait_for(&mut window, |w| w.controls.contains_key("Выбор цвета"));
+                no_write(&window);
+                pointer(&mut window, red, true, Modifiers::NONE);
+                window.draw(vec![Event::PointerMoved(blue)]);
+                pointer(&mut window, blue, false, Modifiers::NONE);
+                wait_for(&mut window, |w| w.editor.pending.is_some());
+                let undo = window.commit_with_history(None);
+                let changed = Arc::clone(&window.editor.view.state);
+                assert_eq!(window.editor.canvas.selection, ["a"]);
+                let target = &item(&window, "a").layer;
+                assert_eq!(target.fill, "#FE2108");
+                assert_eq!(target.fill_opacity.to_bits(), 1_f32.to_bits());
+                assert_eq!(
+                    target.additional_fills,
+                    before.document.layer("a").expect("old").additional_fills
+                );
+                assert_eq!(
+                    changed.document.layer("photo"),
+                    before.document.layer("photo")
+                );
+                window.chord(Key::Z, Modifiers::COMMAND);
+                let redo = window.commit_with_history(Some((changed.revision, &undo)));
+                assert_eq!(window.editor.view.state.document, before.document);
+                let revision = window.editor.view.state.revision;
+                window.chord(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+                window.commit_with_history(Some((revision, &redo)));
+                assert_eq!(window.editor.view.state.document, changed.document);
+            }
+
+            #[test]
+            fn picking_on_a_translucent_photo_uses_the_white_board_below_and_preserves_text_weight()
+            {
+                let mut window = swatches();
+                window.editor.canvas.select("ticker", true);
+                window.editor.zoom = Some(crate::Zoom::Exact(0.75));
+                window.draw(vec![]);
+                let old = Arc::clone(&window.editor.view.state);
+                let point = point(&window, "photo", (0.75, 0.75));
+                window.press(Key::I);
+                pointer(&mut window, point, true, Modifiers::SHIFT);
+                pointer(&mut window, point, false, Modifiers::SHIFT);
+                wait_for(&mut window, |w| w.editor.pending.is_some());
+                let undo = window.commit_with_history(None);
+                assert_eq!(window.editor.canvas.selection, ["a", "ticker"]);
+                assert_eq!(item(&window, "a").layer.fill, "#82CAB2");
+                let title = &item(&window, "ticker").layer;
+                assert_eq!(title.fill, "#82CAB2");
+                let Kind::Text { text, ranges, .. } = &title.kind else {
+                    panic!("title")
+                };
+                assert_eq!(text, "Ticker");
+                assert_eq!(ranges.len(), 1);
+                assert_eq!(ranges[0].style.weight, Some(700));
+                assert!(ranges[0].style.fill.is_none());
+                let revision = window.editor.view.state.revision;
+                window.chord(Key::Z, Modifiers::COMMAND);
+                window.commit_with_history(Some((revision, &undo)));
+                assert_eq!(window.editor.view.state.document, old.document);
+            }
+
+            #[test]
+            fn a_color_sample_can_replace_a_photo_and_undo_restores_the_same_image() {
+                let mut window = swatches();
+                window.editor.canvas.select("photo", false);
+                let old = Arc::clone(&window.editor.view.state);
+                let blue = point(&window, "photo", (0.75, 0.25));
+                window.press(Key::I);
+                window.click(blue.x, blue.y);
+                wait_for(&mut window, |w| w.editor.pending.is_some());
+                let undo = window.commit_with_history(None);
+                let layer = &item(&window, "photo").layer;
+                assert!(matches!(layer.kind, Kind::Rectangle));
+                assert_eq!(layer.fill, "#126EDF");
+                assert_eq!(
+                    window.editor.view.state.document.images,
+                    old.document.images
+                );
+                let revision = window.editor.view.state.revision;
+                window.chord(Key::Z, Modifiers::COMMAND);
+                window.commit_with_history(Some((revision, &undo)));
+                assert_eq!(window.editor.view.state.document, old.document);
+            }
+
+            #[test]
+            fn a_color_sample_without_a_selection_does_not_change_the_page_or_pick_a_layer() {
+                let mut window = swatches();
+                window.editor.canvas.selection.clear();
+                window.draw(vec![]);
+                let red = point(&window, "photo", (0.25, 0.25));
+                window.press(Key::I);
+                wait_for(&mut window, |w| w.controls.contains_key("Выбор цвета"));
+                window.click(red.x, red.y);
+                window.draw(vec![]);
+                assert!(!window.controls.contains_key("Выбор цвета"));
+                assert_eq!(window.editor.canvas.selection, [] as [String; 0]);
+                no_write(&window);
+            }
+
+            #[test]
+            fn a_new_document_revision_dismisses_the_loupe_before_a_click_can_apply_the_old_color()
+            {
+                let mut window = swatches();
+                let red = point(&window, "photo", (0.25, 0.25));
+                window.press(Key::I);
+                wait_for(&mut window, |w| w.controls.contains_key("Выбор цвета"));
+                let change = serde_json::from_value(
+                    json!({"op":"set","id":"a","fields":{"fill":"#7A5989"}}),
+                )
+                .expect("other editor");
+                window.remote(&[change]);
+                window.draw(vec![]);
+                assert!(!window.controls.contains_key("Выбор цвета"));
+                window.click(red.x, red.y);
+                assert_eq!(window.editor.canvas.selection, ["photo"]);
+                assert_eq!(item(&window, "a").layer.fill, "#7A5989");
+                no_write(&window);
+            }
+
+            #[test]
+            fn escape_from_the_picker_keeps_the_selection_and_viewers_cannot_apply_a_sample() {
+                let mut window = swatches();
+                let red = point(&window, "photo", (0.25, 0.25));
+                window.press(Key::I);
+                window.press(Key::Escape);
+                assert_eq!(window.editor.canvas.selection, ["a"]);
+                window.click(red.x, red.y);
+                assert_eq!(window.editor.canvas.selection, ["photo"]);
+                window.editor.canvas.select("a", false);
+                window
+                    .updates
+                    .send(super::super::Event::Access(Actor::Viewer.into()))
+                    .expect("view only");
+                window.draw(vec![]);
+                window.press(Key::I);
+                window.click(red.x, red.y);
+                assert_eq!(window.editor.canvas.selection, ["photo"]);
+                no_write(&window);
+            }
+        }
+
+        mod proportional_scale {
+            use super::{
+                Bounds, Key, Modifiers, Operation, Window, drag, item, json, no_write, point,
+                pointer, vec2,
+            };
+            use etch_core::document::{Kind, Layer};
+
+            fn card() -> Window {
+                let mut window = super::sample();
+                let setup=serde_json::from_value::<Vec<Operation>>(json!([
+                    {"op":"insert","parent":"sample","layer":{
+                        "id":"card","name":"Board","bounds":{"x":150,"y":210,"width":260,"height":180},"fill":"#ffffff",
+                        "kind":{"type":"board","children":[
+                            {"id":"shape","name":"Rectangle","kind":{"type":"rectangle"},"bounds":{"x":24,"y":28,"width":132,"height":92},"fill":"#b1b2b5","radius":8},
+                            {"id":"card-title","name":"Example","kind":{"type":"text","text":"Example","size":14,"line_height":1.2},"bounds":{"x":24,"y":120,"width":52,"height":17},"fill":"#202020"}
+                        ]}
+                    }}
+                ])).expect("card");
+                window.remote(&setup);
+                window.editor.canvas.select("card", false);
+                window.editor.zoom = Some(crate::Zoom::Exact(1.));
+                window.draw(vec![]);
+                window.draw(vec![]);
+                window
+            }
+
+            fn check_content(shape: &Layer, title: &Layer) {
+                assert_eq!(shape.bounds, Bounds::new(48., 56., 264., 184.));
+                assert_eq!(shape.radius.to_bits(), 16_f32.to_bits());
+                assert_eq!(title.bounds, Bounds::new(48., 240., 104., 34.));
+                let Kind::Text {
+                    size,
+                    line_height,
+                    text,
+                    ..
+                } = &title.kind
+                else {
+                    panic!("card-title")
+                };
+                assert_eq!(text, "Example");
+                assert_eq!(size.to_bits(), 28_f32.to_bits());
+                assert_eq!(line_height.to_bits(), 1.2_f32.to_bits());
+            }
+
+            #[test]
+            fn k_scales_a_card_text_and_corner_together_in_preview_history_and_redo() {
+                let mut window = card();
+                let before = window.editor.view.state.document.clone();
+                window.press(Key::K);
+                let start = point(&window, "card", (1., 1.));
+                let end = start + vec2(260., 131.);
+                pointer(&mut window, start, true, Modifiers::NONE);
+                window.draw(vec![eframe::egui::Event::PointerMoved(end)]);
+                no_write(&window);
+                assert_eq!(window.editor.view.state.document, before);
+                check_content(
+                    window.editor.canvas.preview_layer(item(&window, "shape")),
+                    window
+                        .editor
+                        .canvas
+                        .preview_layer(item(&window, "card-title")),
+                );
+                pointer(&mut window, end, false, Modifiers::NONE);
+                let steps = window.commit_with_history(None);
+                assert_eq!(
+                    item(&window, "card").bounds,
+                    Bounds::new(150., 210., 520., 360.)
+                );
+                check_content(
+                    &item(&window, "shape").layer,
+                    &item(&window, "card-title").layer,
+                );
+                let after = window.editor.view.state.document.clone();
+                let revision = window.editor.view.state.revision;
+                window.chord(Key::Z, Modifiers::COMMAND);
+                let redo = window.commit_with_history(Some((revision, &steps)));
+                assert_eq!(window.editor.view.state.document, before);
+                window.chord(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+                window.commit_with_history(Some((revision + 1, &redo)));
+                assert_eq!(window.editor.view.state.document, after);
+            }
+
+            #[test]
+            fn settings_and_k_share_the_same_mode_and_a_drawing_tool_ends_it() {
+                let mut window = card();
+                window.button("Главное меню");
+                window.button("Настройки");
+                window.draw(vec![]);
+                window.button("Включить пропорциональный масштаб K");
+                window.press(Key::V);
+                let start = point(&window, "card", (0., 0.5));
+                drag(&mut window, start, start - vec2(78., 1.), Modifiers::NONE);
+                let bounds = item(&window, "card").bounds;
+                assert_eq!((bounds.x, bounds.y, bounds.width), (72., 183., 338.));
+                super::near(bounds.height, 234.);
+                assert_eq!(super::fields(&mut window)["H"], "234");
+                assert!((item(&window, "shape").layer.radius - 10.4).abs() < 0.001);
+                window.button("Главное меню");
+                window.button("Настройки");
+                window.draw(vec![]);
+                window.button("Отключить пропорциональное масштабирование K");
+                window.press(Key::K);
+                window.press(Key::R);
+                window.press(Key::Escape);
+                window.editor.canvas.select("card", false);
+                window.draw(vec![]);
+                let start = point(&window, "card", (1., 0.5));
+                drag(&mut window, start, start + vec2(32., 9.), Modifiers::NONE);
+                let bounds = item(&window, "card").bounds;
+                assert_eq!((bounds.x, bounds.y, bounds.width), (72., 183., 370.));
+                super::near(bounds.height, 234.);
+                assert_eq!(super::fields(&mut window)["H"], "234");
+                assert!((item(&window, "shape").layer.radius - 10.4).abs() < 0.001);
+            }
+
+            #[test]
+            fn alt_scales_about_the_center_and_escape_discards_the_preview() {
+                let mut window = card();
+                window.press(Key::K);
+                let start = point(&window, "card", (1., 1.));
+                let end = start + vec2(65., 34.);
+                pointer(&mut window, start, true, Modifiers::ALT);
+                window.draw(vec![eframe::egui::Event::PointerMoved(end)]);
+                window.press(Key::Escape);
+                pointer(&mut window, end, false, Modifiers::NONE);
+                no_write(&window);
+                assert_eq!(
+                    item(&window, "card").bounds,
+                    Bounds::new(150., 210., 260., 180.)
+                );
+                drag(&mut window, start, end, Modifiers::ALT);
+                let frame = item(&window, "card").bounds;
+                assert_eq!(frame.width.to_bits(), 325_f32.to_bits());
+                assert_eq!(frame.height.to_bits(), 225_f32.to_bits());
+                assert_eq!((frame.x, frame.y), (118., 188.));
+                assert_eq!(
+                    item(&window, "shape").layer.radius.to_bits(),
+                    10_f32.to_bits()
+                );
+                window.press(Key::K);
+                let start = point(&window, "card", (1., 0.5));
+                drag(&mut window, start, start + vec2(30., 6.), Modifiers::NONE);
+                assert_eq!(
+                    item(&window, "card").bounds.height.to_bits(),
+                    225_f32.to_bits()
+                );
+                assert_eq!(
+                    item(&window, "shape").layer.radius.to_bits(),
+                    10_f32.to_bits()
+                );
+            }
         }
 
         #[test]
@@ -9391,6 +15644,68 @@ mod tests {
                 .count()
         }
 
+        /// Пустая цель в панели сохраняется как действие, за которое можно потянуть на холсте.
+        #[test]
+        fn unassigned_timer_can_be_wired_and_cleared_without_losing_its_settings() {
+            let mut window = sample();
+            window.button("После задержки");
+            for _ in 0..12 {
+                window.draw(vec![]);
+            }
+            let menu = "Действие после задержки";
+            let open = |window: &mut Window| {
+                let button = window.controls[menu];
+                window.click(button.x, button.y);
+                window.button("Переход без цели");
+                window.commit();
+            };
+            open(&mut window);
+            let timer = |w: &Window| serde_json::to_value(&source(w).interactions).expect("timer");
+            let mut expected = json!([{"event":"after_delay","delay_ms":600,"action":{"action":"navigate","preserve_scroll":false}}]);
+            assert_eq!(timer(&window), expected);
+            let page = &window.editor.view.state.document.pages[window.editor.page];
+            assert_eq!(page.id, "sample");
+            assert_eq!(page.flows.len(), 0);
+            window.button("Сохранить прокрутку");
+            window.commit();
+            expected[0]["action"]["preserve_scroll"] = json!(true);
+            let destination = center(&window, "other");
+            window.drag(window.controls[TIMER], destination);
+            window.commit();
+            let mut connected = expected.clone();
+            connected[0]["action"]["target"] = json!("other");
+            assert_eq!(timer(&window), connected);
+            open(&mut window);
+            assert_eq!(timer(&window), expected);
+            window.drag(window.controls[TIMER], destination);
+            window.commit();
+            assert_eq!(timer(&window), connected);
+        }
+
+        /// Параметры переключения оверлея можно задать до выбора доски.
+        #[test]
+        fn unassigned_overlay_keeps_toggle_and_placement_after_wiring() {
+            let mut window = sample();
+            let button = window.controls["Действие при щелчке"];
+            window.click(button.x, button.y);
+            window.button("Оверлей без цели");
+            window.commit();
+            assert!(matches!(
+                source(&window).click,
+                Click::OpenOverlay { target: None, .. }
+            ));
+            window.button("Переключать оверлей");
+            window.commit();
+            window.button("Затемнение");
+            window.commit();
+            let dest = center(&window, "third");
+            window.drag(window.controls[CLICK], dest);
+            window.commit();
+            assert!(matches!(&source(&window).click, Click::OpenOverlay{
+                target:Some(target),toggle:true,background:false,
+                placement:etch_core::prototype::Placement::Center,..} if target=="third"));
+        }
+
         #[test]
         fn temporary_interactions_can_be_added_in_the_inspector_then_retargeted_and_disconnected() {
             let mut window = sample();
@@ -9642,6 +15957,28 @@ mod tests {
         }
 
         #[test]
+        fn dragging_the_second_click_connection_leaves_the_first_action_untouched() {
+            let mut window = sample();
+            edit(
+                &mut window,
+                json!({
+                    "click":{"action":"navigate","target":"event","page":"posters"},
+                    "interactions":[{"event":"click","action":{"action":"open_overlay","target":"other","relative_to":"a"}}]
+                }),
+            );
+            window.drag(
+                window.controls["Переход по щелчку · 2"],
+                center(&window, "third"),
+            );
+            window.commit();
+            let item = source(&window);
+            assert_eq!(item.click.target(), Some("event"));
+            assert!(
+                matches!(item.interactions[0].action(), Click::OpenOverlay{target: Some(target),relative_to:Some(anchor),..} if target == "third" && anchor == "a")
+            );
+        }
+
+        #[test]
         fn retarget_preserves_animation_overlay_settings_and_other_triggers_then_empty_canvas_disconnects()
          {
             let mut window = sample();
@@ -9665,11 +16002,11 @@ mod tests {
             }
             let item = source(&window);
             assert!(
-                matches!(&item.click,Click::Navigate {target,page:None,preserve_scroll:true,animation:Some(animation)}
+                matches!(&item.click,Click::Navigate {target:Some(target),page:None,preserve_scroll:true,animation:Some(animation)}
                             if target=="third" && animation.duration_ms==625)
             );
             assert!(
-                matches!(item.interactions[0].action(),Click::OpenOverlay{target,toggle:true,background:false,
+                matches!(item.interactions[0].action(),Click::OpenOverlay{target:Some(target),toggle:true,background:false,
                             placement:etch_core::prototype::Placement::Manual{x,y},..} if target=="third" && (*x-42.).abs()<0.001 && (*y-9.).abs()<0.001)
             );
             assert!(
@@ -10658,6 +16995,16 @@ mod tests {
                 .collect();
         }
 
+        /// Перетаскивает строку палитры за захват на верхнюю или нижнюю половину целевой строки.
+        fn move_fill(&mut self, from: usize, to: usize) {
+            let start = self.controls[&format!("Переместить заливку {from}")];
+            let end = self.controls[&format!("Переместить заливку {to}")];
+            self.drag(
+                start,
+                end + egui::vec2(0., if from < to { 5. } else { -5. }),
+            );
+        }
+
         fn button(&mut self, name: &str) {
             let point = *self
                 .controls
@@ -10744,6 +17091,61 @@ mod tests {
             next.document = next.document.apply(&operations).expect("edit").document;
             next.revision += 1;
             next.sequence += 1;
+            self.acknowledge(next);
+        }
+
+        /// Передаёт те же изменения истории, что видит окно после подтверждения записи и её отмены.
+        fn commit_with_history(
+            &mut self,
+            undo: Option<(u64, &[etch_core::edit::Step])>,
+        ) -> Vec<etch_core::edit::Step> {
+            let action = self
+                .commands
+                .try_iter()
+                .find_map(|command| match command {
+                    Command::Write(write) => Some(write.action),
+                    _ => None,
+                })
+                .expect("one write");
+            let mut next = (*self.editor.view.state).clone();
+            let (change, label) = match (action, undo) {
+                (
+                    Action::Edit {
+                        base,
+                        operations,
+                        label,
+                    },
+                    None,
+                ) => {
+                    assert_eq!(base, next.revision);
+                    (next.document.apply(&operations).expect("edit"), label)
+                }
+                (Action::Undo { base, revision }, Some((expected, steps))) => {
+                    assert_eq!((base, revision), (next.revision, expected));
+                    (
+                        next.document.revert(steps).expect("revert"),
+                        "Отмена".into(),
+                    )
+                }
+                _ => panic!("unexpected write"),
+            };
+            next.document = change.document;
+            next.revision += 1;
+            next.sequence += 1;
+            next.history.push(etch_core::protocol::Change {
+                label,
+                author: Actor::Designer,
+                member: self.editor.member.clone(),
+                revision: next.revision,
+                sequence: next.sequence,
+                timestamp_ms: 1,
+                undo_of: undo.map(|(revision, _)| revision),
+            });
+            self.acknowledge(next);
+            change.inverse
+        }
+
+        fn acknowledge(&mut self, next: Snapshot) {
             let receipt = Receipt {
                 document: next.document.id.clone(),
                 revision: next.revision,
@@ -10776,6 +17178,177 @@ mod tests {
                 ]);
             }
             self.draw(Vec::new());
+        }
+    }
+
+    mod flatten {
+        use super::{Command, Window};
+        use eframe::egui::{Key, Modifiers, vec2};
+        use etch_core::{
+            document::{Kind, Layer},
+            edit::{Operation, Step},
+            vector::Nodes,
+        };
+        use serde_json::json;
+
+        fn open() -> Window {
+            let mut window = Window::new();
+            window.editor.go_to("sample");
+            let operations = serde_json::from_value::<Vec<Operation>>(json!([
+                {"op":"insert","parent":"board","layer":{
+                    "id":"oval","name":"Ellipse","kind":{"type":"ellipse"},
+                    "bounds":{"x":180,"y":230,"width":120,"height":80},"fill":"#4351FC"
+                }},
+                {"op":"insert","parent":"board","layer":{
+                    "id":"square","name":"Rectangle","kind":{"type":"rectangle"},"radius":8,
+                    "bounds":{"x":180,"y":230,"width":120,"height":80},"fill":"#333333"
+                }},
+                {"op":"insert","parent":"board","layer":{
+                    "id":"edge","name":"Rectangle","kind":{"type":"rectangle"},
+                    "bounds":{"x":250,"y":270,"width":110,"height":70},"fill":"#b9b9b9"
+                }}
+            ]))
+            .expect("shapes");
+            window.remote(&operations);
+            window.editor.canvas.select("oval", false);
+            window.editor.zoom = Some(crate::Zoom::Exact(1.));
+            window.draw(vec![]);
+            window.draw(vec![]);
+            window
+        }
+
+        fn layer<'a>(window: &'a Window, id: &str) -> &'a Layer {
+            window.editor.view.state.document.layer(id).expect("shape")
+        }
+
+        fn undo(window: &mut Window, steps: &[Step], redo: bool) -> Vec<Step> {
+            let revision = window.editor.view.state.revision;
+            let modifiers = if redo {
+                Modifiers::COMMAND | Modifiers::SHIFT
+            } else {
+                Modifiers::COMMAND
+            };
+            window.chord(Key::Z, modifiers);
+            window.commit_with_history(Some((revision, steps)))
+        }
+
+        #[test]
+        fn context_menu_converts_a_rectangle_without_changing_its_order() {
+            let mut window = Window::new();
+            window.editor.go_to("sample");
+            window.editor.rail = crate::Rail::Inspect;
+            let original = window.editor.view.state.document.clone();
+            super::open_sample_menu(&mut window);
+            assert!(window.controls.contains_key("Редактировать    Enter"));
+            window.button("Flatten");
+            let steps = window.commit_with_history(None);
+            assert!(matches!(layer(&window, "a").kind, Kind::Path { .. }));
+            assert_eq!(layer(&window, "board").children()[0].id, "a");
+            undo(&mut window, &steps, false);
+            assert_eq!(window.editor.view.state.document, original);
+        }
+
+        #[test]
+        fn flatten_in_the_inspector_converts_each_selected_shape_and_undo_restores_both() {
+            let mut window = open();
+            let original = window.editor.view.state.document.clone();
+            window.editor.canvas.selection = vec!["oval".into(), "square".into()];
+            window.draw(vec![]);
+            window.draw(vec![]);
+            window.button("Flatten");
+            let steps = window.commit_with_history(None);
+            assert_eq!(window.editor.canvas.selection, ["oval", "square"]);
+            let oval = layer(&window, "oval");
+            assert_eq!(oval.fill, "#4351FC");
+            let nodes = Nodes::for_layer(oval).expect("editable ellipse");
+            let first = nodes.node([0, 0]).expect("top");
+            assert_eq!(first.point, kurbo::Point::new(60., 0.));
+            assert!((first.outgoing.expect("first control").x - 93.114_9).abs() < 0.0001);
+            assert_eq!(nodes.0[0].nodes.len(), 4);
+            assert!(nodes.0[0].closed);
+            let rectangle = layer(&window, "square");
+            assert_eq!(rectangle.radius.to_bits(), 0_f32.to_bits());
+            let corners = Nodes::for_layer(rectangle).expect("rounded rectangle");
+            assert_eq!(corners.0[0].nodes.len(), 8);
+            assert_eq!(
+                corners.node([0, 0]).expect("corner").point,
+                kurbo::Point::new(0., 8.)
+            );
+            let paths = window.editor.view.state.document.clone();
+            let redo = undo(&mut window, &steps, false);
+            assert_eq!(window.editor.view.state.document, original);
+            undo(&mut window, &redo, true);
+            assert_eq!(window.editor.view.state.document, paths);
+        }
+
+        #[test]
+        fn an_ellipse_stays_a_primitive_until_a_node_moves_and_one_undo_restores_it() {
+            let mut window = open();
+            window.press(Key::Enter);
+            window.press(Key::Escape);
+            assert_eq!(window.editor.canvas.selection, ["oval"]);
+            assert!(
+                !window
+                    .commands
+                    .try_iter()
+                    .any(|cmd| matches!(cmd, Command::Write(_)))
+            );
+            let original = window.editor.view.state.document.clone();
+            window.press(Key::Enter);
+            let item = window.editor.view.scenes[1].get("oval").expect("oval");
+            let frame = window
+                .editor
+                .canvas
+                .screen(window.editor.viewport.expect("visible"), item.bounds);
+            let start = frame.center_top();
+            window.drag(start, start - vec2(0., 15.));
+            let steps = window.commit_with_history(None);
+            window.press(Key::Escape);
+            let oval = layer(&window, "oval");
+            let nodes = Nodes::for_layer(oval).expect("edited ellipse");
+            assert_eq!(nodes.0[0].nodes.len(), 4);
+            assert_eq!(oval.bounds.y.to_bits(), 215_f32.to_bits());
+            assert_eq!(oval.bounds.height.to_bits(), 95_f32.to_bits());
+            let edited = window.editor.view.state.document.clone();
+            let redo = undo(&mut window, &steps, false);
+            assert_eq!(window.editor.view.state.document, original);
+            undo(&mut window, &redo, true);
+            assert_eq!(window.editor.view.state.document, edited);
+        }
+
+        #[test]
+        fn flatten_makes_a_union_editable_and_undo_restores_the_original_operands() {
+            let mut window = open();
+            window.remote(&[Operation::set(
+                "square".into(),
+                etch_core::edit::Properties {
+                    radius: Some(0.),
+                    ..Default::default()
+                },
+            )]);
+            window.editor.canvas.selection = vec!["edge".into(), "square".into()];
+            window.draw(vec![]);
+            window.chord(Key::U, Modifiers::COMMAND | Modifiers::ALT);
+            window.commit();
+            let id = window.editor.canvas.selection[0].clone();
+            let original = window.editor.view.state.document.clone();
+            window.draw(vec![]);
+            window.button("Flatten");
+            let steps = window.commit_with_history(None);
+            let result = layer(&window, &id);
+            assert!(matches!(result.kind, Kind::Path { .. }));
+            assert_eq!(result.fill, "#b9b9b9");
+            assert_eq!(result.children(), []);
+            assert!(window.editor.view.state.document.layer("edge").is_none());
+            let nodes = Nodes::for_layer(result).expect("single path");
+            assert_eq!(nodes.0.len(), 1);
+            assert_eq!(nodes.0[0].nodes.len(), 8);
+            assert!(nodes.0[0].closed);
+            let flattened = window.editor.view.state.document.clone();
+            let redo = undo(&mut window, &steps, false);
+            assert_eq!(window.editor.view.state.document, original);
+            undo(&mut window, &redo, true);
+            assert_eq!(window.editor.view.state.document, flattened);
         }
     }
 
@@ -10854,6 +17427,125 @@ mod tests {
         window.chord(egui::Key::G, egui::Modifiers::SHIFT);
         window.commit();
         assert_eq!(before, placement(&window));
+    }
+
+    /// Создаёт сцену с большим числом видимых прямоугольников и одной контрастной меткой.
+    fn window_with_visible_tiles() -> Window {
+        use etch_core::document::{Bounds, Kind, Layer, Page};
+
+        let mut window = Window::new();
+        let mut page = Page::new("page", "Page");
+        for number in 0_u16..1024 {
+            let x = f32::from(number % 32) * 6.;
+            let y = f32::from(number / 32) * 6.;
+            page.layers.push(Arc::new(Layer::new(
+                &format!("tile{number}"),
+                "Tile",
+                Kind::Rectangle,
+                Bounds::new(x, y, 5., 5.),
+                "#FFFF00",
+            )));
+        }
+        page.layers.push(Arc::new(Layer::new(
+            "marker",
+            "Marker",
+            Kind::Rectangle,
+            Bounds::new(230., 300., 30., 48.),
+            "#0A141E",
+        )));
+        let doc = Document::new("canvas", "Canvas", vec![page]);
+        let view = View::build(Arc::new(Snapshot::new(doc)), None).expect("view");
+        window.editor.replace_view(Arc::new(view), &window.ctx);
+        window.editor.zoom = None;
+        window.editor.viewport = None;
+        window.editor.canvas.camera = etch_core::scene::Camera::default();
+        window
+    }
+
+    /// Выделение перерисовывается поверх неподвижной сцены, панорама и правка сдвигают сам слой.
+    #[test]
+    fn large_page_repaints_selection_drag_and_remote_edits_without_stale_layers() {
+        /// Считывает нарисованный прямоугольник и контур без обращения к данным кэша.
+        fn marker(window: &mut Window) -> (Rect, bool) {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), window.size)),
+                ..RawInput::default()
+            };
+            let view = Arc::clone(&window.editor.view);
+            let scene = window.editor.active_scene();
+            let mut out = window.ctx.run_ui(input, |ui| {
+                window
+                    .editor
+                    .surface(ui, &view.state.document.pages[0], &scene);
+            });
+            out.textures_delta.clear();
+            let mut bounds = Vec::new();
+            let mut selected = false;
+            for entry in out.shapes {
+                match entry.shape {
+                    egui::Shape::Rect(rect) if rect.fill == egui::Color32::from_rgb(10, 20, 30) => {
+                        bounds.push(rect.rect);
+                    }
+                    egui::Shape::Path(path)
+                        if path.closed
+                            && path.points.len() == 4
+                            && bounds.contains(&Rect::from_points(&path.points)) =>
+                    {
+                        selected = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(bounds.len(), 1);
+            (bounds[0], selected)
+        }
+
+        let mut window = window_with_visible_tiles();
+        let (first, selected) = marker(&mut window);
+        assert!(!selected);
+        for _ in 0..3 {
+            assert_eq!(marker(&mut window), (first, false));
+        }
+        window.editor.canvas.selection = vec!["marker".into()];
+        assert_eq!(marker(&mut window), (first, true));
+        window.editor.canvas.selection.clear();
+        assert_eq!(marker(&mut window), (first, false));
+        window.editor.canvas.pending = Some(crate::canvas::Gesture::Move {
+            start: pos2(230., 300.),
+            delta: vec2(7., 0.),
+            feedback: crate::canvas::Feedback::default(),
+            base: 0,
+            ids: vec!["marker".into()],
+            relocation: None,
+        });
+        assert_eq!(marker(&mut window), (first.translate(vec2(7., 0.)), false));
+        window.editor.canvas.pending = None;
+        for _ in 0..3 {
+            assert_eq!(marker(&mut window), (first, false));
+        }
+        window.editor.canvas.camera.x = -12.;
+        let panned = first.translate(vec2(12., 0.));
+        for _ in 0..3 {
+            assert_eq!(marker(&mut window), (panned, false));
+        }
+        let mut updated = (*window.editor.view.state).clone();
+        updated.document = updated
+            .document
+            .apply(&[etch_core::edit::Operation::Move {
+                id: "marker".into(),
+                dx: 0.,
+                dy: 13.,
+            }])
+            .expect("remote edit")
+            .document;
+        updated.revision += 1;
+        updated.sequence += 1;
+        let next = View::build(Arc::new(updated), Some(&window.editor.view)).expect("updated");
+        window.editor.replace_view(Arc::new(next), &window.ctx);
+        assert_eq!(
+            marker(&mut window),
+            (panned.translate(vec2(0., 13.)), false)
+        );
     }
 
     #[test]
@@ -10964,6 +17656,116 @@ mod tests {
             first
         }
 
+        /// Подпись доступного действия зависит от системы, выбранной окном.
+        fn send_button(window: &Window) -> &'static str {
+            if window.ctx.os().is_mac() {
+                "Отправить    Cmd+Enter"
+            } else {
+                "Отправить    Ctrl+Enter"
+            }
+        }
+
+        /// Закрытие панели и галочка решения вопроса — независимые действия.
+        #[test]
+        fn the_resolution_check_box_does_not_close_the_thread_or_replace_a_draft() {
+            for resolved in [false, true] {
+                let mut window = open();
+                deliver(&mut window, Thread { resolved, ..note() });
+                let send = window.controls[send_button(&window)];
+                window.click(send.x, send.y - 36.);
+                window.draw(vec![egui::Event::Text("Уточню".into())]);
+                window.button(if resolved {
+                    "Снова открыть обсуждение"
+                } else {
+                    "Отметить обсуждение решённым"
+                });
+                assert!(
+                    matches!(request(&window),Some(Action::Resolve{thread,resolved:value})if thread=="thread"&&value!=resolved)
+                );
+                let mut next = (*window.editor.view.state).clone();
+                next.threads[0].resolved = !resolved;
+                next.sequence += 1;
+                window.acknowledge(next);
+                window.draw(vec![]);
+                window.button(send_button(&window));
+                assert!(
+                    matches!(request(&window),Some(Action::Reply{thread,text,..}) if thread=="thread" && text=="Уточню")
+                );
+            }
+            let mut window = open();
+            window.button("Закрыть панель комментариев");
+            window.draw(vec![]);
+            assert!(!window.controls.contains_key(send_button(&window)));
+            assert!(request(&window).is_none());
+        }
+
+        #[test]
+        fn discussion_shortcuts_match_the_platform_and_submit_the_reply() {
+            for (os, title, modifiers) in [
+                (
+                    egui::os::OperatingSystem::Windows,
+                    "Отправить    Ctrl+Enter",
+                    Modifiers {
+                        ctrl: true,
+                        ..Modifiers::COMMAND
+                    },
+                ),
+                (
+                    egui::os::OperatingSystem::Mac,
+                    "Отправить    Cmd+Enter",
+                    Modifiers {
+                        mac_cmd: true,
+                        ..Modifiers::COMMAND
+                    },
+                ),
+            ] {
+                let mut window = open();
+                window.ctx.set_os(os);
+                window.draw(Vec::new());
+                let button = window.controls[title];
+                window.click(button.x, button.y - 36.);
+                window.draw(vec![egui::Event::Text("Готово".into())]);
+                window.chord(Key::Enter, modifiers);
+                assert!(
+                    matches!(request(&window), Some(Action::Reply { text, .. }) if text == "Готово")
+                );
+            }
+        }
+
+        #[test]
+        fn viewer_limits_discussions_to_the_board_and_honors_the_current_role() {
+            let mut window = Window::new();
+            let outside = Thread {
+                id: "outside".into(),
+                anchor: Anchor::Point {
+                    page: "sample".into(),
+                    x: -40.,
+                    y: 120.,
+                },
+                ..note()
+            };
+            deliver_all(&mut window, vec![note(), outside]);
+            window.editor.go_to("sample");
+            window.press(Key::G);
+            window.press(Key::V);
+            window.button("Обсуждения   G C");
+            assert!(!window.controls.contains_key("Открыть обсуждение №2"));
+            window.button("Открыть обсуждение №1");
+            assert!(window.controls.contains_key(send_button(&window)));
+            window
+                .updates
+                .send(Event::Access(Actor::Viewer.into()))
+                .expect("view only");
+            window.draw(vec![]);
+            assert!(window.controls.contains_key("Скопировать ссылку для Codex"));
+            assert!(!window.controls.contains_key("Отметить обсуждение решённым"));
+            assert!(!window.controls.contains_key(send_button(&window)));
+            window.click(500., 545.);
+            window.draw(vec![egui::Event::Text("Нельзя".into())]);
+            window.chord(Key::Enter, Modifiers::COMMAND);
+            assert!(request(&window).is_none());
+        }
+
         #[test]
         fn discussion_search_finds_a_reply_can_follow_its_layer_and_keeps_the_unsent_answer() {
             let mut window = Window::new();
@@ -10995,7 +17797,7 @@ mod tests {
             window.button("Эта страница");
             window.button("Уточни цену");
             assert!(window.controls.contains_key("Скопировать ссылку для Codex"));
-            let send = window.controls["Отправить    Ctrl+Enter"];
+            let send = window.controls[send_button(&window)];
             window.click(send.x, send.y - 36.);
             window.draw(vec![egui::Event::Text("Будет завтра".into())]);
             window.button("‹   Все обсуждения");
@@ -11039,14 +17841,14 @@ mod tests {
             window.press(Key::C);
             window.button("Раскрыть обсуждения · 2");
             window.draw(vec![]);
-            assert!(!window.controls.contains_key("Отправить    Ctrl+Enter"));
+            assert!(!window.controls.contains_key(send_button(&window)));
             let a = window.controls["Открыть обсуждение №1"];
             let b = window.controls["Открыть обсуждение №2"];
             assert!(a.distance(b) >= 32.);
             assert!(request(&window).is_none());
             window.button("Открыть обсуждение №1");
             window.draw(vec![]);
-            let send = window.controls["Отправить    Ctrl+Enter"];
+            let send = window.controls[send_button(&window)];
             window.click(send.x, send.y - 36.);
             window.draw(vec![egui::Event::Text("Первый ответ".into())]);
             window.chord(Key::Enter, Modifiers::COMMAND);
@@ -11093,7 +17895,7 @@ mod tests {
             window.button("Открыть обсуждение №12");
             window.draw(vec![]);
             assert!(window.controls.contains_key("Скопировать ссылку для Codex"));
-            assert!(!window.controls.contains_key("Отправить    Ctrl+Enter"));
+            assert!(!window.controls.contains_key(send_button(&window)));
             assert!(request(&window).is_none());
         }
 
@@ -11199,7 +18001,7 @@ mod tests {
             window.draw(vec![]);
             let found = window.controls["Изменить"];
             let top = window.controls["Переместить метку"];
-            let send = window.controls["Отправить    Ctrl+Enter"];
+            let send = window.controls[send_button(&window)];
             assert!(
                 top.y < found.y && found.y < send.y,
                 "target {found:?} should be visible between {top:?} and {send:?}"
@@ -11340,7 +18142,7 @@ mod tests {
         #[test]
         fn a_reply_draft_follows_the_thread_to_its_new_page() {
             let mut window = open();
-            let send = window.controls["Отправить    Ctrl+Enter"];
+            let send = window.controls[send_button(&window)];
             window.click(send.x, send.y - 36.);
             assert!(window.ctx.egui_wants_keyboard_input());
             window.draw(vec![egui::Event::Text("Неотправленный ответ".into())]);
@@ -11536,7 +18338,7 @@ mod tests {
         let editor = &window.editor;
         let area = editor.viewport.expect("canvas");
         assert_eq!(editor.page, 1);
-        assert!(window.controls.contains_key("Открыть"));
+        assert!(window.controls.contains_key("Снова открыть обсуждение"));
         let screen_center = editor.canvas.world(area, area.center());
         assert_eq!(Some(screen_center), thread.position(&editor.view.scenes[1]));
         window.remote(&[etch_core::edit::Operation::DeletePage {
@@ -11544,7 +18346,7 @@ mod tests {
         }]);
         window.editor.visit(&thread);
         window.draw(vec![]);
-        assert!(window.controls.contains_key("Открыть"));
+        assert!(window.controls.contains_key("Снова открыть обсуждение"));
         assert!(window.controls.contains_key("Скопировать ссылку для Codex"));
     }
 
@@ -11649,6 +18451,1525 @@ mod tests {
             id
         }
 
+        /// Значения инспектора и контур берутся из одного отрисованного кадра окна.
+        fn draft_frame(window: &mut Window) -> (eframe::egui::Vec2, Option<eframe::egui::Rect>) {
+            let frame = super::inspect_frame(window, vec![]);
+            let nodes = frame
+                .platform_output
+                .accesskit_update
+                .expect("window")
+                .nodes;
+            let number = |name| {
+                nodes
+                    .iter()
+                    .find_map(|(_, node)| (node.label() == Some(name)).then(|| node.value())?)
+                    .expect("dimension")
+                    .parse::<f32>()
+                    .expect("number")
+            };
+            let size = eframe::egui::vec2(number("W"), number("H"));
+            let area = window.editor.viewport.expect("canvas");
+            let outline = frame.shapes.iter().find_map(|s| match &s.shape {
+                eframe::egui::Shape::Rect(r)
+                    if r.stroke.color == crate::style::ACCENT && area.contains(r.rect.center()) =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            });
+            (size, outline)
+        }
+
+        /// В режиме ввода изменяются только автоматические оси. Esc записывает те же размеры одной правкой.
+        #[test]
+        fn the_live_text_frame_and_dimensions_follow_growth_and_match_the_saved_caption() {
+            use eframe::egui::{Event, vec2};
+            for growth in ["auto_width", "auto_height", "fixed"] {
+                let mut window = Window::new();
+                let caption: Operation=serde_json::from_value(json!({"op":"set","id":"headline","fields":{
+                    "text":"Цена 199","weight":400,"size":18,"width":108,"height":110,
+                    "text_options":{"align":"right","growth":growth},"ranges":[{"start":5,"end":8,"style":{"size":24,"fill":"#297DFA"}}]
+                }})).expect("caption");
+                window.remote(&[caption]);
+                window.editor.canvas.select("headline", false);
+                window.editor.canvas.camera.zoom = 1.;
+                window.press(Key::Enter);
+                window.press(Key::End);
+                let before = draft_frame(&mut window).0;
+                window.draw(vec![Event::Text(" рублей в месяц".into())]);
+                window.draw(vec![]);
+                let wide = draft_frame(&mut window).0;
+                if growth == "auto_width" {
+                    assert!(wide.x > before.x, "{growth} {wide:?} {before:?}");
+                } else {
+                    assert_eq!(wide.x.to_bits(), before.x.to_bits());
+                }
+                window.press(Key::Enter);
+                window.draw(vec![Event::Text("до 15 марта".into())]);
+                window.draw(vec![]);
+                let (tall, outline) = draft_frame(&mut window);
+                if growth == "fixed" {
+                    assert_eq!(tall, before);
+                } else {
+                    assert!(tall.y > wide.y, "{growth} {tall:?} {wide:?}");
+                }
+                assert!(window.editor.pending.is_none());
+                assert_eq!(window.text("headline"), "Цена 199");
+                let outline = outline.expect("editable outline");
+                assert!((outline.size() - tall).length() < 1.);
+                window.editor.canvas.camera.zoom = 0.5;
+                let (smaller, scaled) = draft_frame(&mut window);
+                assert_eq!(smaller, tall);
+                assert!((scaled.expect("outline after zoom").size() - tall * 0.5).length() < 1.);
+                window.press(Key::Escape);
+                window.commit();
+                let bounds = window.editor.view.scenes[0]
+                    .get("headline")
+                    .expect("caption")
+                    .bounds;
+                assert!(
+                    (vec2(bounds.width, bounds.height) - tall).length() < 0.02,
+                    "{growth} {bounds:?} {tall:?}"
+                );
+            }
+        }
+
+        /// Примерку кегля можно отменить, не перепечатывая подпись и не закрывая ввод.
+        #[test]
+        fn the_live_text_frame_follows_size_changes_and_undo_without_retyping() {
+            use etch_core::{
+                document::{Bounds, Layer},
+                text::PositionedLine,
+            };
+            let mut window = Window::new();
+            // При открытии разметка из positionData приоритетнее измерений на текущей машине.
+            let kind = serde_json::from_value(json!({
+                "type":"text","text":"Цена 199","weight":400,"size":18,
+                "options":{"growth":"auto_width"}
+            }))
+            .expect("caption");
+            let mut caption = Layer::new(
+                "imported-price",
+                "Price",
+                kind,
+                Bounds::new(220., 118., 75., 24.),
+                "#1368BF",
+            );
+            caption.remember_lines(vec![PositionedLine {
+                text: "Цена 199".into(),
+                bounds: Bounds::new(0., 22., 74., 24.),
+            }]);
+            window.remote(&[Operation::Insert {
+                parent: "listing".into(),
+                index: None,
+                layer: std::sync::Arc::new(caption),
+            }]);
+            window.editor.canvas.select("imported-price", false);
+            window.press(Key::Enter);
+            window.draw(vec![]);
+            let original = draft_frame(&mut window).0;
+            assert_eq!(original, eframe::egui::vec2(75., 24.));
+            enter_metric(&mut window, "Размер", "24");
+            let larger = draft_frame(&mut window).0;
+            enter_metric(&mut window, "Размер", "36");
+            let largest = draft_frame(&mut window).0;
+            assert!(larger.x > original.x && larger.y > original.y);
+            assert!(largest.x > larger.x && largest.y > larger.y);
+            for restored in [larger, original] {
+                window.chord(Key::Z, Modifiers::COMMAND);
+                assert_eq!(draft_frame(&mut window).0, restored);
+            }
+            assert_eq!(copy_selection(&mut window), "Цена 199");
+            assert!(window.editor.pending.is_none());
+            window.press(Key::Escape);
+            assert!(window.editor.inline.is_none());
+            assert!(window.editor.pending.is_none());
+        }
+
+        /// Когда ширину подписи задаёт Flex, ввод и рамка используют одну ширину переноса.
+        #[test]
+        fn the_live_text_frame_wraps_the_draft_inside_a_fill_width_flex_caption() {
+            use eframe::egui::{Event, Shape};
+            let mut window = Window::new();
+            window.editor.go_to("sample");
+            let card: Operation=serde_json::from_value(json!({"op":"insert","parent":"sample","layer":{
+                "id":"details","name":"Details","bounds":{"x":200,"y":140,"width":142,"height":186},
+                "layout":{"type":"flex","direction":"row"},
+                "kind":{"type":"board","children":[{"id":"caption","name":"Caption","fill":"#123456",
+                    "kind":{"type":"text","text":"Заказ","size":16,"options":{"growth":"auto_width"}},
+                    "bounds":{"x":0,"y":0,"width":110,"height":24},"item":{"width":"fill"}}]},"fill":"#FFFFFF"
+            }})).expect("card");
+            window.remote(&[card]);
+            window.editor.canvas.select("caption", false);
+            window.editor.canvas.camera.zoom = 1.;
+            window.press(Key::Enter);
+            let line = "Оформить заказ с доставкой завтра";
+            window.draw(vec![Event::Text(line.into())]);
+            window.draw(vec![]);
+            let (dimensions, outline) = draft_frame(&mut window);
+            let frame = outline.expect("editable outline");
+            let area = window.editor.viewport.expect("canvas");
+            let galley = super::inspect_frame(&mut window, vec![])
+                .shapes
+                .into_iter()
+                .find_map(|s| match s.shape {
+                    Shape::Text(t) if area.intersects(s.clip_rect) && t.galley.text() == line => {
+                        Some(t.galley)
+                    }
+                    _ => None,
+                })
+                .expect("draft");
+            assert!(
+                galley.rows.len() > 1,
+                "caption is wider than its container: {dimensions:?}"
+            );
+            assert!(galley.size().x < frame.width() + 1.);
+            assert!((frame.width() - 142.).abs() < 1.);
+            window.press(Key::Escape);
+            window.commit();
+            let bounds = window.editor.view.scenes[1]
+                .get("caption")
+                .expect("caption")
+                .bounds;
+            assert!((dimensions.x - bounds.width).abs() < 0.02);
+            assert!((dimensions.y - bounds.height).abs() < 0.02);
+        }
+
+        /// За фиксированной рамкой после завершения ввода остаётся видимая строка и её можно выбрать.
+        #[test]
+        fn fixed_text_overflow_is_visible_and_selectable_after_escape() {
+            use eframe::egui::{Event, Shape};
+            let mut window = Window::new();
+            let caption: Operation=serde_json::from_value(json!({"op":"set","id":"headline","fields":{
+                "text":"Цена 199","weight":400,"size":18,"width":170,"height":40,"line_height":1.3,
+                "text_options":{"align":"right","growth":"fixed"},"ranges":[]
+            }})).expect("caption");
+            window.remote(&[caption]);
+            window.editor.canvas.select("headline", false);
+            window.editor.canvas.camera.zoom = 1.;
+            window.press(Key::Enter);
+            window.draw(vec![Event::Text(
+                "Цена 199\nДо 15 марта\nДля друзей".into(),
+            )]);
+            window.press(Key::Escape);
+            window.commit();
+            window.press(Key::Escape);
+            let area = window.editor.viewport.expect("canvas");
+            let caption = window.editor.view.scenes[0].get("headline").expect("label");
+            let frame = window.editor.canvas.screen(area, caption.bounds);
+            assert!((frame.height() - 40.).abs() < 0.1);
+            let row = caption
+                .layer
+                .positioned_lines()
+                .expect("rows")
+                .last()
+                .expect("last");
+            let click = frame.min
+                + eframe::egui::vec2(
+                    row.bounds.x + row.bounds.width / 2.,
+                    row.bounds.y - row.bounds.height / 2.,
+                );
+            assert!(click.y > frame.bottom());
+            let rendered = super::inspect_frame(&mut window, vec![]);
+            let clip = rendered
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t)
+                        if t.galley.text() == "Для друзей" && area.intersects(s.clip_rect) =>
+                    {
+                        Some(s.clip_rect)
+                    }
+                    _ => None,
+                })
+                .expect("last row");
+            assert!(clip.contains(click), "{clip:?} {click:?}");
+            window.click(click.x, click.y);
+            assert_eq!(window.editor.canvas.selection, ["headline"]);
+        }
+
+        /// Автоширина растёт вместе с подписью и сохраняет пробелы до явного перевода строки.
+        #[test]
+        fn auto_width_labels_expand_while_typing_and_wrap_only_at_hard_breaks() {
+            use eframe::egui::{Event, Shape, Vec2, vec2};
+
+            let mut window = Window::new();
+            let id = create_text(&mut window, Vec2::ZERO);
+            let line = "Перейти к оформлению заказа    ";
+            let lines = |window: &mut Window, content: &str| {
+                let output = super::inspect_frame(window, vec![]);
+                let canvas = window.editor.viewport.expect("canvas");
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(t)
+                            if canvas.intersects(s.clip_rect) && t.galley.text() == content =>
+                        {
+                            let bounds = t.galley.rect.translate(t.pos.to_vec2());
+                            assert!(
+                                s.clip_rect.expand(1.).contains_rect(bounds),
+                                "clipped text {bounds:?} in {:?}",
+                                s.clip_rect
+                            );
+                            Some(t.galley.rows.len())
+                        }
+                        _ => None,
+                    })
+                    .expect("inline text")
+            };
+            window.draw(vec![Event::Text(line.into())]);
+            assert_eq!(lines(&mut window, line), 1);
+            window.press(Key::Enter);
+            window.draw(vec![Event::Text("100 ₽".into())]);
+            let text = format!("{line}\n100 ₽");
+            assert_eq!(lines(&mut window, &text), 2);
+            window.press(Key::Escape);
+            window.commit();
+            assert_eq!(window.text(&id), text);
+            let layer = &window.editor.view.scenes[1].get(&id).expect("label").layer;
+            assert_eq!(layer.positioned_lines().expect("positions").len(), 2);
+
+            let wrapped = create_text(&mut window, vec2(130., 45.));
+            let paragraph = "Проверить срок доставки";
+            window.draw(vec![Event::Paste(paragraph.into())]);
+            assert!(lines(&mut window, paragraph) > 1);
+            window.press(Key::Escape);
+            window.commit();
+            assert_eq!(window.text(&wrapped), paragraph);
+        }
+
+        /// При совпадающих соседних буквах стиль зависит от места правки, а не от общего префикса.
+        #[test]
+        fn deleting_a_styled_repeated_letter_does_not_move_its_color_to_the_next_letter() {
+            let mut window = Window::new();
+            let text: Operation = serde_json::from_value(json!({"op":"set","id":"headline",
+                "fields":{"text":"ААА","ranges":[{"start":1,"end":2,"style":{"fill":"#FD4C8A"}}]}
+            }))
+            .expect("caption");
+            window.remote(&[text]);
+            window.editor.canvas.select("headline", false);
+            window.press(Key::Enter);
+            window.press(Key::Home);
+            window.press(Key::ArrowRight);
+            window.press(Key::Delete);
+            window.press(Key::Escape);
+            window.commit();
+            assert_eq!(window.text("headline"), "АА");
+            assert_eq!(ranges(&window), []);
+        }
+
+        /// Удаление целой графемы не оставляет отдельных знаков в тексте или его стилях.
+        #[test]
+        fn backspace_and_delete_keep_grapheme_clusters_intact_on_the_canvas() {
+            for (key, edge) in [(Key::Backspace, Key::End), (Key::Delete, Key::Home)] {
+                let mut window = Window::new();
+                let text: Operation = serde_json::from_value(json!({"op":"set","id":"headline",
+                    "fields":{"text":"Е\u{301}Я👩‍💻","ranges":[{"start":2,"end":3,"style":{"weight":600}}]}
+                })).expect("caption");
+                window.remote(&[text]);
+                window.editor.canvas.select("headline", false);
+                window.press(Key::Enter);
+                window.press(edge);
+                window.press(key);
+                window.press(if key == Key::Delete {
+                    Key::End
+                } else {
+                    Key::Home
+                });
+                window.press(if key == Key::Delete {
+                    Key::Backspace
+                } else {
+                    Key::Delete
+                });
+                window.press(Key::Escape);
+                window.commit();
+                assert_eq!(window.text("headline"), "Я");
+                let [span] = ranges(&window) else {
+                    panic!("one range")
+                };
+                assert_eq!((span.start, span.end, span.style.weight), (0, 1, Some(600)));
+            }
+        }
+
+        /// Сообщение IME с промежуточным вариантом ввода или его отменой.
+        fn preedit(text: &str) -> eframe::egui::Event {
+            eframe::egui::Event::Ime(eframe::egui::ImeEvent::Preedit {
+                text: text.into(),
+                active_range_chars: None,
+            })
+        }
+
+        /// Отмена преобразования восстанавливает прежнее выделение и его оформление.
+        #[test]
+        fn cancelled_ime_composition_keeps_the_styled_selection_and_the_rest_of_the_draft() {
+            let mut window = select_suffix();
+            enter_metric(&mut window, "HEX", "FF785A");
+            window.draw(vec![preedit("ka")]);
+            window.draw(vec![preedit("かな")]);
+            window.draw(vec![preedit("")]);
+            window.press(Key::Escape);
+            window.commit();
+            assert_eq!(window.text("headline"), "А👩‍💻 БВ");
+            let [run] = ranges(&window) else {
+                panic!("one range")
+            };
+            assert_eq!((run.start, run.end), (5, 7));
+            assert_eq!(run.style.fill.as_deref(), Some("#FF785A"));
+        }
+
+        /// Незавершённый ввод не записывается и не появляется среди шагов отмены.
+        #[test]
+        fn ime_commit_replaces_the_selected_word_once_and_undo_does_not_show_preedit() {
+            use eframe::egui::{Event, ImeEvent};
+
+            for undo in [false, true] {
+                let mut window = select_suffix();
+                enter_metric(&mut window, "HEX", "FF785A");
+                window.draw(vec![preedit("kan")]);
+                window.chord(Key::Enter, Modifiers::COMMAND);
+                assert!(window.editor.pending.is_none());
+                assert!(window.editor.inline.is_some());
+                window.draw(vec![preedit("漢")]);
+                window.draw(vec![
+                    preedit(""),
+                    Event::Ime(ImeEvent::Commit("漢字文".into())),
+                ]);
+                if undo {
+                    window.chord(Key::Z, Modifiers::COMMAND);
+                }
+                window.press(Key::Escape);
+                window.commit();
+                let word = if undo { "БВ" } else { "漢字文" };
+                assert_eq!(window.text("headline"), format!("А👩‍💻 {word}"));
+                if undo {
+                    let [run] = ranges(&window) else {
+                        panic!("original price")
+                    };
+                    assert_eq!((run.start, run.end), (5, 7));
+                    assert_eq!(run.style.fill.as_deref(), Some("#FF785A"));
+                } else {
+                    assert_eq!(ranges(&window), []);
+                }
+            }
+        }
+
+        /// Промежуточный текст и отмена могут прийти в одном кадре либо через Escape.
+        #[test]
+        fn ime_cancellation_in_one_frame_or_by_escape_keeps_the_selection_editable() {
+            for escape in [false, true] {
+                let mut window = select_suffix();
+                enter_metric(&mut window, "HEX", "FF785A");
+                if escape {
+                    window.draw(vec![preedit("ka")]);
+                    window.press(Key::Escape);
+                } else {
+                    window.draw(vec![preedit("ka"), preedit("")]);
+                }
+                assert!(window.editor.inline.is_some());
+                assert_eq!(copy_selection(&mut window), "БВ");
+                window.draw(vec![eframe::egui::Event::Text("Я".into())]);
+                window.press(Key::Escape);
+                window.commit();
+                assert_eq!(window.text("headline"), "А👩‍💻 Я");
+                assert_eq!(ranges(&window), []);
+            }
+        }
+
+        /// Смена масштаба и прокрутка передвигают поле вместе с холстом и сохраняют выделение.
+        #[test]
+        fn zoom_and_scroll_follow_the_cyrillic_draft_without_changing_its_selection() {
+            use eframe::egui::{Event, Shape};
+            let mut window = Window::new();
+            let content = "Срок доставки";
+            let caption: Operation = serde_json::from_value(json!({"op":"set","id":"headline",
+                "fields":{"text":content,"size":28,"weight":400,"text_options":{"growth":"auto_width"}}
+            }))
+            .expect("caption");
+            window.remote(&[caption]);
+            window.editor.canvas.select("headline", false);
+            window.press(Key::Enter);
+            window.press(Key::End);
+            for _ in 0..8 {
+                window.chord(Key::ArrowLeft, Modifiers::SHIFT);
+            }
+            let frame = |window: &mut Window| {
+                let output = super::inspect_frame(window, vec![]);
+                let canvas = window.editor.viewport.expect("canvas");
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(t)
+                            if canvas.intersects(s.clip_rect) && t.galley.text() == content =>
+                        {
+                            Some(t.galley.rect.translate(t.pos.to_vec2()))
+                        }
+                        _ => None,
+                    })
+                    .expect("inline text")
+            };
+            let before = frame(&mut window);
+            let scale = window.editor.canvas.camera.zoom;
+            window.draw(vec![Event::PointerMoved(before.center())]);
+            window.draw(vec![Event::Zoom(1.5)]);
+            let zoomed = frame(&mut window);
+            assert!(window.editor.canvas.camera.zoom > scale);
+            assert!(
+                zoomed.width() > before.width() * 1.3,
+                "{before:?} -> {zoomed:?}"
+            );
+            assert!(
+                zoomed.center().distance(before.center()) < 4.,
+                "{before:?} -> {zoomed:?}"
+            );
+            super::scroll_at(&mut window, zoomed.center(), -18.);
+            let scrolled = frame(&mut window);
+            assert!(
+                scrolled.top() < zoomed.top() - 8.,
+                "{zoomed:?} -> {scrolled:?}"
+            );
+            assert_eq!(copy_selection(&mut window), "доставки");
+            window.chord(Key::B, Modifiers::COMMAND);
+            window.press(Key::End);
+            for _ in 0..7 {
+                window.chord(Key::ArrowLeft, Modifiers::SHIFT);
+            }
+            window.draw(vec![Event::Text("ня".into())]);
+            window.press(Key::Escape);
+            window.commit();
+            assert_eq!(window.text("headline"), "Срок дня");
+            let [run] = ranges(&window) else {
+                panic!("one range")
+            };
+            assert_eq!((run.start, run.end, run.style.weight), (5, 8, Some(700)));
+        }
+
+        /// Изменение подписи в экземпляре оставляет оригинал и наследование размера на месте.
+        #[test]
+        fn typing_in_an_instance_caption_preserves_the_main_and_future_typography_updates() {
+            let mut window = Window::new();
+            let ops: Vec<Operation> = serde_json::from_value(json!([
+                {"op":"set","id":"cover","fields":{"component":{"type":"main","id":"poster"}}},
+                {"op":"instantiate","component":"poster","parent":"posters","id":"copy","x":400,"y":0}
+            ])).expect("a main and a copy");
+            window.remote(&ops);
+            let id = window
+                .editor
+                .view
+                .state
+                .document
+                .layer("copy")
+                .expect("instance")
+                .children()
+                .iter()
+                .find(|child| child.component.source() == Some("print-a"))
+                .expect("caption")
+                .id
+                .clone();
+            window.editor.canvas.select(&id, false);
+            window.press(Key::Enter);
+            window.chord(Key::A, Modifiers::COMMAND);
+            window.draw(vec![eframe::egui::Event::Text("СЕАНС".into())]);
+            window.press(Key::Escape);
+            window.commit();
+            assert_eq!(window.text("print-a"), "ФОРМА");
+            assert_eq!(window.text(&id), "СЕАНС");
+            window.remote(&[serde_json::from_value(json!({
+                "op":"set","id":"print-a","fields":{"text":"ОРИГИНАЛ","size":28}
+            }))
+            .expect("change the main")]);
+            let current = &window.editor.view.scenes[0]
+                .get(&id)
+                .expect("projected caption")
+                .layer;
+            assert_eq!(current.component.source(), Some("print-a"));
+            let Kind::Text { text, size, .. } = &current.kind else {
+                panic!("text")
+            };
+            assert_eq!(text, "СЕАНС");
+            assert_eq!(*size, 28.);
+        }
+
+        /// В режиме текста все варианты Enter вставляют новый абзац. Запись завершается только по Escape.
+        #[test]
+        fn modified_enter_inserts_paragraphs_and_escape_commits_before_deselecting_and_undoing() {
+            use eframe::egui::Event;
+            for keys in [
+                Modifiers::CTRL,
+                Modifiers::COMMAND | Modifiers::MAC_CMD,
+                Modifiers::COMMAND,
+            ] {
+                let mut window = Window::new();
+                let caption: Operation = serde_json::from_value(json!({"op":"set","id":"headline",
+                    "fields":{"text":"Срок доставки","width":240,"height":110,"size":16,
+                        "ranges":[{"start":5,"end":13,"style":{"weight":500}}]}
+                }))
+                .expect("caption");
+                window.remote(&[caption]);
+                window.editor.canvas.select("headline", false);
+                window.press(Key::Enter);
+                window.draw(vec![Event::Text("Готово".into())]);
+                window.chord(Key::Enter, keys);
+                assert!(window.editor.inline.is_some());
+                assert!(window.editor.pending.is_none());
+                window.draw(vec![Event::Text("сегодня".into())]);
+                window.press(Key::Escape);
+                let undo = window.commit_with_history(None);
+                assert!(window.editor.inline.is_none());
+                assert_eq!(window.editor.canvas.selection, ["headline"]);
+                assert_eq!(window.text("headline"), "Готово\nсегодня");
+                assert_eq!(ranges(&window), []);
+                let revision = window.editor.view.state.revision;
+                window.press(Key::Escape);
+                assert_eq!(window.editor.canvas.selection, [] as [String; 0]);
+                assert!(window.editor.pending.is_none());
+                window.chord(Key::Z, Modifiers::COMMAND);
+                window.commit_with_history(Some((revision, &undo)));
+                assert_eq!(window.text("headline"), "Срок доставки");
+                assert_eq!(ranges(&window)[0].style.weight, Some(500));
+            }
+        }
+
+        /// Первое нажатие Escape закрывает только список шрифтов.
+        #[test]
+        fn escape_closes_the_font_list_before_committing_the_open_caption() {
+            let mut window = select_suffix();
+            window.draw(vec![eframe::egui::Event::Text("Цена".into())]);
+            window.button("Шрифт");
+            window.draw(vec![]);
+            window.press(Key::Escape);
+            window.draw(vec![]);
+            assert!(window.editor.inline.is_some());
+            assert!(window.editor.pending.is_none());
+            window.press(Key::Escape);
+            window.commit();
+            assert_eq!(window.text("headline"), "А👩‍💻 Цена");
+        }
+
+        /// Промежуточный текст не уходит на сервер по первому Escape ни в одном поле.
+        #[test]
+        fn the_inspector_cancels_only_ime_on_the_first_escape_then_commits_the_rest() {
+            use eframe::egui::Event;
+            let mut window = Window::new();
+            window.editor.canvas.select("headline", false);
+            super::scroll_inspector(&mut window);
+            window.button("Текст");
+            window.chord(Key::A, Modifiers::COMMAND);
+            window.draw(vec![Event::Text("Цена".into())]);
+            window.draw(vec![preedit("kan")]);
+            window.press(Key::Escape);
+            assert!(window.editor.pending.is_none());
+            assert_eq!(window.text("headline"), "Афиша");
+            window.draw(vec![Event::Text(" 199".into())]);
+            window.press(Key::Escape);
+            window.commit();
+            assert_eq!(window.text("headline"), "Цена 199");
+        }
+
+        /// Первый ввод заменяет существующую подпись независимо от способа входа.
+        #[test]
+        fn first_input_after_enter_or_double_click_replaces_the_whole_caption_and_undo_restores_it()
+        {
+            use eframe::egui::Event;
+            for keyboard in [false, true] {
+                for undo in [false, true] {
+                    let mut window = Window::new();
+                    let text: Operation =
+                        serde_json::from_value(json!({"op":"set","id":"headline",
+                            "fields":{"text":"Срок доставки","size":20,"width":200,"height":40,
+                                "ranges":[{"start":5,"end":13,"style":{"weight":500}}]}
+                        }))
+                        .expect("caption");
+                    window.remote(&[text]);
+                    let item = window.editor.view.scenes[0]
+                        .get("headline")
+                        .expect("caption");
+                    let center = window
+                        .editor
+                        .canvas
+                        .screen(window.editor.viewport.expect("canvas"), item.bounds)
+                        .center();
+                    window.click(center.x, center.y);
+                    if keyboard {
+                        window.press(Key::Enter);
+                    } else {
+                        window.click(center.x, center.y);
+                    }
+                    assert!(window.editor.inline.is_some());
+                    window.draw(vec![Event::Text("Готово".into())]);
+                    if undo {
+                        window.chord(Key::Z, Modifiers::COMMAND);
+                    }
+                    window.press(Key::Escape);
+                    if undo {
+                        assert!(window.editor.pending.is_none());
+                        assert_eq!(window.text("headline"), "Срок доставки");
+                        assert_eq!(ranges(&window)[0].style.weight, Some(500));
+                    } else {
+                        window.commit();
+                        assert_eq!(window.text("headline"), "Готово");
+                        assert_eq!(ranges(&window), []);
+                    }
+                }
+            }
+        }
+
+        /// Поле в режиме ввода без выделения, с обычным шрифтом и кареткой в конце.
+        fn caret_after(text: &str) -> Window {
+            let mut window = Window::new();
+            let caption: Operation = serde_json::from_value(json!({"op":"set","id":"headline",
+                "fields":{"text": text,"weight":400,"size":22,"width":400,"height":40}
+            }))
+            .expect("caption");
+            window.remote(&[caption]);
+            window.editor.canvas.select("headline", false);
+            window.press(Key::Enter);
+            window.press(Key::End);
+            window
+        }
+
+        /// При втором нажатии жирное начертание выключается только для следующего слова.
+        #[test]
+        fn toggling_bold_at_the_caret_only_affects_new_typing() {
+            use eframe::egui::Event;
+            let mut window = caret_after("Срок");
+            window.chord(Key::B, Modifiers::COMMAND);
+            for part in [" до", "ставки"] {
+                window.draw(vec![Event::Text(part.into())]);
+            }
+            window.chord(Key::B, Modifiers::COMMAND);
+            window.draw(vec![Event::Text(" завтра".into())]);
+            window.press(Key::Escape);
+            window.commit();
+            assert_eq!(window.text("headline"), "Срок доставки завтра");
+            let [bold, regular] = ranges(&window) else {
+                panic!("two weights")
+            };
+            assert_eq!(
+                (bold.start, bold.end, bold.style.weight),
+                (4, 13, Some(700))
+            );
+            assert_eq!(
+                (regular.start, regular.end, regular.style.weight),
+                (13, 20, Some(400))
+            );
+        }
+
+        /// Цвет и курсив в середине подписи не переходят на соседние буквы.
+        #[test]
+        fn caret_toolbar_combines_color_and_italic_inside_a_caption() {
+            use eframe::egui::Event;
+            let mut window = caret_after("Цена ₽");
+            for _ in 0..2 {
+                window.press(Key::ArrowLeft);
+            }
+            enter_metric(&mut window, "HEX", "FF785A");
+            window.chord(Key::I, Modifiers::COMMAND);
+            window.draw(vec![Event::Text(" 199".into())]);
+            window.press(Key::Escape);
+            window.commit();
+            assert_eq!(window.text("headline"), "Цена 199 ₽");
+            let [price] = ranges(&window) else {
+                panic!("one price")
+            };
+            assert_eq!((price.start, price.end), (4, 8));
+            assert_eq!(price.style.italic, Some(true));
+            assert_eq!(price.style.fill.as_deref(), Some("#FF785A"));
+        }
+
+        /// После перемещения, вставки из буфера или начала IME временное начертание отбрасывается.
+        #[test]
+        fn navigating_pasting_and_composing_cancel_pending_caret_styles() {
+            use eframe::egui::{Event, ImeEvent};
+            let mut window = caret_after("Цена");
+            window.chord(Key::B, Modifiers::COMMAND);
+            window.press(Key::Home);
+            window.draw(vec![Event::Text("Новая ".into())]);
+            window.press(Key::End);
+            window.chord(Key::U, Modifiers::COMMAND);
+            window.draw(vec![Event::Paste(" 125".into())]);
+            window.chord(Key::I, Modifiers::COMMAND);
+            window.draw(vec![Event::Ime(ImeEvent::Commit(" ₽".into()))]);
+            window.press(Key::Escape);
+            window.commit();
+            assert_eq!(window.text("headline"), "Новая Цена 125 ₽");
+            assert_eq!(ranges(&window), []);
+        }
+
+        /// Буфер содержит именно текст, который планируется передать оконной системе.
+        fn copy_selection(window: &mut Window) -> String {
+            clipboard_text(window, eframe::egui::Event::Copy)
+        }
+
+        /// При вырезании проверяет и содержимое буфера, и фактическую правку на холсте.
+        fn clipboard_text(window: &mut Window, event: eframe::egui::Event) -> String {
+            use eframe::egui::OutputCommand;
+            super::inspect_frame(window, vec![event])
+                .platform_output
+                .commands
+                .into_iter()
+                .find_map(|command| {
+                    if let OutputCommand::CopyText(text) = command {
+                        Some(text)
+                    } else {
+                        None
+                    }
+                })
+                .expect("copied text")
+        }
+
+        /// Повторяет подпись с разным оформлением слова и цены на стенде Penpot.
+        fn price_caption(two: bool) -> Window {
+            let digits = |start: usize| {
+                json!({"start":start,"end":start+3,"style":{
+                    "weight":700,"size":19,"fill":"#297DFA","decoration":"underline"
+                }})
+            };
+            let (text, ranges, paragraphs) = if two {
+                (
+                    "Цена 199\n199 Цена",
+                    vec![digits(5), digits(9)],
+                    json!([{"index":1,"align":"right","line_height":1.5}]),
+                )
+            } else {
+                ("Цена 199", vec![digits(5)], json!([]))
+            };
+            let mut window = Window::new();
+            let caption: Operation = serde_json::from_value(json!({"op":"set","id":"headline","fields":{
+                "text":text,"ranges":ranges,"weight":600,"size":18,"fill":"#000000",
+                "width":170,"height":110,"line_height":1.2,"text_options":{"paragraphs":paragraphs}
+            }})).expect("caption");
+            window.remote(&[caption]);
+            window.editor.canvas.select("headline", false);
+            window.press(Key::Enter);
+            window
+        }
+
+        /// Проверяет оформление каждого напечатанного символа после выхода с холста.
+        fn check_price(window: &mut Window, text: &str, blue: &[(usize, usize)]) {
+            use etch_core::text::{Decoration, spans};
+            window.press(Key::Escape);
+            window.commit();
+            assert_eq!(window.text("headline"), text);
+            let layer = &window.editor.view.scenes[0]
+                .get("headline")
+                .expect("label")
+                .layer;
+            let base = layer.text_style().expect("text");
+            let mut offset = 0;
+            for (part, local) in spans(text, ranges(window), 0) {
+                let style = base.with(local);
+                for ch in part.chars() {
+                    if ch != '\n' {
+                        let special = blue
+                            .iter()
+                            .any(|&(first, last)| (first..last).contains(&offset));
+                        let (weight, size, color, decoration) = if special {
+                            (700, 19., "#297DFA", Decoration::Underline)
+                        } else {
+                            (600, 18., "#000000", Decoration::None)
+                        };
+                        assert_eq!(style.weight, weight, "offset {offset}");
+                        assert!((style.size - size).abs() < 0.01, "offset {offset}");
+                        assert!(style.fill.eq_ignore_ascii_case(color), "offset {offset}");
+                        assert_eq!(style.decoration, decoration, "offset {offset}");
+                    }
+                    offset += 1;
+                }
+            }
+            assert_eq!(offset, text.chars().count());
+        }
+
+        /// Останавливается на границе цифр с выделением или без него.
+        fn price_digits(window: &mut Window, modifiers: Modifiers) {
+            window.press(Key::End);
+            for _ in 0..3 {
+                window.chord(Key::ArrowLeft, modifiers);
+            }
+        }
+
+        /// В macOS сочетание с ⌘ не должно стирать весь абзац или текст перед выделением.
+        #[test]
+        fn command_delete_removes_a_word_or_the_selection_and_preserves_surrounding_styles() {
+            let command = Modifiers::COMMAND | Modifiers::MAC_CMD;
+            for (edge, key, text, blue) in [
+                (Key::End, Key::Backspace, "Цена ", &[][..]),
+                (Key::Home, Key::Delete, " 199", &[(1, 4)][..]),
+            ] {
+                let mut window = price_caption(false);
+                window.press(edge);
+                window.chord(key, command);
+                check_price(&mut window, text, blue);
+            }
+            let mut window = price_caption(false);
+            window.press(Key::End);
+            window.press(Key::ArrowLeft);
+            window.chord(Key::ArrowLeft, Modifiers::SHIFT);
+            window.chord(Key::Backspace, command);
+            check_price(&mut window, "Цена 19", &[(5, 7)]);
+        }
+
+        /// Граница слова совпадает у выделения, копирования и удаления с обеих сторон переноса.
+        #[test]
+        fn word_commands_select_and_delete_the_same_text_across_a_paragraph_break() {
+            for command in [Modifiers::COMMAND | Modifiers::MAC_CMD, Modifiers::CTRL] {
+                for (arrow, key, selection) in [
+                    (Key::ArrowLeft, Key::Backspace, "199\n"),
+                    (Key::ArrowRight, Key::Delete, "\n199"),
+                ] {
+                    let mut window = price_caption(true);
+                    window.chord(Key::End, command);
+                    window.press(Key::Home);
+                    if key == Key::Delete {
+                        window.press(Key::ArrowLeft);
+                    }
+                    window.chord(arrow, command | Modifiers::SHIFT);
+                    assert_eq!(copy_selection(&mut window), selection);
+                    window.press(if key == Key::Delete {
+                        Key::ArrowLeft
+                    } else {
+                        Key::ArrowRight
+                    });
+                    window.chord(key, command);
+                    check_price(&mut window, "Цена 199 Цена", &[(5, 8)]);
+                }
+            }
+        }
+
+        /// Модификатор с Home или End идёт к границе всего слоя. Без него переход локален.
+        #[test]
+        fn control_and_command_select_a_word_and_reach_both_ends_of_the_caption() {
+            for command in [Modifiers::COMMAND | Modifiers::MAC_CMD, Modifiers::CTRL] {
+                let mut window = price_caption(true);
+                window.chord(Key::Home, command);
+                window.chord(Key::ArrowRight, command | Modifiers::SHIFT);
+                assert_eq!(copy_selection(&mut window), "Цена");
+                window.press(Key::End);
+                window.chord(Key::ArrowLeft, command | Modifiers::SHIFT);
+                assert_eq!(copy_selection(&mut window), "199");
+                window.chord(Key::End, command);
+                window.chord(Key::Home, Modifiers::SHIFT);
+                assert_eq!(copy_selection(&mut window), "199 Цена");
+                window.chord(Key::A, command);
+                assert_eq!(copy_selection(&mut window), "Цена 199\n199 Цена");
+            }
+        }
+
+        /// Отличает вставку табуляции от перехода к другому полю с Shift.
+        #[test]
+        fn tab_inserts_a_character_and_shift_tab_leaves_the_selected_price_untouched() {
+            use eframe::egui::Event;
+            let mut window = price_caption(true);
+            window.press(Key::Home);
+            window.press(Key::Tab);
+            window.draw(vec![Event::Text("До ".into())]);
+            check_price(&mut window, "Цена 199\n\tДо 199 Цена", &[(5, 8), (9, 16)]);
+            let mut window = price_caption(false);
+            price_digits(&mut window, Modifiers::SHIFT);
+            window.chord(Key::Tab, Modifiers::SHIFT);
+            assert!(window.editor.pending.is_none());
+            assert_eq!(window.text("headline"), "Цена 199");
+        }
+
+        /// У поля текста справа сохраняется тот же ввод с ⌘ и переносами из внешнего редактора.
+        #[test]
+        fn the_inspector_normalizes_pasted_lines_and_command_backspace_keeps_the_prefix() {
+            let mut window = Window::new();
+            window.editor.canvas.select("headline", false);
+            super::scroll_inspector(&mut window);
+            window.button("Текст");
+            window.chord(Key::A, Modifiers::COMMAND);
+            window.draw(vec![eframe::egui::Event::Paste("Заказ\r\nЦена 199".into())]);
+            for _ in 0..3 {
+                window.chord(Key::ArrowLeft, Modifiers::SHIFT);
+            }
+            window.chord(Key::Backspace, Modifiers::COMMAND | Modifiers::MAC_CMD);
+            window.press(Key::Escape);
+            window.commit();
+            assert_eq!(window.text("headline"), "Заказ\nЦена ");
+        }
+
+        /// При вводе и вставке проверяем цвет и начертание на месте старого фрагмента.
+        #[test]
+        fn replacing_a_whole_price_or_a_single_digit_uses_the_same_span_as_penpot() {
+            use eframe::egui::Event;
+            for input in [Event::Text("258".into()), Event::Paste("258".into())] {
+                let mut window = price_caption(false);
+                price_digits(&mut window, Modifiers::SHIFT);
+                assert_eq!(copy_selection(&mut window), "199");
+                window.draw(vec![input]);
+                check_price(&mut window, "Цена 258", &[]);
+            }
+            let mut window = price_caption(false);
+            window.press(Key::End);
+            window.press(Key::ArrowLeft);
+            window.chord(Key::ArrowLeft, Modifiers::SHIFT);
+            window.draw(vec![Event::Text("8".into())]);
+            check_price(&mut window, "Цена 189", &[(5, 8)]);
+            let mut window = price_caption(false);
+            window.press(Key::Home);
+            for _ in 0..5 {
+                window.chord(Key::ArrowRight, Modifiers::SHIFT);
+            }
+            window.draw(vec![Event::Text("Итого ".into())]);
+            check_price(&mut window, "Итого 199", &[(0, 9)]);
+        }
+
+        /// В начале нового абзаца используется шрифт его первого фрагмента или последней буквы перед пустым переносом.
+        #[test]
+        fn a_split_price_and_an_existing_paragraph_start_with_their_own_typography() {
+            use eframe::egui::Event;
+            let mut window = price_caption(false);
+            price_digits(&mut window, Modifiers::NONE);
+            window.press(Key::Enter);
+            window.draw(vec![Event::Text("До ".into())]);
+            check_price(&mut window, "Цена \nДо 199", &[(6, 12)]);
+
+            let mut window = price_caption(true);
+            window.press(Key::Home);
+            window.draw(vec![Event::Text("До ".into())]);
+            check_price(&mut window, "Цена 199\nДо 199 Цена", &[(5, 8), (9, 15)]);
+            let Kind::Text { options, .. } = &window.editor.view.scenes[0]
+                .get("headline")
+                .expect("label")
+                .layer
+                .kind
+            else {
+                panic!("text")
+            };
+            let second = options.paragraphs.at(1);
+            assert_eq!(second.align, Some(etch_core::text::Align::Right));
+            assert_eq!(second.line_height, Some(1.5));
+
+            let mut window = price_caption(false);
+            window.press(Key::End);
+            window.chord(Key::Enter, Modifiers::SHIFT);
+            window.draw(vec![Event::Text("+20".into())]);
+            check_price(&mut window, "Цена 199\n+20", &[(5, 8), (9, 12)]);
+        }
+
+        /// CRLF, отдельный CR и LF должны дать ровно три перевода строки и верную позицию после вставки.
+        #[test]
+        fn multiline_clipboard_uses_destination_spans_on_each_side_of_a_split() {
+            use eframe::egui::Event;
+            let mut window = price_caption(false);
+            price_digits(&mut window, Modifiers::NONE);
+            window.draw(vec![Event::Paste("A\r\nB\rC\nD".into())]);
+            window.draw(vec![Event::Text("!".into())]);
+            check_price(&mut window, "Цена A\nB\nC\nD!199", &[(7, 16)]);
+        }
+
+        /// Вырезанные цифры попадают в оформление принимающего слова, прежнее оформление остальных цифр не затронуто.
+        #[test]
+        fn cutting_the_price_into_another_caption_uses_the_destination_word_style() {
+            use eframe::egui::Event;
+            let mut source = price_caption(false);
+            price_digits(&mut source, Modifiers::SHIFT);
+            let text = clipboard_text(&mut source, Event::Cut);
+            assert_eq!(text, "199");
+            check_price(&mut source, "Цена ", &[]);
+            let mut target = price_caption(false);
+            target.press(Key::Home);
+            target.press(Key::ArrowRight);
+            target.press(Key::ArrowRight);
+            target.draw(vec![Event::Paste(text)]);
+            check_price(&mut target, "Це199на 199", &[(8, 11)]);
+        }
+
+        /// Объединение не переносит параметры правого абзаца на левый.
+        #[test]
+        fn a_replacement_across_two_paragraphs_keeps_the_first_paragraph_settings() {
+            use eframe::egui::Event;
+            let mut window = price_caption(true);
+            window.press(Key::Home);
+            for _ in 0..3 {
+                window.press(Key::ArrowRight);
+            }
+            for _ in 0..7 {
+                window.chord(Key::ArrowLeft, Modifiers::SHIFT);
+            }
+            assert_eq!(copy_selection(&mut window), "199\n199");
+            window.draw(vec![Event::Text("58".into())]);
+            check_price(&mut window, "Цена 58 Цена", &[]);
+            let Kind::Text { options, .. } = &window.editor.view.scenes[0]
+                .get("headline")
+                .expect("label")
+                .layer
+                .kind
+            else {
+                panic!("text")
+            };
+            assert!(options.paragraphs.is_empty());
+            let mut window = price_caption(true);
+            window.press(Key::Home);
+            window.press(Key::Backspace);
+            window.draw(vec![Event::Text(" — ".into())]);
+            check_price(&mut window, "Цена 199 — 199 Цена", &[(5, 14)]);
+        }
+
+        /// Удаление и новый ввод отдельными событиями оставляют оформление первого фрагмента пустой строки.
+        #[test]
+        fn emptying_a_styled_paragraph_then_typing_or_pasting_uses_its_first_span() {
+            use eframe::egui::Event;
+            for input in [Event::Text("200".into()), Event::Paste("200".into())] {
+                let mut window = price_caption(true);
+                window.press(Key::Home);
+                window.chord(Key::End, Modifiers::SHIFT);
+                window.press(Key::Backspace);
+                window.press(Key::ArrowUp);
+                window.press(Key::ArrowDown);
+                window.draw(vec![input]);
+                check_price(&mut window, "Цена 199\n200", &[(5, 8), (9, 12)]);
+            }
+            let mut window = price_caption(true);
+            window.chord(Key::Home, Modifiers::COMMAND);
+            for _ in 0..5 {
+                window.chord(Key::ArrowRight, Modifiers::SHIFT);
+            }
+            window.press(Key::Backspace);
+            window.chord(Key::A, Modifiers::COMMAND);
+            window.press(Key::Delete);
+            window.draw(vec![Event::Text("200".into())]);
+            check_price(&mut window, "200", &[(0, 3)]);
+        }
+
+        /// Совпадение строки после набора не отменяет замену выделенного фрагмента и шаг истории.
+        #[test]
+        fn retyping_the_same_digits_changes_only_their_style_and_can_be_undone_and_redone() {
+            use eframe::egui::Event;
+            for redo in [false, true] {
+                let mut window = price_caption(false);
+                price_digits(&mut window, Modifiers::SHIFT);
+                window.draw(vec![Event::Text("199".into())]);
+                window.chord(Key::Z, Modifiers::COMMAND);
+                if redo {
+                    window.chord(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+                    check_price(&mut window, "Цена 199", &[]);
+                } else {
+                    window.press(Key::Escape);
+                    assert!(window.editor.pending.is_none());
+                    assert_eq!(window.text("headline"), "Цена 199");
+                    assert_eq!(ranges(&window)[0].style.weight, Some(700));
+                }
+            }
+        }
+
+        /// Состояние жирного начертания в начале абзаца берётся у первой цифры, цвет и подчёркивание сохраняются.
+        #[test]
+        fn a_caret_toggle_at_the_start_of_a_price_uses_its_weight_and_paint() {
+            use etch_core::text::Decoration;
+            let mut window = price_caption(true);
+            window.press(Key::Home);
+            window.chord(Key::B, Modifiers::COMMAND);
+            window.draw(vec![eframe::egui::Event::Text("9".into())]);
+            window.press(Key::Escape);
+            window.commit();
+            assert_eq!(window.text("headline"), "Цена 199\n9199 Цена");
+            let [_, new, existing] = ranges(&window) else {
+                panic!("three prices")
+            };
+            assert_eq!((new.start, new.end, new.style.weight), (9, 10, Some(400)));
+            assert_eq!(new.style.fill.as_deref(), Some("#297DFA"));
+            assert_eq!(new.style.decoration, Some(Decoration::Underline));
+            assert_eq!(existing.style.weight, Some(700));
+        }
+
+        /// Стрелка перескакивает через всю графему, даже когда расширяет выделение.
+        #[test]
+        fn horizontal_arrows_copy_and_delete_whole_graphemes_in_both_directions() {
+            for (edge, step) in [(Key::Home, Key::ArrowRight), (Key::End, Key::ArrowLeft)] {
+                let mut window = caret_after("Е́👩‍💻Я");
+                window.press(edge);
+                window.press(step);
+                window.chord(step, Modifiers::SHIFT);
+                assert_eq!(copy_selection(&mut window), "👩‍💻");
+                window.press(Key::ArrowRight);
+                window.press(Key::Backspace);
+                window.press(Key::Escape);
+                window.commit();
+                assert_eq!(window.text("headline"), "Е́Я");
+            }
+        }
+
+        /// Передача строки между двумя полями сохраняет оформление места вставки.
+        #[test]
+        fn pasting_a_styled_word_as_plain_text_uses_the_destination_style() {
+            use eframe::egui::Event;
+            let mut source = select_suffix();
+            enter_metric(&mut source, "HEX", "FF785A");
+            source.chord(Key::B, Modifiers::COMMAND);
+            let copied = copy_selection(&mut source);
+            assert_eq!(copied, "БВ");
+            let mut target = caret_after("Цена ₽");
+            target.press(Key::ArrowLeft);
+            target.chord(Key::ArrowLeft, Modifiers::SHIFT);
+            enter_metric(&mut target, "HEX", "007AEB");
+            target.press(Key::ArrowRight);
+            target.draw(vec![Event::Paste(copied)]);
+            target.press(Key::Escape);
+            target.commit();
+            assert_eq!(target.text("headline"), "Цена БВ₽");
+            let [run] = ranges(&target) else {
+                panic!("one blue range")
+            };
+            assert_eq!((run.start, run.end), (4, 7));
+            assert_eq!(run.style.fill.as_deref(), Some("#007AEB"));
+            assert_eq!(run.style.weight, None);
+            assert_eq!(run.style.family, None);
+        }
+
+        /// Подбирает установленный курсив из системных семейств, используемых в Etch.
+        fn installed_italic() -> (&'static str, fontdb::ID) {
+            let db = etch_exchange::fonts::database();
+            [
+                "Arial",
+                "Liberation Sans",
+                "Helvetica",
+                "DejaVu Sans",
+                "Segoe UI",
+                "Noto Sans",
+            ]
+            .into_iter()
+            .chain(
+                db.faces()
+                    .filter(|face| face.style != fontdb::Style::Normal)
+                    .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str())),
+            )
+            .find_map(|family| {
+                let id = db.query(&fontdb::Query {
+                    families: &[fontdb::Family::Name(family)],
+                    style: fontdb::Style::Italic,
+                    ..fontdb::Query::default()
+                })?;
+                let face = db.face(id)?;
+                (face.style != fontdb::Style::Normal && face.weight == fontdb::Weight::NORMAL)
+                    .then_some((family, id))
+            })
+            .expect("installed italic font")
+        }
+
+        /// Считывает параметры последнего фрагмента именно на холсте, исключая поле инспектора.
+        fn painted_price(window: &mut Window) -> eframe::egui::TextFormat {
+            use eframe::egui::Shape;
+            let output = super::inspect_frame(window, vec![]);
+            let canvas = window.editor.viewport.expect("canvas");
+            output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t)
+                        if canvas.intersects(s.clip_rect) && t.galley.text() == "Цена 199" =>
+                    {
+                        t.galley.job.sections.last().map(|section| &section.format)
+                    }
+                    _ => None,
+                })
+                .cloned()
+                .expect("painted price")
+        }
+
+        /// Проверяет видимость сообщения о замене шрифта в открытом инспекторе.
+        fn assert_font_warning(window: &mut Window, warning: &str) {
+            let output = super::inspect_frame(window, vec![]);
+            assert!(output.shapes.iter().any(|s| match &s.shape {
+                eframe::egui::Shape::Text(t) => t.galley.text() == warning,
+                _ => false,
+            }));
+        }
+
+        /// Сверяет файл и индекс начертания, которым окно действительно рисует подпись.
+        fn assert_painted_face(window: &mut Window, face: fontdb::ID) {
+            let format = painted_price(window);
+            assert!(
+                !format.italics,
+                "a matching font must not be synthetically slanted"
+            );
+            let fonts = &window.editor.view.fonts.definitions;
+            let name = &fonts.families[&format.font_id.family][0];
+            let loaded = &fonts.font_data[name];
+            let matched = etch_exchange::fonts::database().with_face_data(face, |bytes, index| {
+                loaded.index == index && loaded.bytes() == bytes
+            });
+            assert_eq!(matched, Some(true));
+        }
+
+        /// В Penpot у латинского курсива отсутствующие русские буквы рисуются обычным Noto Sans.
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn the_cyrillic_fallback_uses_regular_letters_before_and_during_typing() {
+            let primary = ["Futura", "Zapfino"]
+                .into_iter()
+                .find(|f| etch_exchange::fonts::available(f))
+                .expect("Latin italic");
+            let replacement = etch_exchange::fonts::fallback_family().expect("Cyrillic family");
+            let mut window = Window::new();
+            let caption: Operation=serde_json::from_value(json!({"op":"set","id":"headline","fields":{
+                "text":"Цена\nЦена","weight":700,"size":42,"width":258,"height":120,"family":primary,
+                "text_options":{"italic":true},
+                "ranges":[{"start":5,"end":9,"style":{"family":replacement,"italic":false,"weight":400}}]
+            }})).expect("caption");
+            window.remote(&[caption]);
+            window.editor.canvas.select("headline", false);
+            window.editor.canvas.camera.zoom = 1.;
+            let verify = |window: &mut Window| {
+                let area = window.editor.viewport.expect("canvas");
+                let output = super::inspect_frame(window, vec![]);
+                let rows = output
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        eframe::egui::Shape::Text(t)
+                            if area.intersects(s.clip_rect) && t.galley.text().contains("Цена") =>
+                        {
+                            Some(&t.galley)
+                        }
+                        _ => None,
+                    })
+                    .flat_map(|galley| &galley.rows)
+                    .filter(|row| row.text() == "Цена")
+                    .map(|row| {
+                        row.glyphs
+                            .iter()
+                            .map(|g| (g.uv_rect.offset, g.uv_rect.size))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(rows.len(), 2, "{rows:?}");
+                assert_eq!(rows[0], rows[1]);
+            };
+            verify(&mut window);
+            window.press(Key::Enter);
+            verify(&mut window);
+        }
+
+        /// Смена начертания без смены веса должна обновить шрифт и на холсте, и при вводе.
+        #[test]
+        fn choosing_an_installed_face_changes_the_weight_and_slant_of_a_word_or_layer() {
+            let (family, italic) = installed_italic();
+            for fragment in [false, true] {
+                let mut window = Window::new();
+                let weight = if fragment { 700 } else { 400 };
+                let caption: Operation = serde_json::from_value(json!({"op":"set","id":"headline",
+                    "fields":{"text":"Цена 199","weight":weight,"size":22,
+                        "width":200,"height":40,"family":family}
+                }))
+                .expect("caption");
+                window.remote(&[caption]);
+                window.editor.canvas.select("headline", false);
+                if fragment {
+                    let bold = etch_exchange::fonts::database()
+                        .query(&fontdb::Query {
+                            families: &[fontdb::Family::Name(family)],
+                            weight: fontdb::Weight::BOLD,
+                            ..fontdb::Query::default()
+                        })
+                        .expect("bold text");
+                    assert_painted_face(&mut window, bold);
+                    window.press(Key::Enter);
+                    window.press(Key::End);
+                    for _ in 0..3 {
+                        window.chord(Key::ArrowLeft, Modifiers::SHIFT);
+                    }
+                } else {
+                    super::scroll_inspector(&mut window);
+                }
+                window.draw(vec![]);
+                window.button("Начертание");
+                window.draw(vec![]);
+                window.button("400 Курсив");
+                if fragment {
+                    window.press(Key::Escape);
+                }
+                window.commit();
+                let base = window.editor.view.scenes[0]
+                    .get("headline")
+                    .expect("caption")
+                    .layer
+                    .text_style()
+                    .expect("text");
+                assert_eq!(base.family, family);
+                if fragment {
+                    assert_eq!((base.weight, base.italic), (700, false));
+                    let [price] = ranges(&window) else {
+                        panic!("one price")
+                    };
+                    assert_eq!((price.start, price.end), (5, 8));
+                    assert_eq!(
+                        (price.style.weight, price.style.italic),
+                        (Some(400), Some(true))
+                    );
+                } else {
+                    assert_eq!((base.weight, base.italic), (400, true));
+                    assert_eq!(ranges(&window), []);
+                }
+                assert_painted_face(&mut window, italic);
+                window.press(Key::Enter);
+                assert_painted_face(&mut window, italic);
+            }
+        }
+
+        /// Старый ручной ввод остаётся доступен, когда в текущем профиле нет требуемой гарнитуры.
+        #[test]
+        fn a_missing_family_and_weight_can_still_be_entered_in_the_text_inspector() {
+            let mut window = Window::new();
+            window.editor.canvas.select("headline", false);
+            super::scroll_inspector(&mut window);
+            window.button("Шрифт");
+            window.draw(vec![]);
+            enter_metric(&mut window, "Найти шрифт", "Uninstalled Test Sans");
+            window.commit();
+            assert_font_warning(&mut window, "Шрифт не найден, показана замена");
+            enter_metric(&mut window, "Насыщенность", "565");
+            window.commit();
+            let style = window.editor.view.scenes[0]
+                .get("headline")
+                .expect("caption")
+                .layer
+                .text_style()
+                .expect("text");
+            assert_eq!(style.family, "Uninstalled Test Sans");
+            assert_eq!(style.weight, 565);
+        }
+
+        /// Ручной вес сохраняется, даже когда для показа доступен только ближайший вариант.
+        #[test]
+        fn the_inspector_warns_about_an_unavailable_face_without_overwriting_its_weight() {
+            let (family, _) = installed_italic();
+            let mut window = Window::new();
+            let change: Operation = serde_json::from_value(json!({"op":"set","id":"headline",
+                "fields":{"family":family,"weight":1}
+            }))
+            .expect("manual weight");
+            window.remote(&[change]);
+            window.editor.canvas.select("headline", false);
+            super::scroll_inspector(&mut window);
+            assert_font_warning(&mut window, "Нет точного начертания, показана замена");
+            let base = window.editor.view.scenes[0]
+                .get("headline")
+                .expect("caption")
+                .layer
+                .text_style()
+                .expect("text");
+            assert_eq!(base.weight, 1);
+            assert_eq!(base.family, family);
+        }
+
+        /// Если гарнитура не содержит наклонных вариантов, инспектор сообщает об имитации.
+        #[test]
+        fn a_missing_italic_face_keeps_the_requested_slant_visible() {
+            let db = etch_exchange::fonts::database();
+            let regular = db
+                .faces()
+                .filter(|face| {
+                    face.style == fontdb::Style::Normal && face.weight == fontdb::Weight::NORMAL
+                })
+                .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str()))
+                .find(|&family| {
+                    !db.faces().any(|face| {
+                        face.style != fontdb::Style::Normal
+                            && face.families.iter().any(|(name, _)| name == family)
+                    })
+                });
+            let family = regular.unwrap_or("Missing test family");
+            let mut window = Window::new();
+            let caption: Operation = serde_json::from_value(json!({"op":"set","id":"headline",
+                "fields":{"text":"Цена 199","weight":400,"family":family,
+                    "text_options":{"italic":true},"width":200,"height":40,"size":22}
+            }))
+            .expect("caption");
+            window.remote(&[caption]);
+            window.editor.canvas.select("headline", false);
+            super::scroll_inspector(&mut window);
+            let warning = if regular.is_some() {
+                "У гарнитуры нет курсива, наклон имитируется"
+            } else {
+                "Шрифт не найден, показана замена"
+            };
+            assert_font_warning(&mut window, warning);
+            assert!(painted_price(&mut window).italics);
+        }
+
+        /// Малый масштаб не должен при входе в поле растягивать подпись на соседнюю кнопку.
+        #[test]
+        fn zoomed_out_captions_keep_their_size_and_wrapping_on_entry() {
+            use eframe::egui::{Event, Shape};
+            let frame = |window: &mut Window, content: &str| {
+                let output = super::inspect_frame(window, vec![]);
+                let canvas = window.editor.viewport.expect("canvas");
+                let button = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Rect(shape) if shape.fill == crate::style::color("#7A55CC") => {
+                            Some(shape.rect)
+                        }
+                        _ => None,
+                    })
+                    .expect("painted button");
+                let caption = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(t)
+                            if canvas.intersects(s.clip_rect) && t.galley.text() == content =>
+                        {
+                            Some(t)
+                        }
+                        _ => None,
+                    })
+                    .expect("caption");
+                assert_eq!(caption.galley.rows.len(), 1);
+                let ink = caption.galley.mesh_bounds.translate(caption.pos.to_vec2());
+                assert!(ink.right() < button.left(), "{ink:?} / {button:?}");
+                (caption.galley.size().x, button)
+            };
+            for zoom in [0.25, 0.5] {
+                for growth in ["fixed", "auto_width"] {
+                    let mut window = Window::new();
+                    let content = "Срок доставки";
+                    let operations: Vec<Operation> = serde_json::from_value(json!([
+                        {"op":"set","id":"headline",
+                            "fields":{"text":content,"size":16,"weight":400,"width":142,"height":24,
+                            "text_options":{"growth":growth}}},
+                        {"op":"insert","parent":"listing","layer":{
+                            "id":"order-button","name":"Купить","kind":{"type":"rectangle"},
+                            "bounds":{"x":170,"y":56,"width":80,"height":34},"fill":"#7A55CC",
+                            "click":{"action":"navigate","target":"event"}}}
+                    ]))
+                    .expect("caption and button");
+                    window.remote(&operations);
+                    let bounds = window.editor.view.scenes[0]
+                        .get("headline")
+                        .expect("caption")
+                        .bounds;
+                    let camera = &mut window.editor.canvas.camera;
+                    camera.zoom = zoom;
+                    camera.x = bounds.x - 180. / zoom;
+                    camera.y = bounds.y - 200. / zoom;
+                    window.editor.canvas.select("headline", false);
+                    let (width, button) = frame(&mut window, content);
+                    window.press(Key::Enter);
+                    let (editing_width, neighbor) = frame(&mut window, content);
+                    assert_eq!(neighbor, button);
+                    assert!(
+                        (editing_width - width).abs() < 2.,
+                        "{growth}: {width} -> {editing_width}"
+                    );
+                    window.draw(vec![Event::Text("Срок оплаты".into())]);
+                    let (changed, neighbor) = frame(&mut window, "Срок оплаты");
+                    assert_eq!(neighbor, button);
+                    window.press(Key::Escape);
+                    window.commit();
+                    let (saved, neighbor) = frame(&mut window, "Срок оплаты");
+                    assert_eq!(neighbor, button);
+                    assert!((changed - saved).abs() < 2.);
+                    window.click(button.center().x, button.center().y);
+                    assert_eq!(window.editor.canvas.selection, ["order-button"]);
+                }
+            }
+        }
+
         #[test]
         fn first_keystroke_replaces_the_whole_new_text_template_only_once() {
             use eframe::egui::{Event, Vec2};
@@ -11656,14 +19977,14 @@ mod tests {
             let id = create_text(&mut window, Vec2::ZERO);
             window.draw(vec![Event::Text("Пример".into())]);
             window.draw(vec![Event::Text(" акцент".into())]);
-            window.chord(Key::Enter, Modifiers::COMMAND);
+            window.press(Key::Escape);
             window.commit();
             assert_eq!(window.text(&id), "Пример акцент");
 
             window.press(Key::Enter);
             window.press(Key::Home);
             window.draw(vec![Event::Text("⭐ ".into())]);
-            window.chord(Key::Enter, Modifiers::COMMAND);
+            window.press(Key::Escape);
             window.commit();
             assert_eq!(window.text(&id), "⭐ Пример акцент");
         }
@@ -11675,7 +19996,7 @@ mod tests {
             let id = create_text(&mut window, vec2(240., 55.));
             window.draw(vec![Event::Paste("А👩‍💻 БВ".into())]);
             window.chord(Key::Z, Modifiers::COMMAND);
-            window.chord(Key::Enter, Modifiers::COMMAND);
+            window.press(Key::Escape);
             assert!(window.editor.inline.is_none());
             assert!(window.editor.pending.is_none());
             assert_eq!(window.text(&id), "Текст");
@@ -11684,9 +20005,47 @@ mod tests {
             window.press(Key::End);
             window.chord(Key::ArrowLeft, Modifiers::SHIFT);
             window.draw(vec![Event::Paste("ты".into())]);
-            window.chord(Key::Enter, Modifiers::COMMAND);
+            window.press(Key::Escape);
             window.commit();
             assert_eq!(window.text(&id), "Тексты");
+        }
+
+        /// Полужирный вариант 600 в Penpot переключается в 700. Шаг изменения кегля равен одной единице.
+        #[test]
+        fn keyboard_shortcuts_bolden_a_semibold_price_and_resize_just_the_selected_digits() {
+            let mut window = Window::new();
+            let caption: Operation = serde_json::from_value(json!({"op":"set","id":"headline",
+                "fields":{"text":"Цена 199","weight":600,"size":18,"ranges":[]}
+            }))
+            .expect("caption");
+            window.remote(&[caption]);
+            window.editor.canvas.select("headline", false);
+            window.press(Key::Enter);
+            window.press(Key::End);
+            for _ in 0..3 {
+                window.chord(Key::ArrowLeft, Modifiers::SHIFT);
+            }
+            window.chord(Key::B, Modifiers::COMMAND);
+            let modifiers = Modifiers::COMMAND | Modifiers::SHIFT;
+            window.chord(Key::Period, modifiers);
+            window.chord(Key::Comma, modifiers);
+            window.chord(Key::Period, modifiers);
+            assert_eq!(copy_selection(&mut window), "199");
+            window.press(Key::Escape);
+            window.commit();
+            assert_eq!(window.text("headline"), "Цена 199");
+            let layer = &window.editor.view.scenes[0]
+                .get("headline")
+                .expect("label")
+                .layer;
+            let base = layer.text_style().expect("text");
+            let [price] = ranges(&window) else {
+                panic!("one price")
+            };
+            assert_eq!((price.start, price.end), (5, 8));
+            assert_eq!((base.weight, price.style.weight), (600, Some(700)));
+            assert!((base.size - 18.).abs() < 0.01);
+            assert_eq!(price.style.size, Some(19.));
         }
 
         #[test]
@@ -11707,7 +20066,7 @@ mod tests {
                 },
                 Event::Text("%".into()),
             ]);
-            window.chord(Key::Enter, Modifiers::COMMAND);
+            window.press(Key::Escape);
             window.commit();
             assert_eq!(window.text("headline"), "А👩‍💻 БВ");
             let [run] = ranges(&window) else {
@@ -11734,10 +20093,11 @@ mod tests {
             window.draw(vec![]);
             window.chord(Key::A, Modifiers::COMMAND);
             window.chord(Key::U, Modifiers::COMMAND);
+            window.button("Дополнительные параметры текста");
             window.button("Подчеркнуть");
             window.button("Зачеркнуть");
             window.chord(Key::Z, Modifiers::COMMAND);
-            window.chord(Key::Enter, Modifiers::COMMAND);
+            window.press(Key::Escape);
             window.commit();
             assert_eq!(window.text("headline"), "АБВГ");
             assert_eq!(ranges(&window).len(), 3);
@@ -11759,7 +20119,7 @@ mod tests {
         }
 
         #[test]
-        fn the_formatting_toolbar_stays_on_the_canvas_at_the_minimum_window_size() {
+        fn text_fields_stay_in_the_right_inspector_at_the_minimum_window_size() {
             use eframe::egui;
             let mut window = select_suffix();
             let input = egui::RawInput {
@@ -11805,17 +20165,754 @@ mod tests {
                     "{label} at {button:?}, canvas {area:?}"
                 );
             }
+            for label in [
+                "Размер",
+                "Интерлиньяж",
+                "Трекинг",
+                "По центру",
+                "По ширине",
+                "Дополнительные параметры текста",
+            ] {
+                let button = nodes
+                    .iter()
+                    .find(|(_, n)| n.label() == Some(label))
+                    .and_then(|(_, n)| n.bounds())
+                    .expect("accessible button");
+                assert!(
+                    button.x0 >= f64::from(area.right()) && button.x1 <= 940.,
+                    "{label} at {button:?}, canvas {area:?}"
+                );
+            }
+        }
+
+        /// Заполняет числовое поле поверх выделения, как при редактировании с клавиатуры.
+        fn enter_metric(window: &mut Window, name: &str, value: &str) {
+            window.button(name);
+            window.chord(Key::A, Modifiers::COMMAND);
+            window.draw(vec![eframe::egui::Event::Text(value.into())]);
+            window.press(Key::Enter);
+        }
+
+        /// Готовит выделение второго абзаца только командами окна.
+        fn middle_paragraph() -> Window {
+            let mut window = Window::new();
+            let caption: Operation = serde_json::from_value(json!({"op":"set","id":"headline",
+                "fields":{"text":"Доставка\nСрок оплаты\nИтого","width":240,"height":110,"size":16,
+                    "weight":400,"line_height":1.2}
+            }))
+            .expect("caption");
+            window.remote(&[caption]);
+            window.editor.canvas.select("headline", false);
+            window.editor.canvas.camera.zoom = 1.;
+            window.press(Key::Enter);
+            window.press(Key::End);
+            window.press(Key::ArrowUp);
+            window.press(Key::End);
+            window.chord(Key::Home, Modifiers::SHIFT);
+            assert_eq!(copy_selection(&mut window), "Срок оплаты");
+            window
+        }
+
+        /// Считывает границы строк, которые egui действительно рисует в открытом поле.
+        fn draft_rows(window: &mut Window, text: &str) -> Vec<eframe::egui::Rect> {
+            let output = super::inspect_frame(window, vec![]);
+            let canvas = window.editor.viewport.expect("canvas");
+            output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    eframe::egui::Shape::Text(t)
+                        if canvas.intersects(s.clip_rect) && t.galley.text() == text =>
+                    {
+                        Some(
+                            t.galley
+                                .rows
+                                .iter()
+                                .map(|r| r.rect().translate(t.pos.to_vec2()))
+                                .collect(),
+                        )
+                    }
+                    _ => None,
+                })
+                .expect("visible rows")
+        }
+
+        /// В редакторе и после подтверждения растягиваются только внутренние пробелы.
+        #[test]
+        fn justify_in_the_inspector_expands_spaces_and_preserves_the_final_line_and_caret() {
+            use eframe::egui::Shape;
+            let mut window = Window::new();
+            let text =
+                "Три заказа прибудут сегодня после семнадцати часов. Срок оплаты заказа изменён.";
+            let caption: Operation =
+                serde_json::from_value(json!({"op":"set","id":"headline","fields":{
+                    "text":text,"size":16,"weight":400,"width":240,"height":120,
+                    "text_options":{"align":"left"}
+                }}))
+                .expect("caption");
+            window.remote(&[caption]);
+            window.editor.canvas.select("headline", false);
+            window.editor.canvas.camera.zoom = 1.;
+            window.press(Key::Enter);
+            window.draw(vec![]);
+            let galley = |window: &mut Window| {
+                let output = super::inspect_frame(window, vec![]);
+                output
+                    .shapes
+                    .into_iter()
+                    .find_map(|s| match s.shape {
+                        Shape::Text(t) if t.galley.text() == text => Some((t.pos, t.galley)),
+                        _ => None,
+                    })
+                    .expect("editable caption")
+            };
+            let (_, before) = galley(&mut window);
+            window.button("По ширине");
+            let (origin, after) = galley(&mut window);
+            assert_eq!(before.rows.len(), after.rows.len());
+            assert!(after.rows.len() > 2);
+            let first = &after.rows[0];
+            let end = first
+                .glyphs
+                .iter()
+                .rfind(|g| !g.chr.is_whitespace())
+                .expect("word");
+            assert!((end.max_x() - 240.).abs() < 1.);
+            let initial = &before.rows[0];
+            let old = initial
+                .glyphs
+                .iter()
+                .rfind(|g| !g.chr.is_whitespace())
+                .expect("end");
+            let shift = end.pos.x - old.pos.x;
+            let before_x = initial.visuals.mesh.vertices[old.first_vertex as usize]
+                .pos
+                .x;
+            let after_x = first.visuals.mesh.vertices[end.first_vertex as usize].pos.x;
+            assert!((after_x - before_x - shift).abs() < 0.01);
+            assert!((first.size.x - initial.size.x - shift).abs() < 0.01);
+            let increments = initial
+                .glyphs
+                .iter()
+                .zip(&first.glyphs)
+                .map(|(a, b)| b.advance_width - a.advance_width)
+                .sum::<f32>();
+            assert!((increments - shift).abs() < 0.01);
+            assert!(after.rows.last().expect("last").size.x < 240.);
+            for (initial, shifted) in before.rows[0].glyphs.iter().zip(&first.glyphs) {
+                if !shifted.chr.is_whitespace() {
+                    assert!((initial.advance_width - shifted.advance_width).abs() < 0.01);
+                }
+            }
+            window.click(
+                origin.x + end.pos.x + 0.1,
+                origin.y + first.rect().center().y,
+            );
+            window.chord(Key::ArrowRight, Modifiers::SHIFT);
+            assert_eq!(copy_selection(&mut window), end.chr.to_string());
+            window.press(Key::Escape);
+            window.commit();
+            let layer = &window.editor.view.scenes[0]
+                .get("headline")
+                .expect("label")
+                .layer;
+            let lines = layer.positioned_lines().expect("lines");
+            assert!(
+                lines.iter().any(|l| !l.text.trim().is_empty()
+                    && (l.bounds.x + l.bounds.width - 240.).abs() < 0.1)
+            );
+        }
+
+        /// Выделение не пропадает при смене полей, нажатие мышью учитывает смещение строки.
+        #[test]
+        fn centering_a_selected_paragraph_keeps_cursor_hit_testing_and_neighboring_rows() {
+            use eframe::egui::Event;
+            let mut window = middle_paragraph();
+            window.button("По центру");
+            enter_metric(&mut window, "Интерлиньяж", "1,5");
+            assert!(window.editor.pending.is_none());
+            assert_eq!(copy_selection(&mut window), "Срок оплаты");
+            let rows = draft_rows(&mut window, "Доставка\nСрок оплаты\nИтого");
+            assert_eq!(rows.len(), 3);
+            assert!(
+                (rows[1].center().x - rows[0].left() - 120.).abs() < 1.0,
+                "{rows:?}"
+            );
+            assert!((rows[0].left() - rows[2].left()).abs() < 1.0);
+            assert!((rows[1].height() - 24.).abs() < 1.);
+            window.click(rows[1].left() + 0.5, rows[1].center().y);
+            window.draw(vec![Event::Text("Новый ".into())]);
+            window.press(Key::Escape);
+            window.commit();
+            assert_eq!(
+                window.text("headline"),
+                "Доставка\nНовый Срок оплаты\nИтого"
+            );
+            let layer = &window.editor.view.scenes[0]
+                .get("headline")
+                .expect("label")
+                .layer;
+            let lines = layer.positioned_lines().expect("positions");
+            assert_eq!(lines.len(), 3);
+            assert!(lines[0].bounds.x.abs() < 0.01 && lines[2].bounds.x.abs() < 0.01);
+            assert!((lines[1].bounds.x + lines[1].bounds.width / 2. - 120.).abs() < 0.01);
+            assert!((lines[1].bounds.height - 24.).abs() < 0.01);
+            assert!((lines[0].bounds.height - 19.2).abs() < 0.01);
+            super::scroll_inspector(&mut window);
+            window.button("Слева");
+            window.commit();
+            let layer = &window.editor.view.scenes[0]
+                .get("headline")
+                .expect("label")
+                .layer;
+            let lines = layer.positioned_lines().expect("positions");
+            assert!(lines.iter().all(|l| l.bounds.x.abs() < 0.01));
+            assert!((lines[1].bounds.height - 24.).abs() < 0.01);
+        }
+
+        /// Повторяет жесты Penpot в правом инспекторе и проверяет каждую букву после фиксации.
+        #[test]
+        fn the_text_inspector_underlines_and_colors_only_the_selected_word_in_a_centered_paragraph()
+        {
+            use etch_core::text::{Decoration, spans};
+            let mut window = middle_paragraph();
+            window.button("По центру");
+            enter_metric(&mut window, "Интерлиньяж", "1.5");
+            window.press(Key::Home);
+            for _ in 0..4 {
+                window.chord(Key::ArrowRight, Modifiers::SHIFT);
+            }
+            assert_eq!(copy_selection(&mut window), "Срок");
+            window.button("Дополнительные параметры текста");
+            window.draw(vec![]);
+            let button = window.controls["Подчёркнутый"];
+            assert!(button.x >= window.editor.viewport.expect("canvas").right());
+            window.button("Подчёркнутый");
+            enter_metric(&mut window, "HEX", "297DFA");
+            assert!(window.editor.pending.is_none());
+            assert_eq!(copy_selection(&mut window), "Срок");
+            window.press(Key::Escape);
+            window.commit();
+            let layer = &window.editor.view.scenes[0]
+                .get("headline")
+                .expect("label")
+                .layer;
+            let Kind::Text {
+                options,
+                ranges,
+                text,
+                ..
+            } = &layer.kind
+            else {
+                panic!("text");
+            };
+            let base = layer.text_style().expect("caption");
+            let mut index = 0;
+            for (part, local) in spans(text, ranges, 0) {
+                let style = base.with(local);
+                for _ in part.chars() {
+                    if (9..13).contains(&index) {
+                        assert!(style.fill.eq_ignore_ascii_case("#297dfa"));
+                        assert_eq!(style.decoration, Decoration::Underline);
+                    } else {
+                        assert_eq!(style.decoration, Decoration::None);
+                        assert_eq!(style.fill, base.fill);
+                    }
+                    index += 1;
+                }
+            }
+            assert_eq!(index, 26);
+            let paragraph = options.paragraphs.at(1);
+            assert_eq!(paragraph.align, Some(etch_core::text::Align::Center));
+            assert_eq!(paragraph.line_height, Some(1.5));
+        }
+
+        /// Разделение строки по каретке копирует её оформление, в том числе в пустую строку.
+        #[test]
+        fn a_caret_paragraph_edit_survives_splitting_and_local_undo_redo() {
+            use eframe::egui::Event;
+            let mut window = middle_paragraph();
+            window.press(Key::End);
+            window.button("Справа");
+            window.press(Key::Enter);
+            window.draw(vec![Event::Text("Сборка".into())]);
+            window.chord(Key::Z, Modifiers::COMMAND);
+            window.chord(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+            window.press(Key::Escape);
+            window.commit();
+            assert_eq!(
+                window.text("headline"),
+                "Доставка\nСрок оплаты\nСборка\nИтого"
+            );
+            let layer = &window.editor.view.scenes[0]
+                .get("headline")
+                .expect("label")
+                .layer;
+            let lines = layer.positioned_lines().expect("positions");
+            assert_eq!(lines.len(), 4);
+            for (index, line) in lines.iter().enumerate() {
+                if index == 1 || index == 2 {
+                    assert!((line.bounds.x + line.bounds.width - 240.).abs() < 0.01);
+                } else {
+                    assert!(line.bounds.x.abs() < 0.01);
+                }
+            }
+        }
+
+        /// Одновременная смена направления и абзацной настройки на сервере вызывает конфликт.
+        #[test]
+        fn remote_paragraph_edits_are_not_overwritten_without_confirmation() {
+            let mut window = middle_paragraph();
+            window.button("По центру");
+            let remote: Operation = serde_json::from_value(json!({"op":"set","id":"headline",
+                "fields":{"text_options":{"paragraphs":[{"index":1,"direction":"rtl"}]}}
+            }))
+            .expect("remote style");
+            window.remote(&[remote]);
+            window.press(Key::Escape);
+            window.draw(vec![]);
+            window.press(Key::Escape);
+            assert!(window.editor.inline.is_some());
+            assert!(window.editor.pending.is_none());
+            window.button("Отбросить черновик");
+            assert!(window.editor.inline.is_none());
+            let layer = &window.editor.view.scenes[0]
+                .get("headline")
+                .expect("label")
+                .layer;
+            let Kind::Text { options, .. } = &layer.kind else {
+                panic!("text")
+            };
+            let middle = options.paragraphs.at(1);
+            assert_eq!(middle.direction, Some(etch_core::text::Direction::Rtl));
+            assert_eq!(middle.align, None);
+        }
+
+        /// Первое значение смешанного выделения можно применить ко всей строке без промежуточного изменения.
+        #[test]
+        fn mixed_metrics_can_be_unified_to_the_first_value_without_changing_the_ink() {
+            use etch_core::text::spans;
+            let mut window = Window::new();
+            let caption: Operation = serde_json::from_value(json!({"op":"set","id":"headline",
+                "fields":{"text":"Цена 199","weight":400,"size":16,"line_height":1.2,"tracking":0,
+                    "width":200,"height":40,"ranges":[{"start":5,"end":8,"style":{"size":24,
+                    "line_height":1.5,"tracking":2.5,"fill":"#297DFA"}}]}
+            }))
+            .expect("caption");
+            window.remote(&[caption]);
+            window.editor.canvas.select("headline", false);
+            window.press(Key::Enter);
+            window.draw(vec![]);
+            enter_metric(&mut window, "Размер", "16");
+            enter_metric(&mut window, "Интерлиньяж", "1,2");
+            enter_metric(&mut window, "Трекинг", "0");
+            assert_eq!(copy_selection(&mut window), "Цена 199");
+            window.press(Key::Escape);
+            window.commit();
+            let layer = &window.editor.view.scenes[0]
+                .get("headline")
+                .expect("label")
+                .layer;
+            let base = layer.text_style().expect("text");
+            for (part, local) in spans("Цена 199", ranges(&window), 0) {
+                let style = base.with(local);
+                assert!((style.size - 16.).abs() < 0.01);
+                assert!((style.line_height - 1.2).abs() < 0.01);
+                assert!(style.tracking.abs() < 0.01);
+                if part.contains("199") {
+                    assert_eq!(style.fill, "#297DFA");
+                }
+            }
+        }
+
+        /// Общий размер меняется сразу у всех фрагментов, сохраняя цвет, трекинг и начертания.
+        #[test]
+        fn changing_the_layer_size_unifies_mixed_ranges_and_keeps_other_properties() {
+            let mut window = Window::new();
+            let caption: Operation = serde_json::from_value(json!({"op":"set","id":"headline",
+                "fields":{"text":"Цена 199","weight":400,"size":16,
+                    "width":200,"height":40,"ranges":[{"start":5,"end":8,"style":{"size":24,
+                    "weight":700,"tracking":2.5,"fill":"#297DFA"}}]}
+            }))
+            .expect("caption");
+            window.remote(&[caption]);
+            window.editor.canvas.select("headline", false);
+            super::scroll_inspector(&mut window);
+            enter_metric(&mut window, "Размер", "18");
+            window.commit();
+            let layer = &window.editor.view.scenes[0]
+                .get("headline")
+                .expect("label")
+                .layer;
+            let base = layer.text_style().expect("text");
+            let [price] = ranges(&window) else {
+                panic!("one price")
+            };
+            let local = base.with(Some(&price.style));
+            assert!((base.size - 18.).abs() < 0.01);
+            assert!((local.size - 18.).abs() < 0.01);
+            assert_eq!(local.fill, "#297DFA");
+            assert_eq!(local.weight, 700);
+            assert!((local.tracking - 2.5).abs() < 0.01);
+        }
+
+        /// Несколько ручных правок одного фрагмента должны попасть в документ одновременно.
+        #[test]
+        fn exact_metrics_and_case_apply_only_to_the_selected_word_on_commit() {
+            let mut window = select_suffix();
+            enter_metric(&mut window, "HEX", "FF785A");
+            window.draw(vec![]);
+            enter_metric(&mut window, "Размер", "24,5");
+            enter_metric(&mut window, "Насыщенность", "550");
+            enter_metric(&mut window, "Интерлиньяж", "1.5");
+            enter_metric(&mut window, "Трекинг", "-0,75");
+            window.button("Нижний регистр");
+            assert!(window.editor.pending.is_none());
+            assert_eq!(ranges(&window), []);
+            window.press(Key::Escape);
+            window.commit();
+            assert_eq!(window.text("headline"), "А👩‍💻 БВ");
+            let [run] = ranges(&window) else {
+                panic!("one range")
+            };
+            assert_eq!((run.start, run.end), (5, 7));
+            assert_eq!(run.style.fill.as_deref(), Some("#FF785A"));
+            assert_eq!(run.style.size, Some(24.5));
+            assert_eq!(run.style.weight, Some(550));
+            assert_eq!(run.style.line_height, Some(1.5));
+            assert_eq!(run.style.tracking, Some(-0.75));
+            assert_eq!(run.style.case, Some(etch_core::text::LetterCase::Lowercase));
+        }
+
+        /// Выбирает доступное семейство из списка по неполному имени с изменённым регистром.
+        fn search_font(window: &mut Window) -> &'static str {
+            let family = etch_exchange::fonts::database()
+                .faces()
+                .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str()))
+                .find(|name| {
+                    name.len() > 5 && name.chars().all(|c| c.is_ascii_alphabetic() || c == ' ')
+                })
+                .expect("installed family");
+            window.draw(vec![]);
+            window.button("Найти шрифт");
+            window.draw(vec![eframe::egui::Event::Text(family.to_uppercase())]);
+            window.draw(vec![]);
+            window.button(family);
+            family
+        }
+
+        /// При смене гарнитуры её обычное начертание применяется и к смешанной строке, и к выбранной цене.
+        #[test]
+        fn choosing_an_installed_family_uses_its_regular_face_and_keeps_mixed_sizes_and_ink() {
+            let (family, _) = installed_italic();
+            for fragment in [false, true] {
+                let mut window = Window::new();
+                let caption: Operation = serde_json::from_value(json!({"op":"set","id":"headline",
+                    "fields":{"text":"Цена 199","weight":400,"family":"Archive Family","size":18,
+                        "width":240,"height":110,"ranges":[{"start":5,"end":8,"style":{
+                            "size":24,"italic":true,"weight":700,"fill":"#297DFA","decoration":"underline"
+                        }}]}
+                })).expect("caption");
+                window.remote(&[caption]);
+                window.editor.canvas.select("headline", false);
+                if fragment {
+                    window.press(Key::Enter);
+                    window.press(Key::End);
+                    for _ in 0..3 {
+                        window.chord(Key::ArrowLeft, Modifiers::SHIFT);
+                    }
+                } else {
+                    super::scroll_inspector(&mut window);
+                }
+                window.draw(vec![]);
+                window.button("Шрифт");
+                window.draw(vec![]);
+                window.button("Найти шрифт");
+                window.draw(vec![eframe::egui::Event::Text(family.to_owned())]);
+                window.draw(vec![]);
+                window.button(family);
+                if fragment {
+                    window.press(Key::Escape);
+                }
+                window.commit();
+                let layer = &window.editor.view.scenes[0]
+                    .get("headline")
+                    .expect("caption")
+                    .layer;
+                let base = layer.text_style().expect("text");
+                assert_eq!(
+                    base.family,
+                    if fragment { "Archive Family" } else { family }
+                );
+                let [run] = ranges(&window) else {
+                    panic!("one price")
+                };
+                assert_eq!((run.start, run.end), (5, 8));
+                let price = base.with(Some(&run.style));
+                assert_eq!(price.family, family);
+                assert_eq!((price.weight, price.italic), (400, false));
+                assert_eq!(price.size.to_bits(), 24_f32.to_bits());
+                assert_eq!(price.fill, "#297DFA");
+                assert_eq!(price.decoration, etch_core::text::Decoration::Underline);
+                assert_eq!(base.size.to_bits(), 18_f32.to_bits());
+            }
+        }
+
+        /// После выбора гарнитуры у всей подписи окрашенный фрагмент наследует её без лишней копии.
+        #[test]
+        fn font_search_works_for_a_selection_and_for_the_underlying_layer() {
+            let mut window = select_suffix();
+            enter_metric(&mut window, "HEX", "297DFA");
+            window.button("Шрифт");
+            let family = search_font(&mut window);
+            window.press(Key::Escape);
+            window.commit();
+            let [run] = ranges(&window) else {
+                panic!("one range")
+            };
+            assert_eq!((run.start, run.end), (5, 7));
+            assert_eq!(run.style.family.as_deref(), Some(family));
+            let base = |window: &Window| {
+                window.editor.view.scenes[0]
+                    .get("headline")
+                    .expect("label")
+                    .layer
+                    .text_style()
+                    .expect("text")
+                    .family
+                    .to_owned()
+            };
+            assert_eq!(base(&window), "Uninstalled font");
+            super::scroll_inspector(&mut window);
+            window.button("Шрифт");
+            assert_eq!(search_font(&mut window), family);
+            window.commit();
+            assert_eq!(base(&window), family);
+            let [run] = ranges(&window) else {
+                panic!("one price")
+            };
+            assert_eq!((run.start, run.end), (5, 7));
+            assert_eq!(run.style.family, None);
+            assert_eq!(run.style.fill.as_deref(), Some("#297DFA"));
+        }
+
+        /// Связь со стилем действует до первой ручной правки метрик и не снимает цвет фрагмента.
+        #[test]
+        fn applying_a_shared_style_to_a_word_keeps_paint_and_manual_edits_keep_its_metrics() {
+            for manual in [false, true] {
+                let mut window = select_suffix();
+                let style = |weight| {
+                    serde_json::from_value(json!({
+                    "op":"set_typography","id":"caption-title","style":{"name":"Выноска","family":"Inter",
+                    "size":22,"weight":weight,"line_height":1.5,"tracking":0.5,"italic":true}
+                })).expect("style")
+                };
+                window.remote(&[style(550)]);
+                enter_metric(&mut window, "HEX", "FF785A");
+                window.button("РЕСУРСЫ");
+                window.draw(vec![]);
+                window.button("Выноска");
+                window.draw(vec![]);
+                if manual {
+                    enter_metric(&mut window, "Размер", "23");
+                }
+                window.press(Key::Escape);
+                window.commit();
+                window.remote(&[style(300)]);
+                let layer = &window.editor.view.scenes[0]
+                    .get("headline")
+                    .expect("caption")
+                    .layer;
+                let Kind::Text { ranges, .. } = &layer.kind else {
+                    panic!("text")
+                };
+                let [run] = ranges.as_slice() else {
+                    panic!("one range")
+                };
+                assert_eq!((run.start, run.end), (5, 7));
+                assert_eq!(
+                    run.style.typography.as_deref(),
+                    (!manual).then_some("caption-title")
+                );
+                assert_eq!(run.style.size, Some(if manual { 23. } else { 22. }));
+                assert_eq!(run.style.weight, Some(if manual { 550 } else { 300 }));
+                assert_eq!(run.style.fill.as_deref(), Some("#FF785A"));
+                assert_eq!(run.style.italic, Some(true));
+                assert_eq!(run.style.tracking, Some(0.5));
+            }
+        }
+
+        /// Возвращает именно цвета вершин видимого поля в момент нажатия клавиши.
+        fn draft_colors(
+            window: &mut Window,
+            text: &str,
+            events: Vec<eframe::egui::Event>,
+        ) -> Vec<Vec<eframe::egui::Color32>> {
+            let frame = super::inspect_frame(window, events);
+            let galley = frame
+                .shapes
+                .into_iter()
+                .find_map(|s| match s.shape {
+                    eframe::egui::Shape::Text(t) if t.galley.text() == text => Some(t.galley),
+                    _ => None,
+                })
+                .expect("visible draft");
+            galley
+                .rows
+                .iter()
+                .flat_map(|row| {
+                    row.glyphs.iter().map(|glyph| {
+                        if glyph.uv_rect.is_nothing() {
+                            return vec![];
+                        }
+                        let at = glyph.first_vertex as usize;
+                        row.visuals.mesh.vertices[at..at + 4]
+                            .iter()
+                            .map(|v| v.color)
+                            .collect()
+                    })
+                })
+                .collect()
+        }
+
+        /// Вставка внутрь цены расширяет градиент на новую цифру, а соседи остаются чёрными.
+        #[test]
+        fn typing_in_a_linear_gradient_keeps_the_ramp_visible_on_every_price_digit() {
+            use eframe::egui::{Color32, Event};
+            let mut window = Window::new();
+            let caption: Operation=serde_json::from_value(json!({"op":"set","id":"headline","fields":{
+                "text":"Цена 199 ₽","size":32,"weight":400,"width":240,"height":110,"fill":"#000000",
+                "ranges":[{"start":5,"end":8,"style":{"fill":"#ff0000","gradient":{
+                    "type":"linear","start":[0.34,0.5],"end":[0.65,0.5],
+                    "stops":[{"offset":0,"color":"#ff0000"},{"offset":1,"color":"#0000ff"}]
+                }}}]
+            }})).expect("caption");
+            window.remote(&[caption]);
+            window.editor.canvas.select("headline", false);
+            window.editor.canvas.camera.zoom = 1.;
+            window.press(Key::Enter);
+            window.press(Key::Home);
+            for _ in 0..6 {
+                window.press(Key::ArrowRight);
+            }
+            let initial = draft_colors(&mut window, "Цена 199 ₽", vec![]);
+            assert!(initial[5][0].r() > initial[7][0].r());
+            let inserted = draft_colors(&mut window, "Цена 1999 ₽", vec![Event::Text("9".into())]);
+            let colors = &inserted[5..9];
+            assert!(
+                colors.iter().flatten().all(|v| v.g() == 0
+                    && v.a() == 255
+                    && u16::from(v.r()) + u16::from(v.b()) >= 254)
+            );
+            assert!(colors[0][0].r() > colors[3][0].r());
+            assert!(colors[0][0].b() < colors[3][0].b());
+            assert!(colors[1].iter().any(|v| v.r() != colors[1][0].r()));
+            assert!(
+                inserted[..4]
+                    .iter()
+                    .chain(&inserted[10..])
+                    .flatten()
+                    .all(|v| *v == Color32::BLACK)
+            );
+            assert_eq!(inserted, draft_colors(&mut window, "Цена 1999 ₽", vec![]));
+            window.chord(Key::Z, Modifiers::COMMAND);
+            assert_eq!(initial, draft_colors(&mut window, "Цена 199 ₽", vec![]));
+            window.chord(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+            window.press(Key::Escape);
+            window.commit();
+            assert_eq!(window.text("headline"), "Цена 1999 ₽");
+            let [price] = ranges(&window) else {
+                panic!("one price")
+            };
+            assert_eq!((price.start, price.end), (5, 9));
+            assert!(matches!(
+                price.style.gradient,
+                etch_core::gradient::Gradient::Linear(_)
+            ));
+        }
+
+        /// Радиальная краска слоя действует и на второй строке, однотонная замена перекрывает её.
+        #[test]
+        fn a_radial_layer_gradient_uses_the_whole_draft_and_respects_solid_words() {
+            use eframe::egui::Color32;
+            let mut window = Window::new();
+            let caption: Operation=serde_json::from_value(json!({"op":"set","id":"headline","fields":{
+                "text":"Цена\nЦена","size":24,"weight":400,"width":200,"height":100,"fill":"#ff0000",
+                "gradient":{"type":"radial","start":[0.0,0.0],"end":[1.0,0.0],
+                     "stops":[{"offset":0,"color":"#ff0000"},{"offset":1,"color":"#0000ff"}]},
+                "ranges":[{"start":1,"end":3,"style":{"fill":"#00ff00"}}]
+            }})).expect("caption");
+            window.remote(&[caption]);
+            window.editor.canvas.select("headline", false);
+            window.editor.canvas.camera.zoom = 1.;
+            window.press(Key::Enter);
+            window.press(Key::End);
+            let visible = draft_colors(&mut window, "Цена\nЦена", vec![]);
+            assert!(visible[1..3].iter().flatten().all(|v| *v == Color32::GREEN));
+            assert!(visible[0][0].r() > visible[4][0].r());
+            assert!(visible[4][0].b() > visible[0][0].b());
+            assert!(visible[0].iter().any(|v| v.b() != visible[0][0].b()));
+        }
+
+        #[test]
+        fn applying_a_gradient_to_selected_characters_leaves_the_other_letters_solid() {
+            let mut window = select_suffix();
+            window.button("Радиальный градиент заливки 1");
+            window.press(Key::Escape);
+            window.commit();
+            let [part] = ranges(&window) else {
+                panic!("selected range")
+            };
+            assert_eq!((part.start, part.end), (5, 7));
+            assert!(matches!(
+                part.style.gradient,
+                etch_core::gradient::Gradient::Radial(_)
+            ));
+            let layer = window
+                .editor
+                .view
+                .state
+                .document
+                .layer("headline")
+                .expect("headline");
+            assert!(layer.gradient.is_none());
+            let svg = etch_exchange::Export {
+                page: "posters",
+                layers: &["headline".into()],
+                size: etch_exchange::Size::Scale(1.),
+            }
+            .svg(&window.editor.view.state.document)
+            .expect("selection");
+            assert_eq!(svg.matches("<radialGradient ").count(), 1, "{svg}");
+            window.size.y = 1480.;
+            window.draw(vec![]);
+            window.button("Градиенты фрагментов");
+            for _ in 0..15 {
+                window.draw(vec![]);
+            }
+            window.button("Линейный градиент фрагмента");
+            window.commit();
+            assert!(matches!(
+                ranges(&window)[0].style.gradient,
+                etch_core::gradient::Gradient::Linear(_)
+            ));
+            window.button("Сплошной цвет фрагмента");
+            window.commit();
+            assert!(ranges(&window)[0].style.gradient.is_none());
+            assert_eq!(window.text("headline"), "А👩‍💻 БВ");
         }
 
         #[test]
         fn text_draft_actions_keep_styles_during_replacement_but_cancel_without_writing() {
             let mut window = select_suffix();
-            window.button("Курсив");
-            window.button("Коралл");
-            window.draw(vec![eframe::egui::Event::Paste("Новые".into())]);
-            window.chord(Key::Enter, Modifiers::COMMAND);
+            window.chord(Key::I, Modifiers::COMMAND);
+            enter_metric(&mut window, "HEX", "FF785A");
+            window.press(Key::End);
+            window.chord(Key::ArrowLeft, Modifiers::SHIFT);
+            window.draw(vec![eframe::egui::Event::Paste("уквы".into())]);
+            window.press(Key::Escape);
             window.commit();
-            assert_eq!(window.text("headline"), "А👩‍💻 Новые");
+            assert_eq!(window.text("headline"), "А👩‍💻 Буквы");
             let previous = ranges(&window).to_vec();
             assert_eq!(previous.len(), 1);
             assert_eq!((previous[0].start, previous[0].end), (5, 10));
@@ -11825,11 +20922,478 @@ mod tests {
             window.draw(vec![]);
             window.chord(Key::A, Modifiers::COMMAND);
             window.button("Сбросить");
+            window.chord(Key::Z, Modifiers::COMMAND);
             window.press(Key::Escape);
             assert!(window.editor.inline.is_none());
             assert!(window.editor.pending.is_none());
             assert_eq!(ranges(&window), previous);
-            assert_eq!(window.text("headline"), "А👩‍💻 Новые");
+            assert_eq!(window.text("headline"), "А👩‍💻 Буквы");
+        }
+
+        /// Заголовок начинается латиницей, в середине остаются иврит и цифры, в конце восклицательный знак.
+        fn mixed_caption(text: &str, width: f32) -> Window {
+            let mut window = Window::new();
+            let caption: Operation =
+                serde_json::from_value(json!({"op":"set","id":"headline","fields":{
+                    "text":text,"size":20,"width":width,"height":120,"weight":400,"fill":"#000000",
+                    "text_options":{"direction":"rtl","align":"left"},
+                    "ranges":[{"start":14,"end":16,"style":{"fill":"#0000ff"}}]
+                }}))
+                .expect("caption");
+            window.remote(&[caption]);
+            window.editor.canvas.select("headline", false);
+            window.editor.canvas.camera.zoom = 1.;
+            window.press(Key::Enter);
+            window.draw(vec![]);
+            window
+        }
+
+        /// Находит видимую строку в том же кадре, что и позиция системной каретки.
+        fn mixed_layout(
+            window: &mut Window,
+        ) -> (
+            eframe::egui::Pos2,
+            std::sync::Arc<eframe::egui::Galley>,
+            eframe::egui::Rect,
+        ) {
+            let frame = super::inspect_frame(window, vec![]);
+            let ime = frame.platform_output.ime.expect("input method");
+            let area = window.editor.viewport.expect("canvas");
+            frame
+                .shapes
+                .into_iter()
+                .find_map(|s| match s.shape {
+                    eframe::egui::Shape::Text(t)
+                        if area.intersects(s.clip_rect) && t.galley.text().contains("SKU") =>
+                    {
+                        Some((t.pos, t.galley, ime.cursor_rect))
+                    }
+                    _ => None,
+                })
+                .expect("visible mixed text")
+        }
+
+        /// В неполной строке по ширине начало справа, указатель и каретка учитывают свободное место слева.
+        #[test]
+        fn a_justified_mixed_rtl_caption_keeps_the_number_clickable_at_the_right_edge() {
+            let mut window = mixed_caption("SKU 12 — מחיר 34!", 270.);
+            window.button("По ширине");
+            window.press(Key::End);
+            let (origin, visual, caret) = mixed_layout(&mut window);
+            let row = &visual.rows[0];
+            assert!((row.pos.x + row.size.x - 270.).abs() < 1.);
+            assert!((caret.center().x - origin.x - row.pos.x).abs() < 1.);
+            let number = row.glyphs.iter().find(|g| g.chr == '3').expect("digit");
+            window.click(
+                origin.x + row.pos.x + number.pos.x + 1.,
+                origin.y + row.rect().center().y,
+            );
+            for _ in 0..2 {
+                window.chord(Key::ArrowRight, Modifiers::SHIFT);
+            }
+            assert_eq!(copy_selection(&mut window), "34");
+        }
+
+        /// Первое появление иврита внутри обычного поля сразу меняет порядок показа, сохраняя исходный текст.
+        #[test]
+        fn pasting_mixed_rtl_text_in_a_left_to_right_caption_reorders_the_first_frame() {
+            use eframe::egui::{Event, Shape};
+            let mut window = caret_after("Срок оплаты");
+            window.chord(Key::A, Modifiers::COMMAND);
+            let text = "SKU 12 — מחיר 34!";
+            let frame = super::inspect_frame(&mut window, vec![Event::Paste(text.into())]);
+            let painted = frame
+                .shapes
+                .into_iter()
+                .find_map(|s| match s.shape {
+                    Shape::Text(t) if t.galley.text().contains("SKU") => Some(t.galley),
+                    _ => None,
+                })
+                .expect("pasted text");
+            assert_eq!(painted.rows[0].text(), "SKU 12 — 34 ריחמ!");
+            window.chord(Key::A, Modifiers::COMMAND);
+            assert_eq!(copy_selection(&mut window), text);
+        }
+
+        /// Положение оси градиента считается в координатах рамки даже у короткой строки по центру.
+        #[test]
+        fn a_linear_gradient_on_a_centered_caption_tracks_the_frame_and_the_opacity() {
+            use eframe::egui::Shape;
+            let mut window = Window::new();
+            let caption: Operation=serde_json::from_value(json!({"op":"set","id":"headline","fields":{
+                "text":"Цена","size":24,"weight":400,"width":240,"height":80,"fill":"#ff0000","fill_opacity":0.5,
+                "text_options":{"align":"center","vertical_align":"center"},
+                "gradient":{"type":"linear","start":[0,0],"end":[1,0],
+                     "stops":[{"offset":0,"color":"#ff0000"},{"offset":1,"color":"#0000ff"}]}
+            }})).expect("caption");
+            window.remote(&[caption]);
+            window.editor.canvas.select("headline", false);
+            window.editor.canvas.camera.zoom = 1.;
+            window.press(Key::Enter);
+            window.press(Key::End);
+            let frame = super::inspect_frame(&mut window, vec![]);
+            let painted = frame
+                .shapes
+                .into_iter()
+                .find_map(|s| match s.shape {
+                    Shape::Text(t) if t.galley.text() == "Цена" => Some(t),
+                    _ => None,
+                })
+                .expect("visible price");
+            let item = window.editor.view.scenes[0]
+                .get("headline")
+                .expect("caption");
+            let bounds = window
+                .editor
+                .canvas
+                .screen(window.editor.viewport.expect("canvas"), item.bounds);
+            let row = &painted.galley.rows[0];
+            for v in &row.visuals.mesh.vertices[row.visuals.glyph_vertex_range.clone()] {
+                let t = (painted.pos.x + row.pos.x + v.pos.x - bounds.left()) / bounds.width();
+                assert!((0.2..0.8).contains(&t));
+                assert_eq!(v.color.a(), 128);
+                assert!(128.0f32.mul_add(-t, f32::from(v.color.b())).abs() < 2.);
+                assert!(128.0f32.mul_add(t - 1., f32::from(v.color.r())).abs() < 2.);
+            }
+        }
+
+        /// Порядок обхода остаётся логическим, но выделение цифр и конечного знака находится слева.
+        #[test]
+        fn mixed_rtl_home_and_end_select_logical_letters_and_paint_the_actual_number() {
+            let mut window = mixed_caption("SKU 12 — מחיר 34!", 270.);
+            window.press(Key::Home);
+            let (origin, visual, home) = mixed_layout(&mut window);
+            let row = &visual.rows[0];
+            assert_eq!(row.text(), "!34 ריחמ — SKU 12");
+            let first = row.glyphs.iter().find(|g| g.chr == 'S').expect("S");
+            assert!((home.center().x - origin.x - row.pos.x - first.pos.x).abs() < 1.);
+            for expected in [
+                "S",
+                "SK",
+                "SKU",
+                "SKU ",
+                "SKU 1",
+                "SKU 12",
+                "SKU 12 ",
+                "SKU 12 —",
+                "SKU 12 — ",
+                "SKU 12 — מ",
+            ] {
+                window.chord(Key::ArrowRight, Modifiers::SHIFT);
+                assert_eq!(copy_selection(&mut window), expected);
+            }
+            window.press(Key::End);
+            let (origin, visual, end) = mixed_layout(&mut window);
+            assert!((end.center().x - origin.x - visual.rows[0].pos.x).abs() < 1.);
+            for expected in ["!", "4!", "34!"] {
+                window.chord(Key::ArrowLeft, Modifiers::SHIFT);
+                assert_eq!(copy_selection(&mut window), expected);
+                let (_, selection, _) = mixed_layout(&mut window);
+                let row = &selection.rows[0];
+                let colors = &row.visuals.mesh.vertices;
+                let selected = window.ctx.global_style().visuals.selection.stroke.color;
+                for glyph in &row.glyphs {
+                    if !glyph.uv_rect.is_nothing() {
+                        assert_eq!(
+                            colors[glyph.first_vertex as usize].color == selected,
+                            expected.contains(glyph.chr),
+                            "glyph {} in {expected}",
+                            glyph.chr
+                        );
+                    }
+                }
+            }
+        }
+
+        /// Правый край еврейской буквы и левый край цифры ставят каретку в начало исходного знака.
+        #[test]
+        fn clicking_a_mixed_rtl_caption_preserves_the_picked_logical_offset_and_ink() {
+            let mut window = mixed_caption("SKU 12 — מחיר 34!", 270.);
+            window.press(Key::Home);
+            for (letter, rtl) in [
+                ('ר', true),
+                ('K', false),
+                ('4', false),
+                ('ח', true),
+                ('!', true),
+                ('2', false),
+            ] {
+                let (origin, visual, _) = mixed_layout(&mut window);
+                let row = &visual.rows[0];
+                let glyph = row.glyphs.iter().find(|g| g.chr == letter).expect("glyph");
+                let color = row.visuals.mesh.vertices[glyph.first_vertex as usize].color;
+                assert_eq!(
+                    color,
+                    if letter == '4' {
+                        eframe::egui::Color32::BLUE
+                    } else {
+                        eframe::egui::Color32::BLACK
+                    }
+                );
+                let x = if rtl {
+                    glyph.max_x() - 0.5
+                } else {
+                    glyph.pos.x + 0.5
+                };
+                window.click(origin.x + row.pos.x + x, origin.y + row.rect().center().y);
+                window.chord(Key::ArrowRight, Modifiers::SHIFT);
+                assert_eq!(copy_selection(&mut window), letter.to_string());
+            }
+        }
+
+        /// Мягкий перенос не добавляет позицию в копируемый фрагмент и не меняет цвет выбранного числа.
+        #[test]
+        fn dragging_across_a_number_after_a_mixed_rtl_wrap_replaces_only_the_styled_digits() {
+            use eframe::egui::{Color32, Event, pos2};
+            let text = "SKU 12 — מחיר 34!";
+            let mut window = mixed_caption(text, 126.);
+            assert_eq!(copy_selection(&mut window), text);
+            window.press(Key::Home);
+            let (origin, visible, _) = mixed_layout(&mut window);
+            assert!(visible.rows.len() > 1);
+            let row = visible
+                .rows
+                .iter()
+                .skip(1)
+                .find(|row| row.text().contains("34"))
+                .expect("number on the next line");
+            let glyph = |ch| row.glyphs.iter().find(|g| g.chr == ch).expect("digit");
+            for digit in ['3', '4'] {
+                let vertex = glyph(digit).first_vertex as usize;
+                assert_eq!(row.visuals.mesh.vertices[vertex].color, Color32::BLUE);
+            }
+            let point = |x| pos2(origin.x + row.pos.x + x, origin.y + row.rect().center().y);
+            window.drag(
+                point(glyph('3').pos.x + 0.5),
+                point(glyph('4').max_x() - 0.5),
+            );
+            assert_eq!(copy_selection(&mut window), "34");
+            window.draw(vec![Event::Text("789".into())]);
+            let (_, displayed, _) = mixed_layout(&mut window);
+            assert!(displayed.rows.iter().any(|row| row.text().contains("789")));
+            window.press(Key::Escape);
+            window.commit();
+            assert_eq!(window.text("headline"), "SKU 12 — מחיר 789!");
+            // Так же, как при письме слева направо, полная замена цифр берёт стиль левого пробела.
+            assert_eq!(ranges(&window), []);
+        }
+
+        /// В проверенном редакторе Penpot перемещение по абзацам сохраняет логическое смещение, включая мягкий перенос.
+        #[test]
+        fn mixed_rtl_navigation_crosses_soft_wraps_and_keeps_the_logical_paragraph_offset() {
+            let first = "SKU 12 — מחיר 34! Билет на вечерний рейс";
+            let second = "CUR 12 — מחיר 26?";
+            let text = format!("{first}\n{second}");
+            check_paragraph_keys(mixed_caption(&text, 240.), first, second, "U");
+        }
+
+        /// В строках на кириллице кнопки Home, End и стрелки тоже относятся ко всему абзацу.
+        #[test]
+        fn cyrillic_navigation_crosses_soft_wraps_and_keeps_the_logical_paragraph_offset() {
+            let first = "Билет на вечерний рейс туда и обратно";
+            let second = "Срок оплаты";
+            let mut window = Window::new();
+            let caption: Operation = serde_json::from_value(json!({"op":"set","id":"headline","fields":{
+                "text":format!("{first}\n{second}"),"size":16,"width":240,"height":110,"weight":400
+            }})).expect("caption");
+            window.remote(&[caption]);
+            window.editor.canvas.select("headline", false);
+            window.editor.canvas.camera.zoom = 1.;
+            window.press(Key::Enter);
+            window.draw(vec![]);
+            check_paragraph_keys(window, first, second, "л");
+        }
+
+        /// Результат клавиш сравнивается по содержимому фактически скопированного выделения.
+        fn check_paragraph_keys(mut window: Window, first: &str, second: &str, third: &str) {
+            window.press(Key::End);
+            window.press(Key::Home);
+            window.chord(Key::End, Modifiers::SHIFT);
+            assert_eq!(copy_selection(&mut window), second);
+            window.press(Key::Home);
+            window.press(Key::ArrowRight);
+            window.press(Key::ArrowRight);
+            window.press(Key::ArrowUp);
+            window.chord(Key::ArrowRight, Modifiers::SHIFT);
+            assert_eq!(copy_selection(&mut window), third);
+            window.press(Key::Home);
+            window.chord(Key::End, Modifiers::SHIFT);
+            assert_eq!(copy_selection(&mut window), first);
+            window.press(Key::Home);
+            window.press(Key::ArrowDown);
+            window.chord(Key::End, Modifiers::SHIFT);
+            assert_eq!(copy_selection(&mut window), second);
+        }
+
+        /// При пересечении двух направлений подсветка может состоять из нескольких участков.
+        #[test]
+        fn mixed_rtl_selection_highlights_disjoint_spans_and_keeps_combining_marks() {
+            let mut window = mixed_caption("SKU 12 — מחיר 34!\nשָׁם 👩‍💻", 320.);
+            window.press(Key::Home);
+            let (_, visible, _) = mixed_layout(&mut window);
+            assert_eq!(visible.text(), "!34 ריחמ — SKU 12\n👩‍💻 םשָׁ");
+            window.chord(Key::ArrowRight, Modifiers::SHIFT);
+            assert_eq!(copy_selection(&mut window), "שָׁ");
+            window.press(Key::End);
+            window.chord(Key::ArrowLeft, Modifiers::SHIFT);
+            assert_eq!(copy_selection(&mut window), "👩‍💻");
+            window.press(Key::ArrowUp);
+            window.press(Key::Home);
+            for _ in 0..4 {
+                window.press(Key::ArrowRight);
+            }
+            for _ in 0..11 {
+                window.chord(Key::ArrowRight, Modifiers::SHIFT);
+            }
+            assert_eq!(copy_selection(&mut window), "12 — מחיר 3");
+            let (_, visible, _) = mixed_layout(&mut window);
+            let selected = window.ctx.global_style().visuals.selection.stroke.color;
+            let row = &visible.rows[0];
+            let colored = row
+                .glyphs
+                .iter()
+                .filter(|g| {
+                    !g.uv_rect.is_nothing()
+                        && row.visuals.mesh.vertices[g.first_vertex as usize].color == selected
+                })
+                .map(|g| g.chr)
+                .collect::<String>();
+            assert_eq!(colored, "3ריחמ—12");
+        }
+
+        /// Повторное нажатие направления снимает принудительную настройку в том же сеансе.
+        #[test]
+        fn switching_a_mixed_rtl_paragraph_back_to_ltr_preserves_the_logical_selection_and_digits()
+        {
+            use etch_core::text::Direction;
+            let source = "SKU 12 — מחיר 34!";
+            let mut window = Window::new();
+            let caption: Operation =
+                serde_json::from_value(json!({"op":"set","id":"headline","fields":{
+                    "text":source,"size":20,"width":262,"height":120,
+                    "ranges":[{"start":14,"end":16,"style":{"weight":500}}]
+                }}))
+                .expect("caption");
+            window.remote(&[caption]);
+            window.editor.canvas.select("headline", false);
+            window.editor.canvas.camera.zoom = 1.;
+            window.press(Key::Enter);
+            window.draw(vec![]);
+            window.button("Дополнительные параметры текста");
+            for (label, expected) in [
+                ("Справа налево", "!34 ריחמ — SKU 12"),
+                ("Слева направо", "SKU 12 — 34 ריחמ!"),
+                ("Слева направо", "SKU 12 — 34 ריחמ!"),
+            ] {
+                window.button(label);
+                let (_, visible, _) = mixed_layout(&mut window);
+                assert_eq!(visible.rows[0].text(), expected);
+                assert_eq!(copy_selection(&mut window), source);
+            }
+            window.press(Key::Escape);
+            window.commit();
+            let layer = &window.editor.view.scenes[0]
+                .get("headline")
+                .expect("label")
+                .layer;
+            let Kind::Text { options, .. } = &layer.kind else {
+                panic!("text")
+            };
+            assert_eq!(options.paragraphs.at(0).direction, Some(Direction::Auto));
+            assert_eq!(window.text("headline"), source);
+            let [run] = ranges(&window) else {
+                panic!("one number")
+            };
+            assert_eq!((run.start, run.end, run.style.weight), (14, 16, Some(500)));
+        }
+
+        /// Собственные настройки второго абзаца начинаются после всех мягких переносов первого.
+        #[test]
+        fn mixed_rtl_auto_direction_justifies_the_last_paragraph_after_a_soft_wrap() {
+            let mut window = Window::new();
+            let caption: Operation =
+                serde_json::from_value(json!({"op":"set","id":"headline","fields":{
+                    "text":"SKU 12 — מחיר 34! Билет на вечерний рейс\nמחיר 26?",
+                    "size":20,"width":240,"height":130,"weight":400,"fill":"#000000",
+                    "text_options":{"direction":"ltr","align":"left",
+                        "paragraphs":[{"index":1,"direction":"auto","align":"justify"}]}
+                }}))
+                .expect("caption");
+            window.remote(&[caption]);
+            window.editor.canvas.select("headline", false);
+            window.editor.canvas.camera.zoom = 1.;
+            window.press(Key::Enter);
+            window.press(Key::End);
+            let (origin, displayed, caret) = mixed_layout(&mut window);
+            assert!(displayed.rows.len() >= 3);
+            let last = displayed.rows.last().expect("last paragraph");
+            assert_eq!(last.text(), "?26 ריחמ");
+            assert!((last.pos.x + last.size.x - 240.).abs() < 1.);
+            assert!((caret.center().x - origin.x - last.pos.x).abs() < 1.);
+        }
+
+        /// Исправление числа действует на исходные индексы и сохраняет стиль и направление абзаца.
+        #[test]
+        fn editing_a_number_in_rtl_text_preserves_its_logical_offsets_and_visual_position() {
+            use eframe::egui::{Event, Shape};
+            use etch_core::text::Direction;
+            let mut window = Window::new();
+            let caption: Operation = serde_json::from_value(json!({"op":"set","id":"headline",
+                "fields":{"text":"SKU 12 — מחיר 34!","size":20,"width":262,"height":120,
+                "ranges":[{"start":14,"end":16,"style":{"weight":500}}]}
+            }))
+            .expect("caption");
+            window.remote(&[caption]);
+            window.editor.canvas.select("headline", false);
+            window.draw(vec![]);
+            window.draw(vec![]);
+            window.button("Дополнительные параметры текста");
+            window.button("Справа налево");
+            window.commit();
+            let painted = |window: &mut Window, expected: &str| {
+                let frame = super::inspect_frame(window, vec![]);
+                let area = window.editor.viewport.expect("canvas");
+                assert!(
+                    frame
+                        .shapes
+                        .iter()
+                        .any(|s| matches!(&s.shape, Shape::Text(t)
+                    if area.intersects(s.clip_rect) && t.galley.text() == expected && t.galley.rows[0].text()==expected)),
+                    "{expected}"
+                );
+            };
+            painted(&mut window, "!34 ריחמ — SKU 12");
+            window.press(Key::Enter);
+            window.press(Key::End);
+            window.press(Key::ArrowLeft);
+            window.chord(Key::ArrowLeft, Modifiers::SHIFT);
+            window.draw(vec![Event::Text("89".into())]);
+            window.press(Key::Escape);
+            window.commit();
+            assert_eq!(window.text("headline"), "SKU 12 — מחיר 389!");
+            let [run] = ranges(&window) else {
+                panic!("number")
+            };
+            assert_eq!((run.start, run.end, run.style.weight), (14, 17, Some(500)));
+            let caption = &window.editor.view.scenes[0]
+                .get("headline")
+                .expect("caption")
+                .layer;
+            let Kind::Text { options, .. } = &caption.kind else {
+                panic!("text")
+            };
+            assert_eq!(options.direction, Direction::Rtl);
+            painted(&mut window, "!389 ריחמ — SKU 12");
+            window
+                .updates
+                .send(super::Event::Access(
+                    etch_core::protocol::Actor::Viewer.into(),
+                ))
+                .expect("handoff");
+            window.draw(vec![]);
+            let css = super::copied(&mut window, "Скопировать CSS");
+            assert!(css.contains("direction: rtl;"), "{css}");
+            assert!(css.contains("text-align: left;"), "{css}");
         }
 
         #[test]
@@ -11865,6 +21429,7 @@ mod tests {
                 })
             };
             let original = painted(&mut window);
+            window.button("Дополнительные параметры текста");
             let zoom = window.editor.canvas.camera.zoom;
             for (name, expected, shift) in [
                 ("Посередине", VerticalAlign::Center, 40.),
@@ -11934,7 +21499,7 @@ mod tests {
                         eframe::egui::Shape::Text(t)
                             if area.intersects(s.clip_rect) && t.galley.text() == content =>
                         {
-                            Some(t.pos + t.galley.size())
+                            Some(t.pos + t.galley.rect.max.to_vec2())
                         }
                         _ => None,
                     })
@@ -11953,7 +21518,7 @@ mod tests {
             window.press(Key::Enter);
             window.draw(vec![eframe::egui::Event::Text("100 ₽".into())]);
             edge(&mut window, "Цена\n100 ₽");
-            window.chord(Key::Enter, Modifiers::COMMAND);
+            window.press(Key::Escape);
             window.commit();
             assert_eq!(window.text("headline"), "Цена\n100 ₽");
             let layer = &window.editor.view.scenes[0]
@@ -12009,19 +21574,21 @@ mod tests {
             window.press(Key::Enter);
             window.draw(vec![Event::Text("с доставкой".into())]);
             assert!(window.editor.pending.is_none());
-            window.chord(Key::Enter, Modifiers::COMMAND);
+            window.press(Key::Escape);
             window.commit();
             assert_eq!(window.text("headline"), "Цена\n500 ₽\nс доставкой");
             assert_eq!(rows(&mut window, "Цена\n500 ₽\nс доставкой"), 3);
             assert_eq!(ranges(&window)[0].style.weight, Some(700));
             window.button("Текст");
             window.chord(Key::A, Modifiers::COMMAND);
-            window.draw(vec![Event::Text("Отменить".into())]);
-            window.press(Key::Escape);
-            window.draw(vec![]);
+            window.draw(vec![Event::Text("Срок оплаты".into())]);
+            window.chord(Key::Enter, Modifiers::COMMAND);
+            window.draw(vec![Event::Text("сегодня".into())]);
             assert!(window.editor.pending.is_none());
-            assert_eq!(rows(&mut window, "Цена\n500 ₽\nс доставкой"), 3);
-            assert_eq!(window.text("headline"), "Цена\n500 ₽\nс доставкой");
+            window.press(Key::Escape);
+            window.commit();
+            assert_eq!(rows(&mut window, "Срок оплаты\nсегодня"), 2);
+            assert_eq!(window.text("headline"), "Срок оплаты\nсегодня");
         }
 
         #[test]
@@ -12046,7 +21613,7 @@ mod tests {
             assert!(window.editor.inline.is_some());
             window.chord(Key::A, Modifiers::COMMAND);
             window.button("Сбросить");
-            window.chord(Key::Enter, Modifiers::COMMAND);
+            window.press(Key::Escape);
             window.commit();
             assert_eq!(window.text("headline"), "Афиша");
             assert_eq!(ranges(&window), &[]);
@@ -12056,7 +21623,7 @@ mod tests {
         fn undo_and_redo_inside_a_draft_restore_text_and_ranges_together() {
             let mut window = select_suffix();
             window.chord(Key::B, Modifiers::COMMAND);
-            window.button("Коралл");
+            enter_metric(&mut window, "HEX", "FF785A");
             window.draw(vec![eframe::egui::Event::Paste("АБВ".into())]);
             window.chord(Key::Z, Modifiers::COMMAND);
             window.chord(Key::Z, Modifiers::COMMAND);
@@ -12064,7 +21631,7 @@ mod tests {
             window.chord(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
             assert!(window.editor.inline.is_some());
             assert!(window.editor.pending.is_none());
-            window.chord(Key::Enter, Modifiers::COMMAND);
+            window.press(Key::Escape);
             window.commit();
             assert_eq!(window.text("headline"), "А👩‍💻 БВ");
             let [run] = ranges(&window) else {
@@ -12084,8 +21651,10 @@ mod tests {
             }))
             .expect("remote style");
             window.remote(&[remote]);
-            window.chord(Key::Enter, Modifiers::COMMAND);
+            window.press(Key::Escape);
             window.draw(vec![]);
+            window.press(Key::Escape);
+            assert!(window.editor.inline.is_some());
             assert!(window.editor.pending.is_none());
             window.button("Отбросить черновик");
             assert!(window.editor.inline.is_none());
@@ -12101,7 +21670,7 @@ mod tests {
         fn the_control_underline_shortcut_preserves_every_letter_before_the_selection() {
             let mut window = select_suffix();
             window.chord(Key::U, Modifiers::COMMAND | Modifiers::CTRL);
-            window.chord(Key::Enter, Modifiers::COMMAND);
+            window.press(Key::Escape);
             window.commit();
             assert_eq!(window.text("headline"), "А👩‍💻 БВ");
             let [run] = ranges(&window) else {
@@ -12123,7 +21692,7 @@ mod tests {
             assert!(window.editor.inline.is_some());
             assert!(window.editor.pending.is_none());
             assert_eq!(ranges(&window), &[]);
-            window.chord(Key::Enter, Modifiers::COMMAND);
+            window.press(Key::Escape);
             window.commit();
             assert_eq!(window.text("headline"), "А👩‍💻 БВ");
             let [run] = ranges(&window) else {
@@ -12142,8 +21711,9 @@ mod tests {
         let mut window = Window::new();
         window.editor.canvas.select("event1", false);
         window.press(egui::Key::Enter);
+        window.press(egui::Key::End);
         window.draw(vec![egui::Event::Text(" в июне".into())]);
-        window.chord(egui::Key::Enter, egui::Modifiers::COMMAND);
+        window.press(egui::Key::Escape);
         assert!(
             window
                 .commands
@@ -12161,7 +21731,7 @@ mod tests {
                 ..crate::Properties::default()
             },
         )]);
-        window.chord(egui::Key::Enter, egui::Modifiers::COMMAND);
+        window.press(egui::Key::Escape);
         window.draw(vec![]);
         assert!(
             window
@@ -12216,6 +21786,7 @@ mod tests {
         let mut window = Window::new();
         window.editor.canvas.select("event1", false);
         window.press(egui::Key::Enter);
+        window.press(egui::Key::End);
         window.draw(vec![egui::Event::Text(" прямо".into())]);
         window.remote(&[etch_core::edit::Operation::Move {
             id: "price1".into(),
@@ -12233,12 +21804,12 @@ mod tests {
         window.click(90., 152.);
         assert!(window.ctx.egui_wants_keyboard_input());
         window.draw(vec![egui::Event::Text(" сейчас".into())]);
-        window.chord(egui::Key::Enter, egui::Modifiers::COMMAND);
+        window.press(egui::Key::Escape);
         window.commit();
         assert_eq!(window.text("event1"), "Форма звука прямо сейчас");
     }
 
-    mod lines {
+    mod drawing {
         use super::{Actor, Command, Event, Window, inspect_frame};
         use eframe::egui::{self, Key, Modifiers, Pos2, pos2, vec2};
         use etch_core::{
@@ -12317,6 +21888,266 @@ mod tests {
             assert_eq!(layer.stroke.width, 1.);
             assert_eq!(layer.stroke.color, "#000000");
             assert_eq!(layer.fill_opacity, 0.);
+        }
+
+        #[test]
+        fn shape_modifiers_keep_the_same_frame_in_preview_and_on_release() {
+            use etch_core::document::Bounds;
+            let mut window = sample();
+            let start = at(&window, 160., 120.);
+            for (key, keys, x, y, bounds) in [
+                (
+                    Key::R,
+                    Modifiers::SHIFT,
+                    90.,
+                    160.,
+                    Bounds::new(90., 120., 70., 70.),
+                ),
+                (
+                    Key::E,
+                    Modifiers::SHIFT,
+                    180.,
+                    60.,
+                    Bounds::new(160., 60., 60., 60.),
+                ),
+                (
+                    Key::R,
+                    Modifiers::SHIFT,
+                    210.,
+                    120.,
+                    Bounds::new(160., 70., 50., 50.),
+                ),
+                (
+                    Key::R,
+                    Modifiers::SHIFT,
+                    160.,
+                    170.,
+                    Bounds::new(110., 120., 50., 50.),
+                ),
+                (
+                    Key::R,
+                    Modifiers::ALT,
+                    130.,
+                    80.,
+                    Bounds::new(130., 80., 60., 80.),
+                ),
+                (
+                    Key::E,
+                    Modifiers::ALT.plus(Modifiers::SHIFT),
+                    140.,
+                    160.,
+                    Bounds::new(120., 80., 80., 80.),
+                ),
+                (
+                    Key::R,
+                    Modifiers::NONE,
+                    200.,
+                    130.,
+                    Bounds::new(160., 120., 40., 10.),
+                ),
+            ] {
+                let end = at(&window, x, y);
+                window.press(key);
+                pointer(&mut window, start, true, Modifiers::NONE);
+                let frame = inspect_frame(
+                    &mut window,
+                    vec![
+                        egui::Event::ModifiersChanged(keys),
+                        egui::Event::PointerMoved(end),
+                    ],
+                );
+                let area = window.editor.viewport.expect("visible");
+                let rect = window.editor.canvas.screen(area, bounds);
+                assert!(
+                    frame.shapes.iter().any(|entry| match &entry.shape {
+                        egui::Shape::Rect(shape) if key == Key::R => shape.rect == rect,
+                        egui::Shape::Ellipse(shape) if key == Key::E =>
+                            shape.center == rect.center() && shape.radius == rect.size() / 2.,
+                        _ => false,
+                    }),
+                    "preview {key:?} {keys:?} {bounds:?}"
+                );
+                no_edits(&window);
+                pointer(&mut window, end, false, keys);
+                window.commit();
+                let id = &window.editor.canvas.selection[0];
+                assert_eq!(
+                    window.editor.view.scenes[1].get(id).expect("shape").bounds,
+                    bounds
+                );
+                no_edits(&window);
+            }
+        }
+
+        #[test]
+        fn pen_modifiers_snap_the_preview_segment_and_dragged_handle_to_fifteen_degrees() {
+            for keys in [Modifiers::SHIFT, Modifiers::SHIFT.plus(Modifiers::ALT)] {
+                let mut window = sample();
+                let start = at(&window, 80., 60.);
+                let end = at(&window, 180., 110.);
+                let handle = at(&window, 197., 152.);
+                let last = at(&window, 245., 110.);
+                window.press(Key::P);
+                window.click(start.x, start.y);
+                let frame = inspect_frame(
+                    &mut window,
+                    vec![
+                        egui::Event::ModifiersChanged(keys),
+                        egui::Event::PointerMoved(end),
+                    ],
+                );
+                let preview = start + egui::Vec2::angled(30_f32.to_radians()) * start.distance(end);
+                assert!(frame.shapes.iter().any(|entry| matches!(&entry.shape,
+                    egui::Shape::CubicBezier(curve) if curve.points[0] == start
+                        && curve.points[3].distance(preview) < 0.01)));
+                pointer(&mut window, end, true, keys);
+                pointer(&mut window, handle, false, keys);
+                pointer(&mut window, last, true, Modifiers::NONE);
+                pointer(&mut window, last, false, Modifiers::NONE);
+                no_edits(&window);
+                window.press(Key::Enter);
+                window.commit();
+                let path = Nodes::for_layer(&edge(&window).layer).expect("editable pen path");
+                let a = path.node([0, 0]).expect("first node");
+                let b = path.node([0, 1]).expect("second node");
+                let c = path.node([0, 2]).expect("last node");
+                assert!((c.point.y - b.point.y).abs() < 0.001);
+                let delta = b.point - a.point;
+                assert!((delta.atan2().to_degrees() - 30.).abs() < 0.01);
+                assert!((delta.hypot() - 100_f64.hypot(50.)).abs() < 0.01);
+                let tangent = b.outgoing.expect("outgoing handle") - b.point;
+                assert!((tangent.atan2().to_degrees() - 60.).abs() < 0.01);
+                assert!(
+                    (tangent.hypot()
+                        - f64::from(preview.distance(handle) / window.editor.canvas.camera.zoom))
+                    .abs()
+                        < 0.01
+                );
+                if keys.alt {
+                    assert!(b.incoming.is_none());
+                } else {
+                    assert!(
+                        b.incoming
+                            .expect("mirrored handle")
+                            .distance(b.point - tangent)
+                            < 0.01
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn pen_nodes_snap_to_each_axis_within_ten_screen_pixels_in_preview_and_on_click() {
+            for (zoom, dynamic, keys, x, y, expected) in [
+                (1., true, Modifiers::NONE, 180., 70., pos2(180., 60.)),
+                (1., true, Modifiers::NONE, 180., 71., pos2(180., 71.)),
+                (1., true, Modifiers::NONE, 90., 155., pos2(80., 155.)),
+                (1., true, Modifiers::NONE, 91., 155., pos2(91., 155.)),
+                (2., true, Modifiers::NONE, 180., 66., pos2(180., 66.)),
+                (1., false, Modifiers::NONE, 180., 68., pos2(180., 68.)),
+                (1., true, Modifiers::ALT, 180., 68., pos2(180., 60.)),
+                (3., true, Modifiers::NONE, 180.25, 92.75, pos2(180., 93.)),
+                (4., true, Modifiers::NONE, 180.25, 92.75, pos2(180.5, 93.)),
+            ] {
+                let mut window = sample();
+                if !dynamic {
+                    window.button("Выравнивание по объектам");
+                }
+                window.editor.canvas.camera = etch_core::scene::Camera { x: 0., y: 0., zoom };
+                window.draw(vec![]);
+                let start = at(&window, 80., 60.);
+                let end = at(&window, x, y);
+                let preview = at(&window, expected.x, expected.y);
+                window.press(Key::P);
+                window.click(start.x, start.y);
+                let frame = inspect_frame(
+                    &mut window,
+                    vec![
+                        egui::Event::ModifiersChanged(keys),
+                        egui::Event::PointerMoved(end),
+                    ],
+                );
+                assert!(frame.shapes.iter().any(|entry| matches!(&entry.shape,
+                    egui::Shape::CubicBezier(curve) if curve.points[0]==start && curve.points[3].distance(preview)<0.01)),
+                    "x={x}, y={y}, zoom={zoom}");
+                pointer(&mut window, end, true, keys);
+                pointer(&mut window, end, false, keys);
+                window.press(Key::Enter);
+                window.commit();
+                let [_, actual] = ends(edge(&window));
+                assert!(
+                    actual.distance(expected) < 0.001,
+                    "{actual:?} vs {expected:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn pen_uses_independent_axes_without_repeating_the_previous_node() {
+            let mut window = sample();
+            window.press(Key::P);
+            for (x, y) in [(80., 60.), (166., 130.), (169., 133.), (87., 123.)] {
+                let pos = at(&window, x, y);
+                window.click(pos.x, pos.y);
+            }
+            window.press(Key::Enter);
+            window.commit();
+            let path = Nodes::for_layer(&edge(&window).layer).expect("path");
+            let [a, b, c] = path.0[0].nodes.as_slice() else {
+                panic!("three distinct nodes")
+            };
+            assert!((c.point.x - a.point.x).abs() < 0.001);
+            assert!((c.point.y - b.point.y).abs() < 0.001);
+        }
+
+        #[test]
+        fn pen_pixel_snapping_rounds_both_nodes_with_alt_and_respects_the_preference() {
+            for (snap, keys) in [
+                (true, Modifiers::NONE),
+                (true, Modifiers::ALT),
+                (false, Modifiers::NONE),
+            ] {
+                let mut window = sample();
+                if !snap {
+                    window.button("Привязка к пикселям");
+                }
+                let points = [pos2(80.25, 60.75), pos2(170.75, 120.25)];
+                window.press(Key::P);
+                for point in points {
+                    let pos = at(&window, point.x, point.y);
+                    pointer(&mut window, pos, true, keys);
+                    pointer(&mut window, pos, false, keys);
+                }
+                window.press(Key::Enter);
+                window.commit();
+                let expected = if snap {
+                    [pos2(80., 61.), pos2(171., 120.)]
+                } else {
+                    points
+                };
+                for (actual, expected) in ends(edge(&window)).into_iter().zip(expected) {
+                    assert!(
+                        actual.distance(expected) < 0.001,
+                        "{actual:?} vs {expected:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn pen_shift_click_off_the_locked_angle_does_not_create_handles() {
+            let mut window = sample();
+            let start = at(&window, 80., 60.);
+            let end = at(&window, 180., 110.);
+            window.press(Key::P);
+            window.click(start.x, start.y);
+            pointer(&mut window, end, true, Modifiers::SHIFT);
+            pointer(&mut window, end, false, Modifiers::SHIFT);
+            window.press(Key::Enter);
+            window.commit();
+            let path = Nodes::for_layer(&edge(&window).layer).expect("straight segment");
+            let second = path.node([0, 1]).expect("second node");
+            assert!(second.incoming.is_none() && second.outgoing.is_none());
         }
 
         #[test]
@@ -12594,10 +22425,153 @@ mod tests {
             }
         }
 
+        /// У прямого участка два конца сохраняют координаты, а ручки проверены по SVG предпросмотра Penpot 2.19.6.
         #[test]
-        fn the_edge_click_inserts_a_node_but_dragging_the_same_edge_starts_a_marquee() {
+        fn command_drag_bends_a_segment_with_two_handles_and_undo_restores_the_straight_edge() {
+            let mut window = open("M0 0 L240 0", 0);
+            window.editor.zoom = Some(crate::Zoom::Exact(1.));
+            window.draw(vec![]);
+            let before = std::sync::Arc::clone(&window.editor.view.state);
+            let start = at(&window, [0, 0]);
+            let end = at(&window, [0, 1]);
+            let mid = start.lerp(end, 0.5);
+            let target = mid + vec2(0., 60.);
+            let left = start + vec2(80.156_4, 80.078_125);
+            let right = start + vec2(160.156_1, 79.921_875);
+            pointer(&mut window, mid, true, Modifiers::COMMAND);
+            window.draw(vec![egui::Event::PointerMoved(target)]);
+            let frame = super::inspect_frame(&mut window, Vec::new());
+            assert!(frame.shapes.iter().any(|entry| matches!(&entry.shape,
+                egui::Shape::CubicBezier(curve) if curve.points[0].distance(start)<0.001
+                    &&curve.points[1].distance(left)<0.001&&curve.points[2].distance(right)<0.001
+                    &&curve.points[3].distance(end)<0.001)));
+            no_write(&window);
+            pointer(&mut window, target, false, Modifiers::COMMAND);
+            let inverse = window.commit_with_history(None);
+            let after = std::sync::Arc::clone(&window.editor.view.state);
+            let result = nodes(&window);
+            let [a, b] = result.0[0].nodes.as_slice() else {
+                panic!("no new nodes")
+            };
+            assert!(
+                a.outgoing
+                    .expect("first handle")
+                    .distance(kurbo::Point::new(80.156_403, 80.078_125))
+                    < 0.001
+            );
+            assert!(
+                b.incoming
+                    .expect("second handle")
+                    .distance(kurbo::Point::new(160.156_097, 79.921_875))
+                    < 0.001
+            );
+            assert!(at(&window, [0, 0]).distance(start) < 0.001);
+            assert!(at(&window, [0, 1]).distance(end) < 0.001);
+            window.chord(Key::Z, Modifiers::COMMAND);
+            let redo = window.commit_with_history(Some((after.revision, &inverse)));
+            assert_eq!(
+                window.editor.view.state.document.pages,
+                before.document.pages
+            );
+            let undo_rev = window.editor.view.state.revision;
+            window.chord(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+            window.commit_with_history(Some((undo_rev, &redo)));
+            assert_eq!(
+                window.editor.view.state.document.pages,
+                after.document.pages
+            );
+        }
+
+        /// Захват на четверти хорды даёт разные смещения ручек и расширяет рамку вверх.
+        #[test]
+        fn the_bend_uses_the_grabbed_parameter_and_preserves_a_second_contour() {
+            let mut window = open("M0 0 L240 0 M240 40 L280 80", 0);
+            window.editor.zoom = Some(crate::Zoom::Exact(1.));
+            window.draw(vec![]);
+            let start = at(&window, [0, 0]);
+            let edge = start + vec2(60., 0.);
+            let other = [at(&window, [1, 0]), at(&window, [1, 1])];
+            pointer(&mut window, edge, true, Modifiers::COMMAND);
+            pointer(
+                &mut window,
+                start + vec2(75., -39.),
+                false,
+                Modifiers::COMMAND,
+            );
+            window.commit();
+            let result = nodes(&window);
+            let [a, b] = result.0[0].nodes.as_slice() else {
+                panic!("two endpoints")
+            };
+            let first = a.outgoing.expect("first handle") - a.point;
+            let second = b.incoming.expect("second handle") - a.point;
+            assert!((first - kurbo::Vec2::new(112.287_872, -83.297_684)).hypot() < 0.001);
+            assert!((second - kurbo::Vec2::new(170.734_619, -27.693_634)).hypot() < 0.001);
+            assert!(at(&window, [0, 0]).distance(start) < 0.001);
+            assert!(at(&window, [1, 0]).distance(other[0]) < 0.001);
+            assert!(at(&window, [1, 1]).distance(other[1]) < 0.001);
+        }
+
+        #[test]
+        fn command_click_toggles_a_segment_between_a_bow_and_a_line_without_an_extra_node() {
+            let mut window = open("M0 0 L240 0", 0);
+            let start = at(&window, [0, 0]);
+            let end = at(&window, [0, 1]);
+            let mid = start.lerp(end, 0.5);
+            pointer(&mut window, mid, true, Modifiers::COMMAND);
+            pointer(&mut window, mid, false, Modifiers::COMMAND);
+            window.commit();
+            let result = nodes(&window);
+            let [first, last] = result.0[0].nodes.as_slice() else {
+                panic!("two endpoints")
+            };
+            assert_eq!(first.outgoing, Some(kurbo::Point::new(80., 60.)));
+            assert_eq!(last.incoming, Some(kurbo::Point::new(160., 60.)));
+            let high = mid + vec2(0., 45. * 0.75);
+            pointer(&mut window, high, true, Modifiers::COMMAND);
+            pointer(&mut window, high, false, Modifiers::COMMAND);
+            window.commit();
+            let result = nodes(&window);
+            let [first, last] = result.0[0].nodes.as_slice() else {
+                panic!("two endpoints")
+            };
+            assert!(first.outgoing.is_none() && last.incoming.is_none());
+            assert!(at(&window, [0, 0]).distance(start) < 0.001);
+            assert!(at(&window, [0, 1]).distance(end) < 0.001);
+        }
+
+        #[test]
+        fn escape_discards_the_bend_preview_on_a_rotated_path() {
+            let mut window = open("M0 0 L240 0", 29);
+            let start = at(&window, [0, 0]);
+            let end = at(&window, [0, 1]);
+            let mid = start.lerp(end, 0.5);
+            let target = mid + vec2(-20., 60.);
+            let before = nodes(&window);
+            pointer(&mut window, mid, true, Modifiers::COMMAND);
+            window.draw(vec![egui::Event::PointerMoved(target)]);
+            window.press(Key::Escape);
+            pointer(&mut window, target, false, Modifiers::NONE);
+            no_write(&window);
+            assert_eq!(nodes(&window), before);
+            pointer(&mut window, mid, true, Modifiers::COMMAND);
+            pointer(&mut window, target, false, Modifiers::COMMAND);
+            window.commit();
+            assert!(at(&window, [0, 0]).distance(start) < 0.001);
+            assert!(at(&window, [0, 1]).distance(end) < 0.001);
+            assert!(
+                nodes(&window)
+                    .node([0, 0])
+                    .expect("first")
+                    .outgoing
+                    .is_some()
+            );
+        }
+
+        #[test]
+        fn a_marquee_begins_off_the_edge_and_a_midpoint_click_inserts_the_selected_node() {
             let mut window = open(WAVE, 0);
-            let mid = at(&window, [1, 0]).lerp(at(&window, [1, 1]), 0.5);
+            let mid = at(&window, [1, 0]).lerp(at(&window, [1, 1]), 0.5) + vec2(0., 24.);
             let end = at(&window, [1, 1]) + vec2(15., 14.);
             pointer(&mut window, mid, true, Modifiers::NONE);
             window.draw(vec![egui::Event::PointerMoved(end)]);
@@ -12630,6 +22604,167 @@ mod tests {
             window.press(Key::ArrowRight);
             window.commit();
             assert!((at(&window, [1, 1]).x - inserted.x - 0.75).abs() < 0.001);
+        }
+
+        /// В режиме M Penpot щелчок возле середины делит по длине дуги, Alt — рядом с указателем.
+        #[test]
+        fn the_curve_insert_marker_follows_arc_length_or_the_alt_pointer_and_matches_the_split() {
+            const DATA: &str = "M0 0 C112.287872 -83.297684 170.734619 -27.693634 240 0";
+            for (keys, offset, expected) in [
+                (
+                    Modifiers::NONE,
+                    vec2(122., -44.),
+                    vec2(118.997_9, -43.740_09),
+                ),
+                (Modifiers::ALT, vec2(75., -39.), vec2(75.131, -39.035_63)),
+            ] {
+                let mut window = open(DATA, 0);
+                window.editor.zoom = Some(crate::Zoom::Exact(1.));
+                window.draw(vec![]);
+                let start = at(&window, [0, 0]);
+                let end = at(&window, [0, 1]);
+                let target = start + offset;
+                let frame = super::inspect_frame(
+                    &mut window,
+                    vec![
+                        egui::Event::ModifiersChanged(keys),
+                        egui::Event::PointerMoved(target),
+                    ],
+                );
+                assert!(frame.shapes.iter().any(|entry|matches!(&entry.shape,
+                    egui::Shape::Circle(circle) if circle.center.distance(start+expected)<0.001 && (circle.radius-4.).abs()<0.001)));
+                pointer(&mut window, target, true, keys);
+                no_write(&window);
+                pointer(&mut window, target, false, keys);
+                window.commit();
+                assert_eq!(nodes(&window).0[0].nodes.len(), 3);
+                assert!(at(&window, [0, 0]).distance(start) < 0.001);
+                assert!(at(&window, [0, 1]).distance(start + expected) < 0.001);
+                assert!(at(&window, [0, 2]).distance(end) < 0.001);
+                let result = nodes(&window);
+                let middle = result.node([0, 1]).expect("split");
+                assert!(middle.incoming.is_some() && middle.outgoing.is_some());
+            }
+        }
+
+        #[test]
+        fn the_midpoint_threshold_is_twelve_screen_pixels_and_shift_selects_the_segment() {
+            for zoom in [0.75, 2.] {
+                let mut window = open("M0 0 L240 0", 0);
+                window.editor.zoom = Some(crate::Zoom::Exact(zoom));
+                window.draw(vec![]);
+                let start = at(&window, [0, 0]);
+                let end = at(&window, [0, 1]);
+                let middle = start.lerp(end, 0.5);
+                let far = middle + vec2(13., 0.);
+                pointer(&mut window, far, true, Modifiers::NONE);
+                pointer(&mut window, far, false, Modifiers::NONE);
+                no_write(&window);
+                pointer(&mut window, middle, true, Modifiers::SHIFT);
+                pointer(&mut window, middle, false, Modifiers::SHIFT);
+                window.press(Key::ArrowRight);
+                no_write(&window);
+                let near = middle + vec2(11., 0.);
+                pointer(&mut window, near, true, Modifiers::NONE);
+                pointer(&mut window, near, false, Modifiers::NONE);
+                window.commit();
+                assert_eq!(nodes(&window).0[0].nodes.len(), 3);
+                assert!(at(&window, [0, 1]).distance(middle) < 0.001);
+            }
+        }
+
+        #[test]
+        fn dragging_from_a_segment_midpoint_moves_both_ends_without_inserting_a_node() {
+            let mut window = open("M0 0 L120 0 L240 120 L360 120", 0);
+            let before = nodes(&window);
+            window.editor.preferences.pixels.snap = false;
+            let mid = at(&window, [0, 1]).lerp(at(&window, [0, 2]), 0.5);
+            let target = mid + vec2(30., 15.);
+            pointer(&mut window, mid, true, Modifiers::NONE);
+            window.draw(vec![egui::Event::PointerMoved(target)]);
+            no_write(&window);
+            pointer(&mut window, target, false, Modifiers::NONE);
+            window.commit();
+            let mut expected = before;
+            PathEdit::Move {
+                nodes: vec![[0, 1], [0, 2]],
+                delta: [40., 20.],
+            }
+            .apply(&mut expected)
+            .expect("move segment");
+            assert_eq!(nodes(&window), expected);
+            window.press(Key::ArrowRight);
+            window.commit();
+            PathEdit::Move {
+                nodes: vec![[0, 1], [0, 2]],
+                delta: [1., 0.],
+            }
+            .apply(&mut expected)
+            .expect("nudge segment");
+            assert_eq!(nodes(&window), expected);
+        }
+
+        #[test]
+        fn holding_shift_while_dragging_a_segment_constrains_its_direction_in_screen_space() {
+            for angle in [0, 30] {
+                let mut window = open("M0 0 L240 0", angle);
+                window.editor.zoom = Some(crate::Zoom::Exact(1.));
+                window.draw(vec![]);
+                window.editor.preferences.pixels.snap = false;
+                let start = at(&window, [0, 0]);
+                let end = at(&window, [0, 1]);
+                let grab = start.lerp(end, 0.5);
+                pointer(&mut window, grab, true, Modifiers::SHIFT);
+                pointer(&mut window, grab + vec2(100., 50.), false, Modifiers::SHIFT);
+                window.commit();
+                let delta = vec2(96.824_585, 55.901_7);
+                assert!(at(&window, [0, 0]).distance(start + delta) < 0.001);
+                assert!(at(&window, [0, 1]).distance(end + delta) < 0.001);
+            }
+        }
+
+        #[test]
+        fn command_alt_click_and_deleting_a_selected_segment_keep_both_neighboring_curves() {
+            for keys in [Modifiers::COMMAND | Modifiers::ALT, Modifiers::NONE] {
+                let mut window = open("M0 0 C8 30 25 80 40 80 L200 0 C220 18 250 80 280 80", 0);
+                let before = nodes(&window);
+                let pos = at(&window, [0, 1]).lerp(at(&window, [0, 2]), 0.25);
+                pointer(&mut window, pos, true, keys);
+                pointer(&mut window, pos, false, keys);
+                if keys.is_none() {
+                    no_write(&window);
+                    window.press(Key::Delete);
+                }
+                let inverse = window.commit_with_history(None);
+                let after = nodes(&window);
+                assert_eq!(after.0.len(), 2);
+                assert_eq!(after.0[0].segment(0), before.0[0].segment(0));
+                assert_eq!(after.0[1].segment(0), before.0[0].segment(2));
+                let revision = window.editor.view.state.revision;
+                window.chord(Key::Z, Modifiers::COMMAND);
+                window.commit_with_history(Some((revision, &inverse)));
+                assert_eq!(nodes(&window), before);
+            }
+        }
+
+        #[test]
+        fn deleting_two_separate_edges_leaves_the_segment_between_them_intact() {
+            let mut window = open("M0 0 L40 80 L80 0 L120 80 L160 0 L200 80 L240 0 L280 80", 0);
+            let before = nodes(&window);
+            for (index, keys) in [(1, Modifiers::NONE), (3, Modifiers::SHIFT)] {
+                let pos = at(&window, [0, index]).lerp(at(&window, [0, index + 1]), 0.25);
+                pointer(&mut window, pos, true, keys);
+                pointer(&mut window, pos, false, keys);
+            }
+            no_write(&window);
+            window.press(Key::Delete);
+            window.commit();
+            let result = nodes(&window);
+            assert_eq!(result.0.len(), 3);
+            assert_eq!(result.0[0].segment(0), before.0[0].segment(0));
+            assert_eq!(result.0[1].segment(0), before.0[0].segment(2));
+            assert_eq!(result.0[2].segment(0), before.0[0].segment(4));
+            assert_eq!(result.0[2].segment(2), before.0[0].segment(6));
         }
 
         #[test]
@@ -12791,7 +22926,11 @@ mod tests {
             assert_eq!(broken.0[1].segment(0), before.0[0].segment(1));
             window.press(Key::ArrowDown);
             no_write(&window);
-            area(&mut window, [0, 1], [1, 0], Modifiers::NONE);
+            // Начинаем рамку в пустоте под узлами. В верхнем левом углу проходит первая кривая.
+            let rect = Rect::from_two_pos(at(&window, [0, 1]), at(&window, [1, 0])).expand(24.);
+            pointer(&mut window, rect.left_bottom(), true, Modifiers::NONE);
+            pointer(&mut window, rect.right_top(), false, Modifiers::NONE);
+            no_write(&window);
             window.press(Key::J);
             window.commit();
             assert_eq!(nodes(&window), before);
@@ -12959,7 +23098,7 @@ mod tests {
             screen_rect: Some(area),
             ..RawInput::default()
         };
-        let output = window.ctx.run_ui(input, |ui| {
+        let mut output = window.ctx.run_ui(input, |ui| {
             window.editor.paint_layer(
                 &window.editor.canvas,
                 ui.painter(),
@@ -12969,6 +23108,7 @@ mod tests {
                 crate::viewport::Phase::Whole,
             );
         });
+        output.textures_delta.clear();
         let mut painted = Rect::NOTHING;
         for primitive in window.ctx.tessellate(output.shapes, 1.) {
             if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
@@ -13791,7 +23931,7 @@ mod tests {
                 layer: Layer::new(
                     "defs",
                     "Defs",
-                    Kind::SvgDefinitions,
+                    Kind::SvgDefinitions { stylesheet: None },
                     Bounds::new(0., 0., 1., 1.),
                     "#000000",
                 )
@@ -13827,7 +23967,18 @@ mod tests {
             w.editor.go_to("posters");
             w.editor.canvas.select("headline", false);
             w.draw(vec![]);
-            assert!(!w.controls.contains_key(button));
+            assert!(w.controls.contains_key(button));
+            w.button(button);
+            w.commit();
+            let text = w
+                .editor
+                .view
+                .state
+                .document
+                .layer("headline")
+                .expect("label");
+            assert!(text.stroke.glyphs && text.stroke.visible());
+            assert!(w.controls.contains_key("По буквам"));
         }
 
         #[test]
@@ -13836,7 +23987,11 @@ mod tests {
             let mut w = start();
             stack(&mut w, outline(), vec![outline()]);
             enter(&mut w, "Пробел 2", "0");
-            assert!(w.editor.error.is_some());
+            assert!(
+                w.editor.error.is_some(),
+                "gap field at {:?}",
+                w.controls.get("Пробел 2")
+            );
             w.button("Толщина");
             w.chord(Key::A, Modifiers::COMMAND);
             w.draw(vec![Event::Text("10".into())]);
@@ -13978,6 +24133,63 @@ mod tests {
         }
 
         #[test]
+        fn choosing_a_side_token_and_typing_a_width_detaches_only_that_side() {
+            use etch_core::{edit::Operation, tokens::Slot};
+            let mut w = start();
+            w.size.y = 1850.;
+            bind_outline(&mut w);
+            w.chord(Key::I, Modifiers::ALT);
+            w.draw(vec![]);
+            let pos = w.controls["Применить токен Линия"];
+            for pressed in [true, false] {
+                w.draw(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: eframe::egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+            }
+            w.draw(vec![]);
+            w.button("Толщина справа");
+            w.commit();
+            assert!(
+                Slot::STROKE_SIDES
+                    .iter()
+                    .all(|side| shape(&w).bindings[side].name() == "Линия")
+            );
+            assert!(!shape(&w).bindings.contains_key(&Slot::StrokeWidth));
+            enter(&mut w, "Справа", "4");
+            w.commit();
+            assert!(!shape(&w).bindings.contains_key(&Slot::StrokeWidthRight));
+            assert_eq!(shape(&w).stroke.widths(), [3., 4., 3., 3.]);
+            w.remote(&[Operation::SetTheme {
+                name: "Коралл".into(),
+            }]);
+            let resolved = &w.editor.view.scenes[w.editor.page]
+                .get("a")
+                .expect("visible")
+                .layer;
+            assert_eq!(resolved.stroke.widths(), [9., 4., 9., 9.]);
+            assert_eq!(resolved.additional_strokes[0].widths(), [2.; 4]);
+            w.button("Отвязать · Толщина снизу");
+            w.commit();
+            assert_eq!(shape(&w).stroke.widths(), [3., 4., 9., 3.]);
+            assert_eq!(shape(&w).stroke.color, outline().color);
+            assert!(!shape(&w).bindings.contains_key(&Slot::StrokeWidthBottom));
+            w.remote(&[Operation::SetTheme {
+                name: "Ультрафиолет".into(),
+            }]);
+            let restored = &w.editor.view.scenes[w.editor.page]
+                .get("a")
+                .expect("visible")
+                .layer;
+            assert_eq!(restored.stroke.widths(), [7., 4., 9., 7.]);
+        }
+
+        #[test]
         fn adding_below_a_token_linked_outline_keeps_it_on_top_until_detached() {
             let mut w = start();
             w.size.y = 1820.;
@@ -14104,12 +24316,12 @@ mod tests {
         window.commit();
         assert_eq!(lower(&window)[0].opacity.to_bits(), 0.275_f32.to_bits());
         let next = paint(&window);
-        window.button("Поднять заливку 2");
+        window.move_fill(2, 1);
         window.commit();
         assert_eq!(paint(&window).color, initial.color);
         assert_eq!(paint(&window).opacity.to_bits(), 0.275_f32.to_bits());
         assert_eq!(lower(&window), std::slice::from_ref(&next));
-        window.button("Опустить заливку 1");
+        window.move_fill(1, 2);
         window.commit();
         assert_eq!(paint(&window), next);
         window.button("Удалить заливку 1");
@@ -14324,6 +24536,33 @@ mod tests {
             panic!("no comment submitted after returning to the page");
         };
         assert_eq!(text, "Сместить на 24 вправо");
+    }
+
+    #[test]
+    fn the_inspector_can_blend_a_card_and_toggle_its_background_blur() {
+        let mut window = Window::new();
+        window.editor.go_to("sample");
+        window.editor.canvas.select("a", false);
+        window.draw(vec![]);
+        window.button("Наложение");
+        window.draw(vec![]);
+        window.button("multiply");
+        window.commit();
+        window.button("+ Размытие фона");
+        window.commit();
+        window.button("Скрыть размытие");
+        window.commit();
+        let effects = &window
+            .editor
+            .view
+            .state
+            .document
+            .layer("a")
+            .expect("card")
+            .effects;
+        assert_eq!(effects.blend, etch_core::effects::Blend::Multiply);
+        assert!(effects.background_blur.expect("blur").hidden);
+        assert_eq!(effects.blur, None);
     }
 
     #[test]
@@ -14601,6 +24840,72 @@ mod tests {
         );
     }
 
+    /// В просмотре действия без цели не меняют экран, не открывают и не закрывают оверлей.
+    #[test]
+    fn unassigned_buttons_and_timers_leave_the_active_screen_unchanged() {
+        let mut window = preview(serde_json::json!([
+            {"op":"set","id":"cover","fields":{
+                "click":{"action":"navigate"},
+                "interactions":[
+                    {"event":"mouse_enter","action":{"action":"open_overlay"}},
+                    {"event":"mouse_leave","action":{"action":"open_overlay","toggle":true}},
+                    {"event":"after_delay","delay_ms":600,"action":{"action":"navigate","preserve_scroll":true}}
+                ]
+            }}
+        ]));
+        let initial = window
+            .editor
+            .player
+            .as_ref()
+            .expect("preview")
+            .screen
+            .clone();
+        let start = preview_click(&mut window, pos2(800., 382.));
+        window.draw_at(
+            vec![egui::Event::PointerMoved(pos2(660., 170.))],
+            Some(start + 0.2),
+        );
+        assert_eq!(preview_boards(&mut window, start + 1.).len(), 1);
+        assert_eq!(
+            window.editor.player.as_ref().expect("unchanged").screen,
+            initial
+        );
+        assert_eq!(preview_boards(&mut window, start + 1.1).len(), 1);
+    }
+
+    #[test]
+    fn overlay_follows_a_moved_button() {
+        let position = |dx| {
+            let mut window = preview(serde_json::json!([
+                {"op":"move","id":"cover","dx":dx,"dy":0},
+                {"op":"set","id":"cover","fields":{"click":{
+                    "action":"open_overlay","target":"board","page":"sample",
+                    "placement":{"type":"top_left"},"relative_to":"cover"
+                }}}
+            ]));
+            let start = preview_click(&mut window, pos2(800., 382.));
+            let boards = preview_boards(&mut window, start + 0.1);
+            assert_eq!(boards.len(), 2);
+            boards[1].rect.left()
+        };
+        assert!(position(25.) > position(0.) + 10.);
+    }
+
+    #[test]
+    fn one_click_opens_two_overlays_in_order() {
+        let mut window = preview(serde_json::json!([
+            {"op":"set","id":"cover","fields":{
+                "click":{"action":"open_overlay","target":"board","page":"sample","background":false},
+                "interactions":[{"event":"click","action":{"action":"open_overlay","target":"event","page":"posters"}}]
+            }},
+            {"op":"set","id":"buy","fields":{"click":{"action":"close_overlay"}}}
+        ]));
+        let entered = preview_click(&mut window, pos2(800., 382.));
+        assert_eq!(preview_boards(&mut window, entered + 0.1).len(), 3);
+        let closed = preview_click(&mut window, pos2(800., 826.));
+        assert_eq!(preview_boards(&mut window, closed + 0.1).len(), 2);
+    }
+
     #[test]
     fn overlay_timers_restart_on_each_open_even_after_a_long_visit() {
         let mut window = preview(serde_json::json!([
@@ -14675,6 +24980,410 @@ mod tests {
         let fade = preview_click(&mut window, pos2(660., 500.));
         assert!((127..=128).contains(&preview_boards(&mut window, fade + 0.05)[1].fill.a()));
         assert_eq!(preview_boards(&mut window, fade + 0.10).len(), 1);
+    }
+
+    #[test]
+    fn drawing_a_sibling_in_focus_preserves_isolation_and_the_original_selection() {
+        let mut window = Window::new();
+        window.editor.go_to("sample");
+        window.editor.canvas.select("a", false);
+        window.draw(vec![]);
+        let camera = window.editor.canvas.camera;
+        window.press(egui::Key::F);
+        window.press(egui::Key::R);
+        let point = window.editor.viewport.expect("canvas").center();
+        window.drag(point, point + vec2(64., 48.));
+        window.commit();
+        let [added] = window.editor.canvas.selection.as_slice() else {
+            panic!("new rectangle selected")
+        };
+        let added = added.clone();
+        assert_ne!(added, "a");
+        window.chord(egui::Key::A, egui::Modifiers::COMMAND);
+        assert_eq!(window.editor.canvas.selection.len(), 2);
+        assert!(window.editor.canvas.selection.contains(&"a".to_owned()));
+        assert!(window.editor.canvas.selection.contains(&added));
+        window.press(egui::Key::F);
+        assert_eq!(window.editor.canvas.selection, ["a"]);
+        assert_eq!(window.editor.canvas.camera, camera);
+    }
+
+    #[test]
+    fn isolation_limits_picking_and_select_all_until_toggled_or_the_page_changes() {
+        let mut window = Window::new();
+        window.editor.go_to("sample");
+        window.editor.canvas.select("a", false);
+        window.draw(vec![]);
+        let point = window
+            .editor
+            .canvas
+            .screen(
+                window.editor.viewport.expect("canvas"),
+                window.editor.view.scenes[1]
+                    .get("b")
+                    .expect("second layer")
+                    .bounds,
+            )
+            .center();
+        let before = window.editor.canvas.camera;
+        window.press(egui::Key::F);
+        assert_eq!(window.editor.canvas.selection.len(), 0);
+        assert!(window.editor.canvas.camera.zoom > before.zoom);
+        window.chord(egui::Key::Num0, egui::Modifiers::SHIFT);
+        window.click(point.x, point.y);
+        assert_eq!(window.editor.canvas.selection.len(), 0);
+        window.chord(egui::Key::A, egui::Modifiers::COMMAND);
+        assert_eq!(window.editor.canvas.selection, ["a"]);
+        window.press(egui::Key::Escape);
+        window.button("Выйти из изоляции  F");
+        assert_eq!(window.editor.canvas.selection, ["a"]);
+        assert_eq!(window.editor.canvas.camera, before);
+        window.click(point.x, point.y);
+        assert_eq!(window.editor.canvas.selection, ["b"]);
+        window.press(egui::Key::F);
+        window.editor.go_to("posters");
+        window.editor.go_to("sample");
+        window.chord(egui::Key::A, egui::Modifiers::COMMAND);
+        assert_eq!(window.editor.canvas.selection, ["board"]);
+    }
+
+    /// Меню Penpot остаётся открытым для повторного шага. Кнопки сохраняют центр сцены.
+    #[test]
+    fn zoom_menu_steps_keep_the_center_and_reset_closes_the_menu() {
+        let mut window = Window::new();
+        window.editor.go_to("sample");
+        window.editor.canvas.select("a", false);
+        window.chord(egui::Key::Num0, egui::Modifiers::SHIFT);
+        window.draw(vec![]);
+        let area = window.editor.viewport.expect("canvas");
+        let before = window.editor.canvas.world(area, area.center());
+        window.button("100%");
+        window.draw(vec![]);
+        for (name, expected) in [
+            ("Приблизить", 1.3),
+            ("Приблизить", 1.69),
+            ("Отдалить", 1.3),
+            ("Сброс", 1.),
+        ] {
+            window.button(name);
+            window.draw(vec![]);
+            let after = window.editor.canvas.world(area, area.center());
+            assert!((window.editor.canvas.camera.zoom - expected).abs() < 0.0001);
+            assert!((before.0 - after.0).abs() < 0.001 && (before.1 - after.1).abs() < 0.001);
+            assert_eq!(window.editor.canvas.selection, ["a"]);
+            assert_eq!(window.controls.contains_key("Приблизить"), name != "Сброс");
+        }
+    }
+
+    #[test]
+    fn holding_z_zooms_at_the_pointer_without_changing_the_selection() {
+        let mut window = Window::new();
+        let area = window.editor.viewport.expect("canvas");
+        let point = area.center() + vec2(60., 80.);
+        let before = window.editor.canvas.world(area, point);
+        let zoom = window.editor.canvas.camera.zoom;
+        window.draw(vec![egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        window.click(point.x, point.y);
+        let after = window.editor.canvas.world(area, point);
+        assert!(window.editor.canvas.camera.zoom > zoom);
+        assert!((before.0 - after.0).abs() < 0.001 && (before.1 - after.1).abs() < 0.001);
+        assert_eq!(window.editor.canvas.selection.len(), 0);
+    }
+
+    #[test]
+    fn zoom_matches_the_reference_board_and_restores_the_original_frame_after_focus() {
+        let mut window = Window::new();
+        let mut state = window.editor.view.state.as_ref().clone();
+        let ops = serde_json::from_value::<Vec<etch_core::edit::Operation>>(serde_json::json!([
+            {"op":"set","id":"board","fields":{"height":480}},
+            {"op":"set","id":"a","fields":{"x":85,"y":84,"width":170,"height":85}},
+            {"op":"delete","id":"b"}
+        ]))
+        .expect("reference board");
+        state.document = state.document.apply(&ops).expect("reference").document;
+        state.revision += 1;
+        let view = View::build(Arc::new(state), Some(&window.editor.view)).expect("view");
+        window
+            .updates
+            .send(Event::Updated(Arc::new(view)))
+            .expect("update");
+        window.draw(vec![]);
+        window.editor.go_to("sample");
+        window.chord(egui::Key::Num1, egui::Modifiers::SHIFT);
+        let all = window.editor.canvas.camera;
+        let area = window.editor.viewport.expect("canvas");
+        assert!((all.zoom - area.width() / 960.).abs() < 0.0001);
+        window.editor.canvas.select("a", false);
+        window.press(egui::Key::F);
+        assert_eq!(window.editor.canvas.selection.len(), 0);
+        let focus = window.editor.canvas.camera;
+        assert!((focus.zoom - area.width() / 250.).abs() < 0.0001);
+        let pointer = area.center() + vec2(128., 96.);
+        window.draw(vec![egui::Event::PointerMoved(pointer)]);
+        window.press(egui::Key::Plus);
+        let current = window.editor.canvas.camera;
+        assert!(focus.zoom.mul_add(-1.3, current.zoom).abs() < 0.0001);
+        let offset = pointer - area.min;
+        let original = focus.world(offset.x, offset.y);
+        let after = current.world(offset.x, offset.y);
+        assert!((after.0 - original.0).abs() < 0.001 && (after.1 - original.1).abs() < 0.001);
+        window.press(egui::Key::F);
+        assert_eq!(window.editor.canvas.selection, ["a"]);
+        assert_eq!(window.editor.canvas.camera, all);
+        window.chord(egui::Key::Num2, egui::Modifiers::SHIFT);
+        assert_eq!(window.editor.canvas.camera, focus);
+    }
+
+    #[test]
+    fn fitting_a_small_layer_exceeds_two_hundred_percent_and_centers_the_selection() {
+        let mut window = Window::new();
+        window.editor.go_to("sample");
+        window.editor.canvas.select("a", false);
+        window.draw(vec![]);
+        window.chord(egui::Key::Num2, egui::Modifiers::SHIFT);
+        let area = window.editor.viewport.expect("canvas");
+        let layer = window.editor.view.scenes[1].get("a").expect("layer");
+        let rect = window.editor.canvas.screen(area, layer.bounds);
+        let expected = (area.width() / (layer.bounds.width + 80.))
+            .min(area.height() / (layer.bounds.height + 80.));
+        assert!(expected > 2.);
+        assert!((window.editor.canvas.camera.zoom - expected).abs() < 0.001);
+        assert!(rect.center().distance(area.center()) < 0.01);
+        assert!(area.contains_rect(rect));
+    }
+
+    #[test]
+    fn viewer_tree_selects_a_layer_and_tracks_remote_changes() {
+        let mut window = Window::new();
+        window.editor.go_to("sample");
+        window.press(egui::Key::G);
+        window.press(egui::Key::I);
+        window.button("a");
+        assert!(copied(&mut window, "Скопировать CSS").contains("#B4A2FF"));
+        window.remote(&[serde_json::from_value(
+            serde_json::json!({"op":"set","id":"b","fields":{"name":"Обновлено"}}),
+        )
+        .expect("rename")]);
+        window.button("Обновлено");
+        assert!(copied(&mut window, "Скопировать CSS").contains("#DEFA70"));
+        window.button("Раскрыть слой");
+        assert!(!window.controls.contains_key("Обновлено"));
+        window.button("Раскрыть слой");
+        assert!(window.controls.contains_key("Обновлено"));
+    }
+
+    #[test]
+    fn viewer_inspection_exports_all_selected_layers_and_keeps_editor_selection() {
+        let mut window = Window::new();
+        window.editor.go_to("sample");
+        window.editor.canvas.select("a", false);
+        window.press(egui::Key::G);
+        window.press(egui::Key::I);
+        window.chord(egui::Key::A, egui::Modifiers::COMMAND);
+        let svg = copied(&mut window, "Скопировать SVG");
+        assert!(svg.contains("#B4A2FF") && svg.contains("#DEFA70"));
+        window.press(egui::Key::Escape);
+        assert_eq!(window.editor.canvas.selection, ["a"]);
+    }
+
+    #[test]
+    fn viewer_shift_click_combines_layers_and_can_remove_one_from_the_export() {
+        let mut window = Window::new();
+        window.editor.go_to("sample");
+        window.press(egui::Key::G);
+        window.press(egui::Key::I);
+        window.click(660., 526.);
+        let extend = |window: &mut Window| {
+            let pos = pos2(940., 526.);
+            for pressed in [true, false] {
+                window.draw(vec![
+                    egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::SHIFT,
+                    },
+                ]);
+            }
+            window.draw(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        };
+        extend(&mut window);
+        let svg = copied(&mut window, "Скопировать SVG");
+        assert!(svg.contains("#B4A2FF") && svg.contains("#DEFA70"));
+        extend(&mut window);
+        let svg = copied(&mut window, "Скопировать SVG");
+        assert!(svg.contains("#B4A2FF") && !svg.contains("#DEFA70"));
+    }
+
+    #[test]
+    fn viewer_flash_expires_and_menu_controls_hotspot_visibility() {
+        let mut window = Window::new();
+        window.press(egui::Key::G);
+        window.press(egui::Key::V);
+        let highlights = |window: &mut Window, time: f64| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), window.size)),
+                time: Some(time),
+                ..RawInput::default()
+            };
+            let mut out = window.ctx.run_ui(input, |ui| window.editor.workspace(ui));
+            out.textures_delta.clear();
+            out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Path(path) if path.fill == crate::style::ACCENT.gamma_multiply(0.24)))
+        };
+        let start = preview_click(&mut window, pos2(1100., 350.));
+        assert!(highlights(&mut window, start + 0.1));
+        assert!(!highlights(&mut window, start + 0.6));
+        window.click(354., 25.);
+        window.button("Всегда");
+        assert!(highlights(&mut window, start + 2.));
+        window.click(354., 25.);
+        window.button("Никогда");
+        let next = preview_click(&mut window, pos2(1100., 350.));
+        assert!(!highlights(&mut window, next + 0.1));
+    }
+
+    #[test]
+    fn viewer_zoom_tracks_the_board_and_resets_to_actual_size() {
+        let mut window = Window::new();
+        window.press(egui::Key::G);
+        window.press(egui::Key::V);
+        window.press(egui::Key::Plus);
+        let width = |w: &mut Window| {
+            let time = w.ctx.input(|i| i.time);
+            preview_boards(w, time)[0].rect.width()
+        };
+        assert!((width(&mut window) - 468.).abs() < 0.1);
+        for modifiers in [
+            egui::Modifiers::ALT,
+            egui::Modifiers::COMMAND,
+            egui::Modifiers::CTRL,
+        ] {
+            window.chord(egui::Key::Minus, modifiers);
+            assert!((width(&mut window) - 468.).abs() < 0.1);
+        }
+        window.press(egui::Key::Num0);
+        window.chord(egui::Key::F, egui::Modifiers::SHIFT);
+        assert!((width(&mut window) - 468.).abs() < 0.1);
+        window.press(egui::Key::Minus);
+        assert!((width(&mut window) - 360.).abs() < 0.1);
+        window.press(egui::Key::F);
+        assert!((width(&mut window) - 948. * 360. / 708.).abs() < 0.1);
+        window.chord(egui::Key::Num0, egui::Modifiers::SHIFT);
+        assert!((width(&mut window) - 360.).abs() < 0.1);
+    }
+
+    #[test]
+    fn viewer_comment_is_anchored_to_the_visible_layer_without_activating_its_link() {
+        let mut window = preview(serde_json::json!([
+            {"op":"set","id":"cover","fields":{"click":{"action":"navigate","target":"board","page":"sample"}}}
+        ]));
+        window.press(egui::Key::G);
+        window.press(egui::Key::C);
+        window.click(641., 382.);
+        window.draw(vec![egui::Event::Text("Уточнить подпись".into())]);
+        window.press(egui::Key::ArrowRight);
+        window.press(egui::Key::Space);
+        window.chord(egui::Key::Enter, egui::Modifiers::COMMAND);
+        assert_eq!(
+            window.editor.player.as_ref().expect("viewer").screen,
+            "listing"
+        );
+        let (id, text) = window
+            .commands
+            .try_iter()
+            .find_map(|command| match command {
+                Command::Write(Write {
+                    action:
+                        Action::Comment {
+                            anchor: etch_core::protocol::Anchor::Layer { id, .. },
+                            text,
+                        },
+                    ..
+                }) => Some((id, text)),
+                _ => None,
+            })
+            .expect("comment");
+        assert_eq!(id, "echo-4");
+        assert_eq!(text, "Уточнить подпись");
+        assert_eq!(window.editor.page, 0);
+    }
+
+    #[test]
+    fn viewer_comments_respect_presentation_only_access() {
+        let mut window = Window::new();
+        window.press(egui::Key::G);
+        window.press(egui::Key::V);
+        window.press(egui::Key::G);
+        window.press(egui::Key::C);
+        assert!(window.editor.player.is_some());
+        assert!(window.controls.contains_key("Обсуждения   G C"));
+        window.press(egui::Key::G);
+        window.press(egui::Key::W);
+        assert!(window.editor.player.is_none());
+        assert!(window.editor.rail == crate::Rail::Comments);
+        window
+            .updates
+            .send(Event::Access(Actor::Spectator.into()))
+            .expect("restrict");
+        window.draw(vec![]);
+        for key in [egui::Key::C, egui::Key::W, egui::Key::I] {
+            window.press(egui::Key::G);
+            window.press(key);
+            assert!(window.editor.player.is_some());
+            assert!(!window.controls.contains_key("Скопировать SVG"));
+            assert!(!window.controls.contains_key("Обсуждения   G C"));
+        }
+    }
+
+    #[test]
+    fn viewer_board_menu_navigates_without_changing_the_editor_and_back_restores_the_screen() {
+        let mut window = Window::new();
+        window.press(egui::Key::G);
+        window.press(egui::Key::V);
+        window.click(790., 25.);
+        window.button("02  /  Событие");
+        assert_eq!(
+            window.editor.player.as_ref().expect("viewer").screen,
+            "event"
+        );
+        window.press(egui::Key::Backspace);
+        assert_eq!(
+            window.editor.player.as_ref().expect("viewer").screen,
+            "listing"
+        );
+        window.click(194., 25.);
+        window.button("Два прямоугольника");
+        assert_eq!(
+            window.editor.player.as_ref().expect("viewer").screen,
+            "board"
+        );
+        assert_eq!(window.editor.page, 0);
+    }
+
+    #[test]
+    fn viewer_cross_page_flow_and_workspace_follow_the_destination() {
+        let mut window = preview(serde_json::json!([
+            {"op":"set","id":"cover","fields":{"click":{"action":"navigate","target":"board","page":"sample"}}},
+            {"op":"set_flows","page":"sample","flows":[{"id":"other","name":"Образец","start":"board"}]}
+        ]));
+        window.click(800., 382.);
+        window.draw(vec![]);
+        assert_eq!(window.editor.page, 0);
+        window.click(194., 25.);
+        window.button("Образец");
+        window.press(egui::Key::G);
+        window.press(egui::Key::W);
+        assert!(window.editor.player.is_none());
+        assert_eq!(window.editor.page, 1);
+        assert_eq!(window.editor.canvas.selection, ["board"]);
     }
 
     #[test]
@@ -14979,10 +25688,10 @@ mod tests {
             let mut window = nested(json!({"stroke":{"width":12,"alignment":"inner"}}), link());
             window.press(egui::Key::G);
             window.press(egui::Key::I);
-            // The inspector takes the rightmost 318 px. The 360 px page stays centered.
-            window.click(566., 625.);
+            // Доска находится по центру между деревом и свойствами.
+            window.click(725., 625.);
             assert!(super::copied(&mut window, "Скопировать CSS").contains("background: #4428AB;"));
-            window.click(598., 625.);
+            window.click(757., 625.);
             assert!(super::copied(&mut window, "Скопировать CSS").contains("background: #B31F3A;"));
             assert_eq!(shown(&window), "listing");
         }
@@ -15130,11 +25839,15 @@ mod tests {
 
         #[test]
         fn an_absent_fill_passes_through_but_a_zero_opacity_layer_remains_a_hotspot() {
-            for (fill, opacity, target) in [(0., 1., "event"), (1., 0., "board")] {
+            for (fill, opacity, policy, target) in [
+                (0., 1., "visible", "event"),
+                (1., 0., "visible", "board"),
+                (0., 1., "transparent", "board"),
+            ] {
                 let mut window = preview(json!([{"op":"insert","parent":"listing","layer":{
                     "id":"surface","name":"Hit target","kind":{"type":"rectangle"},
                     "bounds":{"x":80,"y":160,"width":200,"height":100},"fill":"#ffffff","fill_opacity":fill,
-                    "opacity":opacity,"click":{"action":"navigate","target":"board","page":"sample"}
+                    "fill_hit":policy,"opacity":opacity,"click":{"action":"navigate","target":"board","page":"sample"}
                 }}]));
                 window.click(800., 382.);
                 assert_eq!(shown(&window), target, "fill {fill} opacity {opacity}");
@@ -15948,7 +26661,8 @@ mod tests {
                 }
             }
             assert!(
-                window.editor.dialog.is_some() && std::time::Instant::now() < deadline,
+                (window.editor.dialog.is_some() || window.editor.clipboard.is_some())
+                    && std::time::Instant::now() < deadline,
                 "missing clipboard result for {label}, error {:?}",
                 window.editor.error
             );
@@ -16052,6 +26766,683 @@ mod tests {
             window.draw(vec![]);
         }
 
+        /// Карточки используют один и тот же вложенный компонент с разными местными подписями.
+        fn cards() -> (Window, [String; 2]) {
+            use etch_core::edit::Operation;
+            use serde_json::json;
+            let mut window = Window::new();
+            window.editor.go_to("sample");
+            let mut operations = Vec::new();
+            for (id, name, child) in [
+                ("ok", "Подтвердить", "Подпись"),
+                ("save", "Сохранить", "Подпись"),
+                ("icon", "Иконка", "Символ"),
+            ] {
+                operations.push(json!({"op":"insert","parent":"sample","layer":{
+                    "id":format!("main-{id}"),"name":name,"kind":{"type":"board","children":[
+                        {"id":format!("text-{id}"),"name":child,"kind":{"type":"text","text":name,"size":12},
+                        "bounds":{"x":4,"y":4,"width":110,"height":24},"fill":"#F9FAFB"}]},
+                    "component":{"type":"main","id":id,"path":"Кнопки"},
+                    "bounds":{"x":0,"y":512,"width":120,"height":32},"fill":"#111122"}}));
+            }
+            operations.extend([
+                json!({"op":"insert","parent":"sample","layer":{"id":"template","name":"Карточка","kind":{"type":"board","children":[]},
+                    "component":{"type":"main","id":"card"},"bounds":{"x":180,"y":500,"width":240,"height":88},"fill":"#FFFFFF"}}),
+                json!({"op":"instantiate","component":"ok","id":"slot","parent":"template","x":26,"y":14}),
+                json!({"op":"instantiate","component":"card","id":"first","parent":"sample","x":20,"y":100}),
+                json!({"op":"instantiate","component":"card","id":"second","parent":"sample","x":320,"y":100}),
+            ]);
+            window.remote(
+                &serde_json::from_value::<Vec<Operation>>(json!(operations)).expect("cards"),
+            );
+            let buttons = ["first", "second"].map(|id| {
+                window
+                    .editor
+                    .view
+                    .state
+                    .document
+                    .layer(id)
+                    .expect("card")
+                    .children()[0]
+                    .id
+                    .clone()
+            });
+            let fields = buttons
+                .iter()
+                .zip(["Личная", "Своя"])
+                .map(|(id, text)| {
+                    let button = window.editor.view.state.document.layer(id).expect("button");
+                    Operation::set(
+                        button.children()[0].id.clone(),
+                        etch_core::edit::Properties {
+                            text: Some(text.into()),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect::<Vec<_>>();
+            window.remote(&fields);
+            (window, buttons)
+        }
+
+        /// При смене режима или прав закрывается выбор компонента, а выделенная кнопка остаётся.
+        #[test]
+        fn the_swap_picker_closes_on_inspect_and_when_edit_access_is_revoked() {
+            let (mut window, [first, _]) = cards();
+            window.editor.canvas.select(&first, false);
+            window.draw(vec![]);
+            let name = "Компонент Подтвердить";
+            let search = "Поиск компонента для замены";
+            let x = window.controls[name].x;
+            let menu = window.controls["Меню компонента"].x;
+            assert!(menu - x > 60., "the component name needs a readable width");
+            window.button(name);
+            window.draw(vec![]);
+            assert!(window.controls.contains_key(search));
+            window.button("ОСМОТР");
+            window.draw(vec![]);
+            assert!(!window.controls.contains_key(search));
+            window.button("ДИЗАЙН");
+            window.draw(vec![]);
+            window.button(name);
+            window.draw(vec![]);
+            assert!(window.controls.contains_key(search));
+            window
+                .updates
+                .send(Event::Access(Actor::Viewer.into()))
+                .expect("change role");
+            window.draw(vec![]);
+            assert!(!window.controls.contains_key(search));
+            assert_eq!(window.editor.canvas.selection, [first]);
+            no_token_write(&window);
+        }
+
+        /// Второй слой такого же типа без связи с компонентом не должен попадать в замену.
+        #[test]
+        fn selecting_a_plain_board_with_an_instance_never_offers_a_partial_swap() {
+            let (mut window, [first, _]) = cards();
+            window.editor.canvas.selection = vec![first, "board".into()];
+            window.draw(vec![]);
+            assert!(!window.controls.contains_key("Компонент Подтвердить"));
+            assert!(!window.controls.contains_key("Компонент Несколько значений"));
+            no_token_write(&window);
+        }
+
+        /// Папки сохраняют весь путь и возвращают пользователя на один уровень вверх.
+        #[test]
+        fn swapping_through_nested_folders_marks_the_current_component_in_both_views() {
+            use egui::accesskit::Toggled;
+            let (mut window, [first, _]) = cards();
+            window.remote(&[serde_json::from_value(
+                serde_json::json!({"op":"set","id":"main-save","fields":{
+                    "component":{"type":"main","id":"save","path":"Кнопки / Форма / Оплата"}
+                }}),
+            )
+            .expect("folder")]);
+            window.editor.canvas.select(&first, false);
+            window.draw(vec![]);
+            window.button("Компонент Подтвердить");
+            window.draw(vec![]);
+            assert!(window.controls["Кнопки / Подтвердить"].y < window.controls["▸ Форма"].y);
+            for mode in ["☷", "▦"] {
+                window.button(mode);
+                window.draw(vec![]);
+                let nodes = super::inspect_frame(&mut window, vec![])
+                    .platform_output
+                    .accesskit_update
+                    .expect("window")
+                    .nodes;
+                if mode == "▦" {
+                    assert!(
+                        window.controls["▸ Форма"].y < window.controls["Кнопки / Подтвердить"].y
+                    );
+                }
+                for (name, expected) in [
+                    ("Кнопки / Подтвердить", Toggled::True),
+                    ("Кнопки / Иконка", Toggled::False),
+                ] {
+                    let current = nodes
+                        .iter()
+                        .find(|(_, node)| node.label() == Some(name))
+                        .expect("component");
+                    assert_eq!(current.1.toggled(), Some(expected), "{name} in {mode}");
+                }
+            }
+            window.button("☷");
+            window.draw(vec![]);
+            window.button("▸ Форма");
+            window.draw(vec![]);
+            window.button("▸ Оплата");
+            window.draw(vec![]);
+            assert!(
+                window
+                    .controls
+                    .contains_key("Кнопки / Форма / Оплата / Сохранить")
+            );
+            window.button("←  Кнопки • Форма • Оплата");
+            window.draw(vec![]);
+            assert!(window.controls.contains_key("←  Кнопки • Форма"));
+            window.button("▸ Оплата");
+            window.draw(vec![]);
+            window.button("Кнопки / Форма / Оплата / Сохранить");
+            window.commit();
+            let button = window
+                .editor
+                .view
+                .state
+                .document
+                .layer(&first)
+                .expect("button");
+            assert_eq!(button.component.source(), Some("main-save"));
+            assert_eq!(window.text(&button.children()[0].id), "Личная");
+        }
+
+        /// Во время просмотра замен можно вернуться к основному компоненту через меню текущей копии.
+        #[test]
+        fn the_open_picker_keeps_the_current_instance_menu_and_can_show_its_main() {
+            let (mut window, [first, _]) = cards();
+            window.editor.canvas.select(&first, false);
+            window.draw(vec![]);
+            window.button("Компонент Подтвердить");
+            window.draw(vec![]);
+            assert!(window.controls.contains_key("Компонент Подтвердить"));
+            window.button("Меню компонента");
+            window.draw(vec![]);
+            assert!(window.controls.contains_key("Сбросить переопределения"));
+            assert!(!window.controls.contains_key("Отсоединить экземпляр"));
+            window.button("Показать основной компонент");
+            window.draw(vec![]);
+            assert_eq!(window.editor.canvas.selection, ["main-ok"]);
+            assert!(!window.controls.contains_key("Поиск компонента для замены"));
+            no_token_write(&window);
+        }
+
+        /// Локальное имя не скрывает расположение оригинала. Последняя неполная строка доступна и в небольшом окне.
+        #[test]
+        fn a_renamed_instance_can_reach_the_last_tile_in_a_scrolled_library() {
+            let mut window = open();
+            window.editor.go_to("sample");
+            window.remote(&serde_json::from_value::<Vec<etch_core::edit::Operation>>(serde_json::json!([
+                {"op":"instantiate","component":"component-0","parent":"sample","id":"copy","x":20,"y":50},
+                {"op":"set","id":"copy","fields":{"name":"Готово"}}
+            ])).expect("named instance"));
+            window.editor.canvas.select("copy", false);
+            window.draw(vec![]);
+            let nodes = super::inspect_frame(&mut window, vec![])
+                .platform_output
+                .accesskit_update
+                .expect("window")
+                .nodes;
+            let name = "Компонент Готово";
+            let pill = nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(name))
+                .expect("local name");
+            assert_eq!(pill.1.description(), Some("Действия • Кнопка 000"));
+            window.button(name);
+            window.draw(vec![]);
+            window.button("▦");
+            window.draw(vec![]);
+            let first = "Действия / Кнопка 000";
+            let last = "Действия / Кнопка 164";
+            assert!(!window.controls.contains_key(last));
+            let origin = window.controls[first];
+            assert_eq!(origin.y, window.controls["Действия / Кнопка 001"].y);
+            assert!(origin.y < window.controls["Действия / Кнопка 002"].y);
+            window.draw(vec![
+                egui::Event::PointerMoved(origin),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0., -10000.),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            for _ in 0..24 {
+                window.draw(vec![]);
+            }
+            assert!(!window.controls.contains_key(first));
+            assert!(window.controls[last].y < window.size.y);
+            window.button(last);
+            window.commit();
+            assert_eq!(
+                window
+                    .editor
+                    .view
+                    .state
+                    .document
+                    .layer("copy")
+                    .expect("copy")
+                    .component
+                    .source(),
+                Some("main-164")
+            );
+        }
+
+        /// Проверяем выбор по пути и русскому имени вне группы вариантов.
+        #[test]
+        fn replacing_a_nested_button_preserves_its_caption_slot_and_neighbour() {
+            let (mut window, [first, second]) = cards();
+            let original = window.editor.view.state.document.clone();
+            let button = original.layer(&first).expect("button");
+            let caption = &button.children()[0].id;
+            window.editor.canvas.select(&first, false);
+            window.draw(vec![]);
+            window.button("Компонент Подтвердить");
+            window.draw(vec![]);
+            window.draw(vec![egui::Event::Text("сОХРАН".into())]);
+            window.draw(vec![]);
+            assert!(!window.controls.contains_key("Кнопки / Иконка"));
+            window.button("Кнопки / Сохранить");
+            window.commit();
+            let doc = &window.editor.view.state.document;
+            let changed = doc.layer(&first).expect("same ID");
+            let Component::Instance {
+                source, swap_slot, ..
+            } = &changed.component
+            else {
+                panic!("instance")
+            };
+            assert_eq!(source, "main-save");
+            assert_eq!(swap_slot.as_deref(), Some("slot"));
+            assert_eq!(changed.bounds, button.bounds);
+            assert_eq!(&changed.children()[0].id, caption);
+            assert_eq!(window.text(caption), "Личная");
+            assert_eq!(doc.layer(&second), original.layer(&second));
+            assert_eq!(window.editor.canvas.selection, [first]);
+        }
+
+        /// Групповая замена доступна для всей выборки и сохраняет разные местные значения.
+        #[test]
+        fn swapping_two_instances_in_the_sidebar_keeps_both_local_labels() {
+            let (mut window, buttons) = cards();
+            window.editor.canvas.selection = buttons.to_vec();
+            window.draw(vec![]);
+            window.button("Компонент Подтвердить");
+            window.draw(vec![]);
+            assert!(window.controls.contains_key("Поиск компонента для замены"));
+            assert!(window.controls.contains_key("←  Кнопки"));
+            window.button("Кнопки / Сохранить");
+            window.commit();
+            for (id, text) in buttons.iter().zip(["Личная", "Своя"]) {
+                let button = window.editor.view.state.document.layer(id).expect("button");
+                assert_eq!(button.component.source(), Some("main-save"));
+                assert_eq!(window.text(&button.children()[0].id), text);
+            }
+            assert_eq!(window.editor.canvas.selection, buttons);
+        }
+
+        /// Автопрокрутка к начертаниям не прячет имя родительского компонента после выхода из текста.
+        #[test]
+        fn the_parent_button_is_visible_after_typing_in_its_caption_and_going_up_one_level() {
+            let (mut window, [first, _]) = cards();
+            let original = window.editor.view.state.document.clone();
+            let caption = &original.layer(&first).expect("button").children()[0].id;
+            window.size.y = 695.;
+            window.editor.canvas.select(caption, false);
+            window.draw(vec![]);
+            window.press(Key::Enter);
+            window.draw(vec![]);
+            window.draw(vec![egui::Event::Text("Оплатить".into())]);
+            window.press(Key::Escape);
+            window.commit();
+            assert_eq!(window.text(caption), "Оплатить");
+            window.chord(Key::Enter, Modifiers::SHIFT);
+            window.draw(vec![]);
+            assert_eq!(window.editor.canvas.selection, [first]);
+            let button = "Компонент Подтвердить";
+            assert!(
+                window.controls[button].y > 98.,
+                "{:?}",
+                window.controls[button]
+            );
+            window.button(button);
+            window.draw(vec![]);
+            window.button("Кнопки / Сохранить");
+            window.commit();
+            assert_eq!(window.text(caption), "Оплатить");
+        }
+
+        /// Первый Escape отдаёт фокус холсту, сохраняя фильтр замены и выбранный экземпляр.
+        #[test]
+        fn escape_blurs_the_swap_query_before_deselecting_the_card_button() {
+            let (mut window, [first, _]) = cards();
+            window.editor.canvas.select(&first, false);
+            window.draw(vec![]);
+            window.button("Компонент Подтвердить");
+            window.draw(vec![]);
+            window.draw(vec![egui::Event::Text("Сохр".into())]);
+            window.draw(vec![]);
+            assert!(window.controls.contains_key("Кнопки / Сохранить"));
+            assert!(!window.controls.contains_key("Кнопки / Подтвердить"));
+            window.press(Key::Escape);
+            window.draw(vec![]);
+            assert_eq!(window.editor.canvas.selection, [first]);
+            assert!(window.controls.contains_key("Кнопки / Сохранить"));
+            assert!(!window.controls.contains_key("Кнопки / Подтвердить"));
+            window.press(Key::Escape);
+            window.draw(vec![]);
+            assert_eq!(window.editor.canvas.selection, Vec::<String>::new());
+            assert!(!window.controls.contains_key("Поиск компонента для замены"));
+            no_token_write(&window);
+        }
+
+        /// Команда из меню копии сразу меняет основной компонент, не затирая правки соседей.
+        #[test]
+        fn the_designer_can_apply_a_nested_caption_to_the_card_without_overwriting_other_copies() {
+            let (mut window, [first, second]) = cards();
+            window.editor.canvas.select("first", false);
+            window.draw(vec![]);
+            window.button("Меню компонента");
+            window.draw(vec![]);
+            window.button("Обновить основной компонент");
+            window.commit();
+            let doc = &window.editor.view.state.document;
+            let label = |id: &str| window.text(&doc.layer(id).expect("button").children()[0].id);
+            assert_eq!(label("slot"), "Личная");
+            assert_eq!(label(&first), "Личная");
+            assert_eq!(label(&second), "Своя");
+            assert_eq!(label("main-ok"), "Подтвердить");
+            assert_eq!(window.editor.canvas.selection, ["first"]);
+        }
+
+        /// Внутри чужой копии доступны только сброс и переход к исходной кнопке.
+        #[test]
+        fn the_component_menu_hides_update_for_nested_buttons_and_unchanged_copies() {
+            let (mut window, [first, _]) = cards();
+            window.editor.canvas.select(&first, false);
+            window.draw(vec![]);
+            window.button("Меню компонента");
+            window.draw(vec![]);
+            assert!(!window.controls.contains_key("Обновить основной компонент"));
+            assert!(!window.controls.contains_key("Отсоединить экземпляр"));
+            window.button("Сбросить переопределения");
+            window.commit();
+            window.editor.canvas.select("first", false);
+            window.draw(vec![]);
+            window.button("Меню компонента");
+            window.draw(vec![]);
+            assert!(!window.controls.contains_key("Обновить основной компонент"));
+            assert!(!window.controls.contains_key("Сбросить переопределения"));
+            window.button("Показать основной компонент");
+            assert_eq!(window.editor.canvas.selection, ["template"]);
+        }
+
+        #[test]
+        fn restoring_a_deleted_main_from_the_instance_menu_keeps_custom_text() {
+            let (mut window, [first, _]) = cards();
+            window.editor.canvas.select("template", false);
+            window.draw(vec![]);
+            window.press(Key::Delete);
+            window.commit();
+            assert!(
+                window
+                    .editor
+                    .view
+                    .state
+                    .document
+                    .layer("template")
+                    .is_none()
+            );
+            window.editor.canvas.select("first", false);
+            window.draw(vec![]);
+            window.button("Меню компонента");
+            window.draw(vec![]);
+            window.button("Восстановить основной компонент");
+            window.commit();
+            let doc = &window.editor.view.state.document;
+            assert!(doc.layer("template").is_some());
+            assert_eq!(
+                window.text(&doc.layer(&first).expect("nested").children()[0].id),
+                "Личная"
+            );
+        }
+
+        #[test]
+        fn the_canvas_menu_creates_separate_originals_and_combines_them_as_variants() {
+            let mut window = Window::new();
+            window.editor.go_to("sample");
+            window.editor.canvas.selection = vec!["a".into(), "b".into()];
+            for label in ["Создать несколько компонентов", "Объединить в варианты"]
+            {
+                window.draw(vec![]);
+                let rect = window.editor.viewport.expect("canvas");
+                let item = window.editor.view.scenes[1].get("a").expect("rectangle");
+                let pos = window.editor.canvas.screen(rect, item.bounds).center();
+                for pressed in [true, false] {
+                    window.draw(vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Secondary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ]);
+                }
+                window.draw(vec![]);
+                window.button(label);
+                window.commit();
+            }
+            let doc = &window.editor.view.state.document;
+            let group = doc
+                .layer(&window.editor.canvas.selection[0])
+                .expect("variant group");
+            assert_eq!(group.children().len(), 2);
+            for (main, child) in group.children().iter().zip(["a", "b"]) {
+                let info = main.component.definition().expect("main");
+                assert_eq!(info.variant_group.as_ref(), Some(&group.id));
+                assert_eq!(main.children()[0].id, child);
+            }
+        }
+
+        #[test]
+        fn moving_and_removing_a_property_applies_to_the_whole_group() {
+            let (mut window, _) = cards();
+            window.editor.canvas.select("main-ok", false);
+            window.draw(vec![]);
+            window.button("+ Вариант");
+            window.commit();
+            window.button("+ Свойство");
+            window.commit();
+            window.draw(vec![]);
+            let a = window.controls["Переместить свойство Вариант"];
+            let b = window.controls["Переместить свойство Свойство 2"];
+            window.drag(b, a);
+            window.commit();
+            for info in window
+                .editor
+                .view
+                .components
+                .mains
+                .values()
+                .filter_map(|m| m.component.definition())
+                .filter(|d| d.variant_group.is_some())
+            {
+                assert_eq!(info.property_order, ["Свойство 2", "Вариант"]);
+            }
+            window.draw(vec![]);
+            window.button("Удалить свойство Свойство 2");
+            window.commit();
+            for info in window
+                .editor
+                .view
+                .components
+                .mains
+                .values()
+                .filter_map(|m| m.component.definition())
+                .filter(|d| d.variant_group.is_some())
+            {
+                assert_eq!(info.property_order, ["Вариант"]);
+            }
+        }
+
+        #[test]
+        fn adding_a_property_from_the_inspector_changes_both_originals_at_once() {
+            let (mut window, _) = cards();
+            window.editor.canvas.select("main-ok", false);
+            window.draw(vec![]);
+            window.button("+ Вариант");
+            window.commit();
+            window.draw(vec![]);
+            window.button("+ Свойство");
+            window.commit();
+            let defs = window
+                .editor
+                .view
+                .components
+                .mains
+                .values()
+                .filter_map(|m| m.component.definition())
+                .filter(|d| d.variant_group.is_some())
+                .collect::<Vec<_>>();
+            assert_eq!(defs.len(), 2);
+            assert!(
+                defs.iter()
+                    .all(|d| d.properties["Свойство 2"] == "Значение 1")
+            );
+            assert_ne!(defs[0].properties["Вариант"], defs[1].properties["Вариант"]);
+        }
+
+        #[test]
+        fn toggling_a_binary_variant_keeps_the_local_caption() {
+            use etch_core::edit::{Operation, Properties};
+            let (mut window, [first, _]) = cards();
+            let variants = [("ok", "Off"), ("save", "On")].map(|(id, name)| {
+                let definition = Definition {
+                    id: id.into(),
+                    variant_group: Some("buttons".into()),
+                    properties: [("Активная".into(), name.to_owned())].into(),
+                    ..Definition::default()
+                };
+                Operation::set(
+                    format!("main-{id}"),
+                    Properties {
+                        component: Some(Component::Main(Box::new(definition))),
+                        ..Properties::default()
+                    },
+                )
+            });
+            window.remote(&variants);
+            window.editor.canvas.select(&first, false);
+            window.draw(vec![]);
+            window.button("Активная");
+            window.commit();
+            let button = window
+                .editor
+                .view
+                .state
+                .document
+                .layer(&first)
+                .expect("button");
+            assert_eq!(button.component.source(), Some("main-save"));
+            assert_eq!(window.text(&button.children()[0].id), "Личная");
+        }
+
+        #[test]
+        fn creating_a_swatch_and_applying_it_links_another_board() {
+            let (mut window, _) = cards();
+            window.editor.canvas.select("main-ok", false);
+            window.chord(Key::I, Modifiers::ALT);
+            category(&mut window, "Цвета страницы");
+            window.button("Создать цвет из заливки");
+            window.draw(vec![]);
+            window.button("Сохранить");
+            window.commit();
+            let doc = &window.editor.view.state.document;
+            let (id, paint) = doc.colors.first_key_value().expect("swatch");
+            let id = id.clone();
+            assert_eq!(paint.color, "#111122");
+            window.editor.canvas.select("template", false);
+            window.draw(vec![]);
+            window.button("Образец #111122");
+            window.commit();
+            let board = window
+                .editor
+                .view
+                .state
+                .document
+                .layer("template")
+                .expect("linked board");
+            assert_eq!(board.fill_color_ref, id);
+            assert_eq!(board.fill, "#111122");
+        }
+
+        /// Выбор совместимого варианта сразу применяет его на холсте.
+        #[test]
+        fn switching_a_variant_immediately_keeps_a_compatible_button_caption() {
+            use etch_core::edit::{Operation, Properties};
+            let (mut window, [first, _]) = cards();
+            let variants = [
+                ("ok", "Текст"),
+                ("save", "Основная"),
+                ("icon", "Без текста"),
+            ]
+            .map(|(id, name)| {
+                let definition = Definition {
+                    id: id.into(),
+                    variant_group: Some("buttons".into()),
+                    properties: [("Вид".into(), name.to_owned())].into(),
+                    ..Definition::default()
+                };
+                Operation::set(
+                    format!("main-{id}"),
+                    Properties {
+                        component: Some(Component::Main(Box::new(definition))),
+                        ..Properties::default()
+                    },
+                )
+            });
+            window.remote(&variants);
+            window.editor.canvas.select(&first, false);
+            window.draw(vec![]);
+            window.button("Вариант компонента");
+            window.draw(vec![]);
+            window.button("Сохранить · Основная");
+            window.commit();
+            let button = window
+                .editor
+                .view
+                .state
+                .document
+                .layer(&first)
+                .expect("same slot");
+            assert_eq!(button.component.source(), Some("main-save"));
+            assert_eq!(window.text(&button.children()[0].id), "Личная");
+        }
+
+        /// При новой ревизии чьи-либо правки важнее запомненного результата поиска.
+        #[test]
+        fn updating_the_selected_original_dismisses_a_stale_swap_panel() {
+            let (mut window, [first, _]) = cards();
+            window.editor.canvas.select(&first, false);
+            window.draw(vec![]);
+            window.button("Компонент Подтвердить");
+            window.draw(vec![]);
+            assert!(window.controls.contains_key("Кнопки / Сохранить"));
+            window.remote(&[etch_core::edit::Operation::Move {
+                id: "main-save".into(),
+                dx: 8.,
+                dy: 0.,
+            }]);
+            window.draw(vec![]);
+            assert!(!window.controls.contains_key("Поиск компонента для замены"));
+            assert!(window.editor.pending.is_none());
+            assert_eq!(
+                window
+                    .editor
+                    .view
+                    .state
+                    .document
+                    .layer(&first)
+                    .expect("first")
+                    .component
+                    .source(),
+                Some("slot")
+            );
+        }
+
         #[test]
         fn the_filter_follows_resolved_page_colors_and_does_not_confuse_tokens_with_paint() {
             use etch_core::edit::{Operation, Properties};
@@ -16129,6 +27520,172 @@ mod tests {
             assert!(window.controls.contains_key("Применить токен Акцент"));
             assert!(!window.controls.contains_key(SOURCE));
             no_token_write(&window);
+        }
+
+        #[test]
+        fn the_catalog_previews_updated_assets_before_accepting_the_source_revision() {
+            use etch_core::{
+                edit::{Operation, Properties},
+                library::{Mode, sync},
+                protocol::{Action, ProjectLocation, Summary},
+            };
+            let mut window = Window::new();
+            let source = Document::new("remote", "Витрина", vec![components(1)]);
+            let linked = sync(&window.editor.view.state.document, &source, 3, Mode::Link)
+                .expect("link")
+                .document;
+            show(&mut window, linked);
+            let mut next = Snapshot::new(
+                source
+                    .apply(&[Operation::set(
+                        "main-0".into(),
+                        Properties {
+                            fill: Some("#000000".into()),
+                            ..Properties::default()
+                        },
+                    )])
+                    .expect("repaint")
+                    .document,
+            );
+            next.revision = 4;
+            window
+                .updates
+                .send(Event::Catalog(vec![Summary {
+                    id: next.document.id.clone(),
+                    name: next.document.name.clone(),
+                    revision: 4,
+                    pages: 1,
+                    location: ProjectLocation::Shared,
+                    project: None,
+                    project_name: None,
+                }]))
+                .expect("catalog");
+            window.draw(vec![]);
+            window.draw(vec![]);
+            window.button("Обновить");
+            let commands = window.commands.try_iter().collect::<Vec<_>>();
+            assert!(
+                commands
+                    .iter()
+                    .any(|c| matches!(c, crate::Command::PreviewLibrary(id) if id == "remote"))
+            );
+            assert!(
+                !commands
+                    .iter()
+                    .any(|c| matches!(c, crate::Command::Write(_)))
+            );
+            let preview = crate::panels::LibraryUpdate::build(&window.editor.view.state, &next)
+                .expect("preview");
+            window
+                .updates
+                .send(Event::LibraryPreview(preview))
+                .expect("preview");
+            window.draw(vec![]);
+            window.draw(vec![]);
+            let nodes = super::inspect_frame(&mut window, vec![])
+                .platform_output
+                .accesskit_update
+                .expect("preview")
+                .nodes;
+            assert!(
+                nodes
+                    .iter()
+                    .any(|(_, node)| node.value() == Some("Изменён компонент «Кнопка 000»"))
+            );
+            window.button("Применить обновление");
+            assert!(window.commands.try_iter().any(|c| matches!(
+                c,
+                crate::Command::Write(crate::worker::Write {
+                    action: Action::SyncLibrary {
+                        mode: Mode::Update,
+                        revision: 4,
+                        ..
+                    },
+                    ..
+                })
+            )));
+        }
+
+        #[test]
+        fn an_asset_folder_can_collapse_and_its_original_can_be_duplicated_independently() {
+            let mut window = open();
+            let name = "Оригинал Действия / Кнопка 000";
+            window.button("▾ Действия");
+            window.draw(vec![]);
+            assert!(!window.controls.contains_key(name));
+            window.button("▸ Действия");
+            window.draw(vec![]);
+            let pos = window.controls[name];
+            for pressed in [true, false] {
+                window.draw(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+            }
+            window.draw(vec![]);
+            window.button("Дублировать компонент");
+            window.commit();
+            let doc = &window.editor.view.state.document;
+            let source = doc.layer("main-0").expect("source");
+            let duplicate = doc
+                .pages
+                .last()
+                .expect("library")
+                .layers
+                .get(1)
+                .expect("copy");
+            assert_eq!(duplicate.name, "Кнопка 000 (копия)");
+            assert_ne!(
+                source.component.definition().expect("main").id,
+                duplicate.component.definition().expect("main").id
+            );
+        }
+
+        #[test]
+        fn the_instance_menu_targets_the_original_on_its_own_library_page() {
+            use etch_core::library::{Mode, sync};
+            let mut window = open();
+            let source = Document::new(
+                "remote",
+                "Витрина",
+                vec![Page::new("home", "Обложка"), components(1)],
+            );
+            let linked = sync(&window.editor.view.state.document, &source, 3, Mode::Link)
+                .expect("link")
+                .document;
+            show(&mut window, linked);
+            search(&mut window, "витрина");
+            window.button("Вставить Витрина / Действия / Кнопка 000");
+            window.commit();
+            window.draw(vec![]);
+            window.button("Меню компонента");
+            window.draw(vec![]);
+            window.button("Открыть исходную библиотеку");
+            let (document, component) = window
+                .commands
+                .try_iter()
+                .find_map(|command| match command {
+                    crate::Command::OpenOriginal {
+                        document,
+                        component,
+                    } => Some((document, component)),
+                    _ => None,
+                })
+                .expect("request original");
+            assert_eq!(document, source.id);
+            show(&mut window, source);
+            window
+                .updates
+                .send(Event::RevealOriginal(component))
+                .expect("reveal");
+            window.draw(vec![]);
+            assert_eq!(window.editor.page, 1);
+            assert_eq!(window.editor.canvas.selection, ["main-0"]);
         }
 
         #[test]
@@ -16699,11 +28256,79 @@ mod tests {
                 );
             }
 
+            /// Вставка на границу двух детей сохраняет токены оригинала и выбирает новый экземпляр.
             #[test]
-            fn locked_or_managed_boards_explain_why_they_cannot_be_targets() {
+            fn a_component_dropped_between_flex_siblings_joins_the_flow() {
+                let mut window = open();
+                let operation: Operation = serde_json::from_value(json!({
+                    "op":"set","id":"board","fields":{"layout":{"type":"flex","settings":{"gap":{"column":20}}}}
+                })).expect("flex");
+                window.remote(&[operation]);
+                let pos = screen(&window, (210., 94.));
+                let output = preview(&mut window, pos);
+                assert_eq!(output.platform_output.cursor_icon, CursorIcon::Copy);
+                no_token_write(&window);
+                press(&mut window, pos, false);
+                window.commit();
+                let [id] = window.editor.canvas.selection.as_slice() else {
+                    panic!("select the instance")
+                };
+                let instance = item(&window, id);
+                assert_eq!(instance.layer.component.source(), Some("main-0"));
+                assert_eq!(instance.parent, scene(&window).index_of("board"));
+                assert_eq!(instance.index, 1);
+                assert_eq!(instance.layer.bounds, Bounds::new(220., 0., 76.25, 32.));
+                assert_eq!(item(&window, "a").layer.bounds.x, 316.25);
+            }
+
+            /// В ресурсе сохраняется оригинал, а координаты новой ячейки принадлежат конкретной вставке.
+            #[test]
+            fn a_component_dropped_in_a_grid_chooses_an_empty_slot_without_changing_the_template() {
+                let mut window = open();
+                let operation:Operation=serde_json::from_value(json!({
+                    "op":"set","id":"board","fields":{"layout":{"type":"grid",
+                        "columns":[{"type":"fraction","value":1},{"type":"fraction","value":1}],
+                        "rows":[{"type":"pixels","value":140},{"type":"pixels","value":220}],
+                        "cells":[{"cell":{"row":2,"column":1,"column_span":2},"position":"area","area_name":"Footer"}]}}
+                })).expect("grid");
+                window.remote(&[operation]);
+                let pos = screen(&window, (438., 216.));
+                let output = preview(&mut window, pos);
+                assert_eq!(output.platform_output.cursor_icon, CursorIcon::Copy);
+                no_token_write(&window);
+                press(&mut window, pos, false);
+                window.commit();
+                let [id] = window.editor.canvas.selection.as_slice() else {
+                    panic!("instance")
+                };
+                let instance = item(&window, id);
+                assert_eq!(instance.layer.component.source(), Some("main-0"));
+                assert_eq!(instance.parent, scene(&window).index_of("board"));
+                assert_eq!(instance.layer.bounds, Bounds::new(0., 140., 76.25, 32.));
+                let cell = instance.layer.item.cell.expect("assigned");
+                assert_eq!((cell.row, cell.column, cell.column_span), (2, 1, 2));
+                assert!(
+                    window
+                        .editor
+                        .view
+                        .state
+                        .document
+                        .layer("main-0")
+                        .expect("main")
+                        .item
+                        .cell
+                        .is_none()
+                );
+            }
+
+            #[test]
+            fn locked_and_protected_boards_explain_why_they_cannot_be_targets() {
                 for (settings, reason) in [
                     (json!({"locked":true}), "заблокирована"),
-                    (json!({"layout":{"type":"flex"}}), "раскладк"),
+                    (
+                        json!({"layout":{"type":"grid","columns":[{"type":"auto"}],"rows":[{"type":"pixels","value":200}]}}),
+                        "ячейки",
+                    ),
                     (
                         json!({"component":{"type":"main","id":"other"}}),
                         "компонент",
@@ -16713,6 +28338,15 @@ mod tests {
                     let operation: Operation =
                         serde_json::from_value(json!({"op":"set","id":"board","fields":settings}))
                             .expect("protected");
+                    if settings.get("layout").is_some() {
+                        window.remote(&[Operation::set(
+                            "b".into(),
+                            Properties {
+                                locked: Some(true),
+                                ..Properties::default()
+                            },
+                        )]);
+                    }
                     window.remote(&[operation]);
                     let pos = screen(&window, (330., 170.));
                     let output = preview(&mut window, pos);
@@ -17202,6 +28836,164 @@ mod tests {
         );
     }
 
+    /// Файл переключает источник и возвращает свою тему без редактирования общей палитры.
+    #[test]
+    fn token_source_picker_keeps_the_local_theme_and_protects_external_tokens() {
+        let mut document = etch_core::document::Document::starter();
+        let local = document.tokens.as_ref().clone();
+        let mut provider = local.clone();
+        provider.active = "Коралл".into();
+        document.tokens = std::sync::Arc::new(
+            local
+                .with_sources(
+                    "owner",
+                    vec![("lib".into(), "Палитра".into(), provider)],
+                    std::collections::BTreeSet::new(),
+                    None,
+                )
+                .expect("sources"),
+        );
+        let mut window = token_window();
+        window
+            .updates
+            .send(Event::Updated(Arc::new(
+                View::build(Arc::new(Snapshot::new(document)), None).expect("view"),
+            )))
+            .expect("open");
+        window.draw(Vec::new());
+        let pick = |window: &mut Window, name: &str| {
+            window.button("Источник токенов");
+            window.draw(Vec::new());
+            window.draw(Vec::new());
+            window.button(name);
+            window.commit();
+        };
+        pick(&mut window, "Палитра · lib");
+        assert!(window.editor.view.state.document.tokens.is_external());
+        assert_eq!(
+            window.editor.view.scenes[0]
+                .get("buy")
+                .expect("button")
+                .layer
+                .fill,
+            "#FFB689"
+        );
+        assert!(!window.controls.contains_key("Управление токенами"));
+        pick(&mut window, "Локальные токены");
+        assert!(!window.editor.view.state.document.tokens.is_external());
+        assert_eq!(
+            window.editor.view.scenes[0]
+                .get("buy")
+                .expect("button")
+                .layer
+                .fill,
+            "#DEFA70"
+        );
+        assert!(window.controls.contains_key("Управление токенами"));
+        window
+            .updates
+            .send(Event::Access(Actor::Viewer.into()))
+            .expect("viewer");
+        window.draw(Vec::new());
+        if window.controls.contains_key("Источник токенов") {
+            window.button("Источник токенов");
+            window.draw(Vec::new());
+            assert!(!window.controls.contains_key("Палитра · lib"));
+        }
+        no_token_write(&window);
+    }
+
+    /// Переключение соседних групп и отключение последней темы сохраняют вид слоя.
+    #[test]
+    fn the_theme_picker_changes_only_the_chosen_group_and_can_turn_it_off() {
+        let mut window = token_window();
+        let mut tokens = window.editor.view.state.document.tokens.as_ref().clone();
+        for theme in &mut tokens.themes {
+            theme.group = "Brand".into();
+        }
+        tokens.themes.push(etch_core::tokens::Theme {
+            group: "Density".into(),
+            name: "Compact".into(),
+            sets: vec![],
+        });
+        window.remote(&[etch_core::edit::Operation::SetTokens {
+            library: Arc::new(tokens),
+        }]);
+        let pick = |window: &mut Window, name: &str| {
+            window.button("Активные темы");
+            window.draw(Vec::new());
+            window.draw(Vec::new());
+            window.button(name);
+            window.commit();
+        };
+        pick(&mut window, "Compact");
+        assert_eq!(
+            window.editor.view.state.document.tokens.active_themes(),
+            ["Ультрафиолет", "Compact"]
+        );
+        pick(&mut window, "Коралл");
+        assert_eq!(
+            window.editor.view.state.document.tokens.active_themes(),
+            ["Коралл", "Compact"]
+        );
+        pick(&mut window, "Compact");
+        assert_eq!(
+            window.editor.view.state.document.tokens.active_themes(),
+            ["Коралл"]
+        );
+        pick(&mut window, "Коралл");
+        let view = &window.editor.view;
+        assert_eq!(view.state.document.tokens.active_themes().len(), 0);
+        assert_eq!(
+            view.scenes[0].get("buy").expect("button").layer.fill,
+            "#FFB689"
+        );
+        pick(&mut window, "Ультрафиолет");
+        assert_eq!(
+            window.editor.view.scenes[0]
+                .get("buy")
+                .expect("button")
+                .layer
+                .fill,
+            "#DEFA70"
+        );
+        assert_eq!(window.editor.canvas.selection, ["a"]);
+        no_token_write(&window);
+    }
+
+    /// Выбор наборов вручную не меняет ни одну именованную тему.
+    #[test]
+    fn toggling_the_last_set_in_assets_keeps_the_canvas_and_both_presets() {
+        let mut window = token_window();
+        window.remote(&[etch_core::edit::Operation::SetTheme {
+            name: "Коралл".into(),
+        }]);
+        let presets = window.editor.view.state.document.tokens.themes.clone();
+        window.button("Активные наборы");
+        window.draw(Vec::new());
+        window.draw(Vec::new());
+        window.button("Набор Коралл");
+        window.commit();
+        let view = &window.editor.view;
+        assert_eq!(view.state.document.tokens.themes, presets);
+        assert_eq!(view.tokens.0.len(), 0);
+        assert_eq!(
+            view.scenes[0].get("buy").expect("button").layer.fill,
+            "#FFB689"
+        );
+        window.button("Активные наборы");
+        window.draw(Vec::new());
+        window.draw(Vec::new());
+        window.button("Набор Ультрафиолет");
+        window.commit();
+        let view = &window.editor.view;
+        assert_eq!(view.state.document.tokens.themes, presets);
+        assert_eq!(
+            view.scenes[0].get("buy").expect("button").layer.fill,
+            "#DEFA70"
+        );
+    }
+
     #[test]
     fn token_dialog_keeps_the_draft_after_a_failed_write_and_reuses_unrelated_remote_edits() {
         let mut window = token_window();
@@ -17471,7 +29263,7 @@ mod tests {
             "board"
         );
         assert!(copied(&mut window, "Скопировать CSS").contains("background: #B4A2FF;"));
-        let target = pos2(778., 526.);
+        let target = pos2(937., 526.);
         let labels = measurements(&mut window, target, true);
         assert!(labels.iter().any(|label| label == "80 px"), "{labels:?}");
         window.click(target.x, target.y);
@@ -17604,6 +29396,55 @@ mod tests {
                     .try_iter()
                     .any(|command| matches!(command, Command::Write(_)))
             );
+        }
+
+        #[test]
+        fn unequal_sides_produce_four_css_lengths_and_preserve_the_dotted_style() {
+            let mut w = inspect(
+                json!({"stroke":{"width":0,"sides":{"right":3,"bottom":8,"left":1.5},
+            "color":"#77AA33","pattern":{"type":"dotted"}}}),
+            );
+            let css = copied(&mut w, "Скопировать CSS");
+            assert!(css.contains("border-width: 0px 3px 8px 1.5px;"), "{css}");
+            assert!(
+                css.contains("border-style: dotted;") && css.contains("border-color: #77AA33;"),
+                "{css}"
+            );
+        }
+
+        #[test]
+        fn glyph_strokes_are_copied_as_text_outlines_without_a_box_border() {
+            let mut w = Window::new();
+            w.editor.go_to("posters");
+            let fields = serde_json::from_value(json!({
+                "stroke":{"glyphs":true,"width":2,"alignment":"outer","color":"#0077DD"}
+            }))
+            .expect("glyph stroke");
+            w.remote(&[Operation::set("headline".into(), fields)]);
+            w.editor.canvas.select("headline", false);
+            w.draw(vec![]);
+            w.button("ОСМОТР");
+            let css = copied(&mut w, "Скопировать CSS");
+            assert!(css.contains("-webkit-text-stroke: 4px #0077DD;"), "{css}");
+            assert!(css.contains("paint-order: stroke fill;"), "{css}");
+            assert!(!css.contains("border:"), "{css}");
+            assert!(!css.contains("box-sizing:"), "{css}");
+        }
+
+        #[test]
+        fn gradient_strokes_expose_border_image_and_both_colors_in_handoff() {
+            let mut w = inspect(json!({
+                "stroke":{"width":4,"color":"#FF0000","gradient":{
+                    "type":"linear","start":[0,0.5],"end":[1,0.5],
+                    "stops":[{"offset":0,"color":"#FF0000"},{"offset":1,"color":"#0088DD"}]
+                }}
+            }));
+            let css = copied(&mut w, "Скопировать CSS");
+            assert!(
+                css.contains("border-image: linear-gradient(90deg, #FF0000 0%, #0088DD 100%) 1;"),
+                "{css}"
+            );
+            assert_eq!(copied(&mut w, "Скопировать цвет #0088DD"), "#0088DD");
         }
 
         #[test]
@@ -17757,6 +29598,66 @@ mod tests {
         }
 
         #[test]
+        fn changing_one_side_retains_the_bound_top_and_the_other_three_widths() {
+            let (mut w, id) = themed_linked_window(false);
+            w.button("По сторонам");
+            w.commit();
+            change(&mut w, "Справа", "0");
+            change(&mut w, "Слева", "12,5");
+            w.remote(&[Operation::SetTheme {
+                name: "Коралл".into(),
+            }]);
+            let layer = &w.editor.view.scenes[w.editor.page]
+                .get(&id)
+                .expect("layer")
+                .layer;
+            assert_eq!(layer.stroke.widths(), [9., 0., 7., 12.5]);
+            assert_eq!(layer.additional_strokes[0].widths(), [3.; 4]);
+            w.button("По сторонам");
+            w.commit();
+            let layer = &w.editor.view.scenes[w.editor.page]
+                .get(&id)
+                .expect("layer")
+                .layer;
+            assert_eq!(layer.stroke.widths(), [9.; 4]);
+        }
+
+        #[test]
+        fn gradient_strokes_detach_only_the_color_token_and_follow_the_theme_width() {
+            use etch_core::{gradient::Gradient, tokens::Slot};
+            for instance in [false, true] {
+                let (mut w, id) = themed_linked_window(instance);
+                w.button("Градиент обводки");
+                for _ in 0..15 {
+                    w.draw(vec![]);
+                }
+                w.button("Линейный градиент обводки");
+                w.commit();
+                w.remote(&[Operation::SetTheme {
+                    name: "Коралл".into(),
+                }]);
+                let layer = &w.editor.view.scenes[w.editor.page]
+                    .get(&id)
+                    .expect("visible")
+                    .layer;
+                assert!(
+                    !layer.bindings.contains_key(&Slot::StrokeColor),
+                    "instance {instance}, stroke {:?}, fill {:?}",
+                    layer.stroke,
+                    layer.gradient
+                );
+                assert_eq!(layer.bindings[&Slot::StrokeWidth].name(), "Линия");
+                assert_eq!(layer.stroke.width.to_bits(), 9_f32.to_bits());
+                let Gradient::Linear(ramp) = &layer.stroke.gradient else {
+                    panic!("expected a linear outline")
+                };
+                assert_eq!(ramp.stops[0].color, "#B4A2FF");
+                assert_eq!(layer.fill, "#FFB689");
+                assert_eq!(layer.additional_strokes[0].color, "#1177FF");
+            }
+        }
+
+        #[test]
         fn adjusting_fill_alpha_and_lower_outlines_keeps_both_themed_paints_on_mains_and_instances()
         {
             for instance in [false, true] {
@@ -17808,14 +29709,14 @@ mod tests {
                 assert_eq!(layer.additional_fills.len(), 2);
                 assert_eq!(layer.additional_fills[0].color, "#B1B2B5");
                 assert_eq!(layer.additional_fills[1].color, "#DD5555");
-                w.button("Поднять заливку 3");
+                w.move_fill(3, 2);
                 w.commit();
                 assert_eq!(themed_paints(&w, &id), (0.65, 0.45, 0.6, 3.));
-                assert!(!w.controls.contains_key("Опустить заливку 1"));
-                assert!(!w.controls.contains_key("Поднять заливку 2"));
+                assert!(!w.controls.contains_key("Переместить заливку 1"));
+                assert!(w.controls.contains_key("Переместить заливку 2"));
                 w.button("Отвязать · Заливка");
                 w.commit();
-                w.button("Поднять заливку 2");
+                w.move_fill(2, 1);
                 w.commit();
                 let layer = &w.editor.view.scenes[w.editor.page]
                     .get(&id)
@@ -17994,6 +29895,55 @@ mod tests {
         window
     }
 
+    #[test]
+    fn choosing_stroke_media_and_returning_to_color_leaves_the_original_photo_untouched() {
+        let mut w = image_window();
+        w.size.y = 1430.;
+        w.editor.canvas.select("a", false);
+        w.draw(vec![]);
+        w.button("Добавить обводку");
+        w.commit();
+        w.button("Изображение обводки");
+        for _ in 0..15 {
+            w.draw(vec![]);
+        }
+        w.button("Изображение 1");
+        w.commit();
+        assert_ne!(
+            w.controls["Сохранять пропорции"],
+            w.controls["Сохранять пропорции изображения обводки"]
+        );
+        w.button("Сохранять пропорции изображения обводки");
+        w.commit();
+        assert!(
+            !w.editor
+                .view
+                .state
+                .document
+                .layer("a")
+                .expect("shape")
+                .proportions
+                .locked
+        );
+        let style = &w
+            .editor
+            .view
+            .state
+            .document
+            .layer("a")
+            .expect("shape")
+            .stroke;
+        let ink = style.image.as_ref().expect("stroke");
+        assert!(ink.keep_aspect_ratio);
+        assert_eq!(ink.asset, "original");
+        w.button("Вернуть цвет обводки");
+        w.commit();
+        let doc = &w.editor.view.state.document;
+        assert!(doc.layer("a").expect("shape").stroke.solid_color());
+        assert_eq!(doc.images.len(), 1);
+        assert_eq!(image_fit(&w), etch_core::media::Fit::Cover);
+    }
+
     fn image_fit(window: &Window) -> etch_core::media::Fit {
         let etch_core::document::Kind::Image { fit, .. } = window
             .editor
@@ -18092,21 +30042,36 @@ mod tests {
             .texture(&window.ctx)
             .expect("texture");
         let output = inspect_frame(&mut window, vec![]);
-        // Tessellation expands the textured quad by half a pixel for
-        // antialiasing. Check its source coordinates before that expansion.
-        let uv = output
+        // В инспекторе и на холсте одна текстура. Проверяем кадр на месте слоя до сглаживания краёв.
+        let viewport = window.editor.viewport.expect("visible");
+        let photo = window.editor.view.scenes[window.editor.page]
+            .get("photo")
+            .expect("image");
+        let center = window.editor.canvas.screen(viewport, photo.bounds).center();
+        let painted: Vec<_> = output
             .shapes
             .iter()
-            .find_map(|shape| {
+            .filter_map(|shape| {
                 if let egui::Shape::Rect(rect) = &shape.shape
                     && let Some(brush) = &rect.brush
                     && brush.fill_texture_id == texture
                 {
-                    return Some(brush.uv);
+                    return Some((rect.rect, brush.uv));
                 }
                 None
             })
-            .expect("photo texture");
+            .collect();
+        let uv = painted
+            .iter()
+            .find(|(rect, _)| rect.contains(center))
+            .expect("photo texture on canvas")
+            .1;
+        let preview = painted
+            .iter()
+            .find(|(rect, _)| !viewport.contains(rect.center()))
+            .expect("original in inspector")
+            .1;
+        assert_eq!(preview, Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)));
         assert!(uv.min.distance(pos2(0.4375, 0.125)) < 0.00001);
         assert!(uv.max.distance(pos2(0.9375, 0.875)) < 0.00001);
         window.button("ОСМОТР");

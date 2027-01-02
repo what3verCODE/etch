@@ -159,10 +159,10 @@ impl<'a> Import<'a> {
             }
             radial(map * Ellipse::new((cx, cy), (radius, radius), 0.), stops)?
         };
-        if gradient.valid_for(&layer.kind) {
+        if gradient.valid() {
             Ok(gradient)
         } else {
-            Err("К этому слою нельзя применить градиент SVG".into())
+            Err("Недопустимый градиент SVG".into())
         }
     }
 }

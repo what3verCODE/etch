@@ -132,12 +132,13 @@ impl Packet {
         view: &View,
         page: &Page,
         scene: &Scene,
-        target: Option<&Target>,
+        target: Target,
     ) -> Result<Paste, String> {
         let same = self.document == view.state.document.id;
         let mut operations = Vec::new();
         let images = images::restore(&self.images, &view.state.document, &mut operations)?;
-        let placement = Placement::new(&self, view, page, scene, target);
+        let placement = Placement::new(&self, view, page, scene, &target)?;
+        let slot = placement.as_ref().and_then(|next| next.index);
         for root in &mut self.roots {
             if let Some(next) = &placement {
                 next.place(root, page);
@@ -165,13 +166,17 @@ impl Packet {
         };
         let mut ids = Vec::new();
         links.rewrite_all(self.roots.iter_mut().map(|root| &mut root.layer));
-        for root in self.roots {
+        for (offset, root) in self.roots.into_iter().enumerate() {
             ids.push(root.layer.id.clone());
             operations.push(Operation::Insert {
                 parent: root.parent,
-                index: None,
+                index: slot.map(|index| index + offset),
                 layer: root.layer,
             });
+        }
+        // Удаляем только выбранную в этом окне цель в той же операции, что и вставку.
+        if let Target::Replace(id) = target {
+            operations.push(Operation::Delete { id });
         }
         Ok(Paste {
             ids,
@@ -196,70 +201,96 @@ fn check_layer<'a>(layer: &'a Layer, seen: &mut HashSet<&'a str>, depth: u8) -> 
     Ok(())
 }
 
-pub(super) struct Target {
-    pub selected: Option<String>,
-    pub point: (f32, f32),
+pub(super) enum Target {
+    At {
+        selected: Option<String>,
+        point: (f32, f32),
+    },
+    Replace(String),
 }
 
 struct Placement<'a> {
     board: Option<&'a Item>,
     offset: (f32, f32),
+    index: Option<usize>,
 }
 
 impl<'a> Placement<'a> {
+    /// При замене центр всей вставляемой группы совмещается с центром выбранного слоя.
     fn new(
         packet: &Packet,
         view: &View,
         page: &Page,
         scene: &'a Scene,
-        target: Option<&Target>,
-    ) -> Option<Self> {
-        let target = target?;
-        let same = packet.document == view.state.document.id && packet.page == page.id;
-        let selected = target
-            .selected
-            .as_deref()
-            .and_then(|id| scene.get(id))
-            .filter(|item| {
-                !same
-                    || !packet
-                        .roots
-                        .iter()
-                        .any(|root| root.layer.id == item.layer.id)
-            });
-        if selected.is_none()
-            && same
-            && packet.roots.iter().all(|root| {
-                root.parent == page.id
-                    || scene.get(&root.parent).is_some_and(|item| {
-                        !item.locked
-                            && matches!(item.layer.kind, Kind::Board { .. } | Kind::Group { .. })
-                    })
-            })
-        {
-            return None;
-        }
-        let board = selected.or_else(|| {
-            let screens = packet.roots.iter().any(|root| {
-                root.parent == packet.page && matches!(root.layer.kind, Kind::Board { .. })
-            });
-            if screens {
-                None
-            } else {
-                crate::canvas::containing_board(scene, target.point)
+        target: &Target,
+    ) -> Result<Option<Self>, String> {
+        let (board, (x, y), index) = match target {
+            Target::Replace(id) => {
+                let item = scene
+                    .get(id)
+                    .filter(|item| !item.locked)
+                    .ok_or("Выбранный слой нельзя заменить")?;
+                let parent = item.parent.map(|i| &scene.items[i]);
+                let siblings = parent.map_or(page.layers.as_slice(), |p| p.layer.children());
+                let index = siblings
+                    .iter()
+                    .position(|layer| &layer.id == id)
+                    .ok_or("Выбранный слой не найден в родительской группе")?;
+                (parent, item.bounds.center(), Some(index))
             }
-        });
-        let (x, y) = selected.map_or(target.point, |item| item.bounds.center());
+            Target::At { selected, point } => {
+                let same = packet.document == view.state.document.id && packet.page == page.id;
+                let selected = selected
+                    .as_deref()
+                    .and_then(|id| scene.get(id))
+                    .filter(|item| {
+                        !same
+                            || !packet
+                                .roots
+                                .iter()
+                                .any(|root| root.layer.id == item.layer.id)
+                    });
+                if selected.is_none()
+                    && same
+                    && packet.roots.iter().all(|root| {
+                        root.parent == page.id
+                            || scene.get(&root.parent).is_some_and(|item| {
+                                !item.locked
+                                    && matches!(
+                                        item.layer.kind,
+                                        Kind::Board { .. } | Kind::Group { .. }
+                                    )
+                            })
+                    })
+                {
+                    return Ok(None);
+                }
+                let board = selected.or_else(|| {
+                    let screens = packet.roots.iter().any(|root| {
+                        root.parent == packet.page && matches!(root.layer.kind, Kind::Board { .. })
+                    });
+                    if screens {
+                        None
+                    } else {
+                        crate::canvas::containing_board(scene, *point)
+                    }
+                });
+                let center = selected.map_or(*point, |item| item.bounds.center());
+                (board, center, None)
+            }
+        };
         let (cx, cy) = packet
             .roots
             .iter()
             .map(|root| root.transform.extent(root.world))
-            .reduce(Bounds::union)?
+            .reduce(Bounds::union)
+            .ok_or("В буфере обмена нет слоёв")?
             .center();
-        Some(Self {
+        Ok(Some(Self {
             board,
             offset: (x - cx, y - cy),
-        })
+            index,
+        }))
     }
 
     fn place(&self, root: &mut Root, page: &Page) {

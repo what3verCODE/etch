@@ -1,16 +1,14 @@
 pub mod backup;
 pub mod catalog;
+pub mod checkpoint;
+mod compression;
+mod history;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use etch_core::transport::bounded_json;
-use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
+use etch_core::transport::{MAX_JSON, bounded_json, decode_zlib};
 use postgres::{Client, NoTls, config::Host};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{
-    error::Error,
-    io::{Read, Write},
-    path::Path,
-};
+use std::{error::Error, io::Write, path::Path};
 
 use crate::{
     Event, Record, Snapshot, Update,
@@ -19,12 +17,12 @@ use crate::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
-const LIMIT: u64 = etch_core::transport::MAX_JSON as u64;
 const ZLIB: &str = "zlib1:";
+const CHECKPOINT_INTERVAL: u64 = 32;
 
 pub struct Capacity {
     limit: usize,
-    bounds: std::collections::BTreeMap<String, usize>,
+    bounds: std::collections::BTreeMap<String, checkpoint::Progress>,
 }
 
 impl Capacity {
@@ -58,7 +56,7 @@ impl Capacity {
             && let Some(total) = self
                 .bounds
                 .get(&state.document.id)
-                .map(|previous| previous + 2 * record_bytes)
+                .map(|previous| previous.bytes + 2 * record_bytes)
             && total <= available
         {
             return Ok((total, None));
@@ -86,19 +84,21 @@ fn pack(json: Vec<u8>) -> Result<String> {
     if json.len() < 65536 {
         return Ok(String::from_utf8(json)?);
     }
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-    encoder.write_all(&json)?;
-    let bytes = encoder.finish()?;
-    // Avoid allocating a base64 string larger than the original checkpoint.
-    let length = ZLIB.len() + bytes.len().div_ceil(3) * 4;
+    let parts = compression::compress(&json)?;
+    // Отказываемся от сжатия, если результат с префиксом и base64 не стал меньше.
+    let size = parts.iter().map(Vec::len).sum::<usize>();
+    let length = ZLIB.len() + size.div_ceil(3) * 4;
     if length >= json.len() {
         return Ok(String::from_utf8(json)?);
     }
     drop(json);
     let mut data = String::with_capacity(length);
     data.push_str(ZLIB);
-    STANDARD.encode_string(bytes, &mut data);
-    Ok(data)
+    let mut output = base64::write::EncoderStringWriter::from_consumer(data, &STANDARD);
+    for part in parts {
+        output.write_all(&part)?;
+    }
+    Ok(output.into_inner())
 }
 
 struct Bytes(usize);
@@ -119,13 +119,7 @@ fn decode<T: DeserializeOwned>(data: &str) -> Result<T> {
         return Ok(serde_json::from_str(data)?);
     };
     let bytes = STANDARD.decode(payload)?;
-    let mut json = Vec::new();
-    ZlibDecoder::new(bytes.as_slice())
-        .take(LIMIT + 1)
-        .read_to_end(&mut json)?;
-    if json.len() as u64 > LIMIT {
-        return Err("invalid compressed record length".into());
-    }
+    let json = decode_zlib(&bytes, MAX_JSON)?;
     Ok(serde_json::from_slice(&json)?)
 }
 
@@ -142,8 +136,8 @@ const GET_TEAM: &str = "SELECT registry FROM etch_access WHERE slot=1";
 const SET_TEAM: &str = "INSERT INTO etch_access(slot,registry) VALUES(1,$1) ON CONFLICT(slot) DO UPDATE SET registry=excluded.registry";
 const CHECKPOINT: &str = "SELECT seq,checkpoint FROM etch_events WHERE document=$1 AND seq<=$2 AND checkpoint IS NOT NULL ORDER BY seq DESC LIMIT 1";
 const FIND: &str =
-    "SELECT record FROM etch_events WHERE document=$1 AND author=$2 AND retry_key=$3";
-const GET: &str = "SELECT record FROM etch_events WHERE document=$1 AND seq=$2";
+    "SELECT seq,record FROM etch_events WHERE document=$1 AND author=$2 AND retry_key=$3";
+const GET: &str = "SELECT author,retry_key,record FROM etch_events WHERE document=$1 AND seq=$2";
 const APPEND: &str = "INSERT INTO etch_events(document,seq,author,retry_key,record,checkpoint) VALUES ($1,$2,$3,$4,$5,$6)";
 
 pub enum Store {
@@ -197,40 +191,46 @@ impl Store {
         let checkpoint = u64::try_from(seq)?;
         if state.document.id != id
             || state.sequence != checkpoint
-            || sequence.saturating_sub(checkpoint) >= 32
+            || sequence.saturating_sub(checkpoint) >= CHECKPOINT_INTERVAL
         {
             return Err("inconsistent checkpoint".into());
         }
-        state.document.validate()?;
-        for next in checkpoint + 1..=sequence {
-            let record = self.get(id, next)?;
-            if record.update.receipt.sequence != next {
-                return Err("inconsistent event sequence".into());
-            }
-            state.receive(&record.update)?;
-        }
+        let mut validation = etch_core::document::ValidationCache::default();
+        state.document.validate_change(&mut validation)?;
+        self.read_updates(id, checkpoint, sequence, |update| {
+            state.receive_with_cache(&update, &mut validation)?;
+            Ok(true)
+        })?;
         Ok(state)
     }
 
     pub(super) fn find(&mut self, id: &str, author: &str, key: &str) -> Result<Option<Record>> {
-        let data: Option<String> = match self {
+        let data: Option<(i64, String)> = match self {
             Self::Local(conn) => conn
-                .query_row(FIND, params![id, author, key], |row| row.get(0))
+                .query_row(FIND, params![id, author, key], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
                 .optional()?,
             Self::Postgres(client) => client
                 .query_opt(FIND, &[&id, &author, &key])?
-                .map(|row| row.get(0)),
+                .map(|row| (row.get(0), row.get(1))),
         };
-        data.as_deref().map(decode).transpose()
+        data.map(|(seq, bytes)| history::record(&bytes, id, u64::try_from(seq)?, author, key))
+            .transpose()
     }
 
     pub(super) fn get(&mut self, id: &str, sequence: u64) -> Result<Record> {
         let seq = i64::try_from(sequence)?;
-        let data: String = match self {
-            Self::Local(conn) => conn.query_row(GET, params![id, seq], |row| row.get(0))?,
-            Self::Postgres(client) => client.query_one(GET, &[&id, &seq])?.get(0),
+        let (author, key, data): (String, String, String) = match self {
+            Self::Local(conn) => conn.query_row(GET, params![id, seq], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?,
+            Self::Postgres(client) => {
+                let row = client.query_one(GET, &[&id, &seq])?;
+                (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?)
+            }
         };
-        decode(&data)
+        history::record(&data, id, sequence, &author, &key)
     }
 
     pub(super) fn updates(
@@ -242,21 +242,21 @@ impl Store {
     ) -> Result<Option<Vec<Update>>> {
         let mut events = Vec::new();
         let mut bytes = Bytes(2); // JSON array delimiters
-        for n in after + 1..=until {
-            let update = self.get(id, n)?.update;
+        let complete = self.read_updates(id, after, until, |update| {
             if matches!(update.event, Event::Restored { .. }) {
-                return Ok(None);
+                return Ok(false);
             }
             if !events.is_empty() {
                 bytes.0 += 1;
             }
             serde_json::to_writer(&mut bytes, &update)?;
             if bytes.0 > capacity.payload() {
-                return Ok(None);
+                return Ok(false);
             }
             events.push(update);
-        }
-        Ok(Some(events))
+            Ok(true)
+        })?;
+        Ok(complete.then_some(events))
     }
 
     pub(super) fn registry(&mut self) -> Result<Registry> {
@@ -297,8 +297,12 @@ impl Store {
         }
         let record_bytes = json.len();
         let data = pack(json)?;
-        let required =
-            seq == 1 || seq % 32 == 0 || matches!(record.update.event, Event::Restored { .. });
+        let last = self.previous_checkpoint(state, capacity)?;
+        // До подтверждения записи всегда оставляем не более 31 события для восстановления.
+        let required = seq == 1
+            || state.sequence - last >= CHECKPOINT_INTERVAL
+            || (state.sequence.is_multiple_of(CHECKPOINT_INTERVAL) && !capacity.large(id))
+            || matches!(record.update.event, Event::Restored { .. });
         let (bound, checkpoint) = capacity.snapshot(state, record_bytes, required)?;
         // A crash cannot leave the directory or a guest's access scope behind the document.
         let info = serde_json::to_string(&catalog::Header::from(state))?;
@@ -323,7 +327,14 @@ impl Store {
                 tx.commit()?;
             }
         }
-        capacity.bounds.insert(id.clone(), bound);
+        let position = if required { state.sequence } else { last };
+        capacity.bounds.insert(
+            id.clone(),
+            checkpoint::Progress {
+                bytes: bound,
+                position,
+            },
+        );
         Ok(())
     }
 }
@@ -354,6 +365,100 @@ fn postgres_connection(url: &str) -> Result<Client> {
 mod tests {
     use super::*;
     use etch_core::document::Document;
+
+    /// На PostgreSQL создаёт только временные таблицы текущего тестового соединения.
+    #[test]
+    fn journal_range_fits_the_exact_payload_and_refuses_a_gap_in_the_middle() {
+        let local = Connection::open_in_memory().expect("SQLite");
+        local.execute_batch(SCHEMA).expect("schema");
+        confirm_range(Store::Local(local));
+        if let Some(url) = std::env::var_os("ETCH_TEST_DATABASE_URL") {
+            let mut client =
+                postgres_connection(url.to_str().expect("test URL")).expect("PostgreSQL");
+            client
+                .batch_execute("SET search_path = pg_temp")
+                .expect("temporary schema");
+            client
+                .batch_execute(&SCHEMA.replace("CREATE TABLE IF NOT EXISTS", "CREATE TEMP TABLE"))
+                .expect("temporary tables");
+            confirm_range(Store::Postgres(client));
+        }
+    }
+
+    /// Проверяет выдачу полного пакета, переход на снимок и повторное чтение с того же соединения.
+    fn confirm_range(store: Store) {
+        use crate::{Action, Actor, Load, Server, Write};
+        use etch_core::document::Page;
+
+        let mut server = Server::load(store, Load::Open).expect("server");
+        let mut send = |key: &str, action| {
+            let request = Write {
+                document: "paper".into(),
+                key: key.into(),
+                action,
+            };
+            server.write(Actor::Designer, &request).expect("record");
+        };
+        send(
+            "create",
+            Action::Create {
+                document: Document::new("paper", "Paper", vec![Page::new("page", "Page")]),
+                project: None,
+            },
+        );
+        for key in ["one", "two", "three"] {
+            send(
+                key,
+                Action::SaveVersion {
+                    base: 0,
+                    name: key.into(),
+                },
+            );
+        }
+        let store = &mut server.store;
+        let updates = store
+            .updates("paper", 1, 4, &server.capacity)
+            .expect("read")
+            .expect("range");
+        assert_eq!(updates.len(), 3);
+        let overhead = usize::MAX - Capacity::new(usize::MAX).payload();
+        let bytes = serde_json::to_vec(&updates).expect("array");
+        let limit = overhead + bytes.len();
+        assert!(
+            store
+                .updates("paper", 1, 4, &Capacity::new(limit - 1))
+                .expect("overflow")
+                .is_none()
+        );
+        let exact = store
+            .updates("paper", 1, 4, &Capacity::new(limit))
+            .expect("exact")
+            .expect("all updates");
+        assert_eq!(serde_json::to_vec(&exact).expect("array"), bytes);
+        assert_eq!(store.at("paper", 4).expect("replay").versions.len(), 3);
+
+        let delete = "DELETE FROM etch_events WHERE document='paper' AND seq=3";
+        match store {
+            Store::Local(conn) => conn.execute_batch(delete).expect("remove one event"),
+            Store::Postgres(conn) => conn.batch_execute(delete).expect("remove one event"),
+        }
+        assert!(store.updates("paper", 1, 4, &server.capacity).is_err());
+        assert!(store.at("paper", 4).is_err());
+    }
+
+    #[test]
+    fn damaged_compressed_checkpoints_reject_unfinished_or_concatenated_streams() {
+        let value = "слой".repeat(16_384);
+        let saved = encode(&value).expect("compress");
+        let body = saved.strip_prefix(ZLIB).expect("compressed");
+        let bytes = STANDARD.decode(body).expect("bytes");
+        let mut short = bytes.clone();
+        short.truncate(short.len() - 1);
+        for damaged in [short, bytes.repeat(2)] {
+            let data = format!("{ZLIB}{}", STANDARD.encode(damaged));
+            assert!(decode::<String>(&data).is_err());
+        }
+    }
 
     #[test]
     fn large_checkpoints_reopen_without_changing_old_json_or_ignoring_damage() {

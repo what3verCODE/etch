@@ -1,5 +1,6 @@
 //! Typeface lookup shared by background scene projection and export.
-use fontdb::{Database, Family, Query};
+use fontdb::Database;
+use std::collections::HashSet;
 use std::{
     fs,
     io::ErrorKind,
@@ -50,12 +51,30 @@ pub fn database() -> &'static Arc<Database> {
     FONTS.get_or_init(|| Arc::new(system()))
 }
 
+/// Для недостающего глифа Penpot сначала использует Noto Sans. Остальные варианты есть в стеке окна.
+#[must_use]
+pub fn fallback_family() -> Option<&'static str> {
+    [
+        "Noto Sans",
+        "Segoe UI",
+        "Arial",
+        "Helvetica",
+        "DejaVu Sans",
+        "Liberation Sans",
+    ]
+    .into_iter()
+    .find(|family| available(family))
+}
+
 #[must_use]
 pub fn available(family: &str) -> bool {
-    database()
-        .query(&Query {
-            families: &[Family::Name(family)],
-            ..Query::default()
+    static FAMILIES: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    FAMILIES
+        .get_or_init(|| {
+            database()
+                .faces()
+                .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str()))
+                .collect()
         })
-        .is_some()
+        .contains(family)
 }

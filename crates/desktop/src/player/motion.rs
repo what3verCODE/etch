@@ -117,7 +117,8 @@ impl Editor {
         let Some(mut source) = self.preview_surface(id) else {
             return false;
         };
-        source.layout(viewport, *offset);
+        source.zoom = player.scale.factor(viewport.size(), source.rect.size());
+        source.layout(viewport, offset.y, offset.x);
         let size = source.rect.size().max(destination.rect.size());
         let viewport = viewport.intersect(source.rect.union(destination.rect));
         match animation.effect {

@@ -1,28 +1,25 @@
 mod children;
 mod grid;
+use super::inspector::common;
 use crate::{After, Editor};
 use eframe::egui::{self, Ui};
 use etch_core::{
     component::Attribute,
     document::{Kind, Layer, Page},
     edit::{Operation, Properties},
-    layout::{Align, Arrangement, Direction, Gap, Justify, Layout, Sizing, Track},
+    layout::{Align, Arrangement, Direction, GridDirection, Justify, Layout, Sizing, Track},
     scene::{Item, Scene},
     tokens::Slot,
 };
 
 fn preset(grid: bool) -> Layout {
-    let settings = Arrangement {
-        gap: Gap {
-            column: 8.,
-            row: 8.,
-        },
-        ..Arrangement::default()
-    };
+    let settings = Arrangement::default();
     if grid {
         Layout::Grid {
+            direction: GridDirection::Row,
+            cells: vec![],
             columns: vec![Track::Fraction { value: 1. }; 2],
-            rows: vec![],
+            rows: vec![Track::Fraction { value: 1. }; 2],
             settings,
         }
     } else {
@@ -34,24 +31,35 @@ fn preset(grid: bool) -> Layout {
     }
 }
 
-pub(super) fn choose<T: Copy + PartialEq>(
+/// Один выпадающий список показывает выбранный вариант или разные режимы выделенных слоёв.
+fn choice<T: Copy + PartialEq>(
     ui: &mut Ui,
     name: &str,
-    current: &mut T,
+    current: Option<T>,
     choices: &[(T, &str)],
-) {
+) -> Option<T> {
+    let mut next = current;
     ui.horizontal(|ui| {
         ui.label(name);
         let selected = choices
             .iter()
-            .find(|(value, _)| *value == *current)
-            .map_or("—", |(_, text)| *text);
+            .find(|(value, _)| Some(*value) == current)
+            .map_or_else(
+                || {
+                    if current.is_some() {
+                        "—"
+                    } else {
+                        "Разные"
+                    }
+                },
+                |(_, text)| *text,
+            );
         let response = egui::ComboBox::from_id_salt(name)
             .selected_text(selected)
             .width(ui.available_width())
             .show_ui(ui, |ui| {
                 for (value, label) in choices {
-                    ui.selectable_value(current, *value, *label);
+                    ui.selectable_value(&mut next, Some(*value), *label);
                 }
             })
             .response;
@@ -59,90 +67,112 @@ pub(super) fn choose<T: Copy + PartialEq>(
             egui::WidgetInfo::labeled(egui::Role::ComboBox, response.enabled(), name)
         });
     });
+    next.filter(|&value| Some(value) != current)
 }
 
-fn options(ui: &mut Ui, layout: &mut Layout) {
-    match layout {
-        Layout::Free => return,
-        Layout::Flex {
-            direction, wrap, ..
-        } => {
-            choose(
-                ui,
-                "Направление",
-                direction,
-                &[
-                    (Direction::Row, "Ряд"),
-                    (Direction::RowReverse, "Ряд обратно"),
-                    (Direction::Column, "Столбец"),
-                    (Direction::ColumnReverse, "Столбец обратно"),
-                ],
-            );
-            ui.checkbox(wrap, "Переносить на новую строку");
-        }
-        Layout::Grid { settings, .. } => {
-            optional_alignment(ui, "Элементы по X", &mut settings.justify_items);
-        }
+/// Записывает выбор в черновик одного слоя.
+pub(super) fn choose<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    name: &str,
+    current: &mut T,
+    choices: &[(T, &str)],
+) {
+    if let Some(value) = choice(ui, name, Some(*current), choices) {
+        *current = value;
     }
-    let grid = matches!(layout, Layout::Grid { .. });
-    let distribute = grid || matches!(layout, Layout::Flex { wrap: true, .. });
-    if let Some(settings) = layout.settings_mut() {
+}
+
+/// Промежутки и направление используют одну и ту же ось выделения.
+fn flex_direction(items: &[&Item]) -> Option<Direction> {
+    common(items, |item| match &item.layer.layout {
+        Layout::Flex { direction, .. } => Some(*direction),
+        _ => None,
+    })
+    .flatten()
+}
+
+/// У доски выравнивание элементов доступно в начале, по центру или в конце.
+const ALIGNMENTS: [(Align, &str); 3] = [
+    (Align::Start, "В начале"),
+    (Align::Center, "По центру"),
+    (Align::End, "В конце"),
+];
+
+/// У отдельной ячейки сетки есть также режим растягивания.
+fn self_alignments(cell: bool) -> Vec<(Option<Align>, &'static str)> {
+    let mut choices = vec![(None, "Авто")];
+    choices.extend(ALIGNMENTS.map(|(value, name)| (Some(value), name)));
+    if cell {
+        choices.push((Some(Align::Stretch), "Растянуть"));
+    }
+    choices
+}
+
+/// Сетка растягивает дорожки, а Flex умеет распределять интервалы равномерно, включая края.
+const fn placements(grid: bool) -> [(Justify, &'static str); 6] {
+    [
+        (Justify::Start, "В начале"),
+        (Justify::Center, "По центру"),
+        (Justify::End, "В конце"),
+        (Justify::SpaceBetween, "Между"),
+        (Justify::SpaceAround, "Вокруг"),
+        if grid {
+            (Justify::Stretch, "Растянуть")
+        } else {
+            (Justify::SpaceEvenly, "Равномерно")
+        },
+    ]
+}
+
+/// Адреса и дорожки редактируются у одной сетки за раз.
+fn grid_options(ui: &mut Ui, layout: &mut Layout) {
+    if let Layout::Grid {
+        settings,
+        direction,
+        ..
+    } = layout
+    {
         choose(
             ui,
-            if grid {
-                "Элементы по Y"
-            } else {
-                "Выравнивание"
-            },
-            &mut settings.align,
+            "Порядок сетки",
+            direction,
             &[
-                (Align::Start, "В начале"),
-                (Align::Center, "По центру"),
-                (Align::End, "В конце"),
-                (Align::Stretch, "Растянуть"),
+                (GridDirection::Row, "По строкам"),
+                (GridDirection::Column, "По колонкам"),
             ],
         );
-        let places = [
-            (Justify::Start, "В начале"),
-            (Justify::Center, "По центру"),
-            (Justify::End, "В конце"),
-            (Justify::SpaceBetween, "Между"),
-            (Justify::SpaceAround, "Вокруг"),
-            (Justify::SpaceEvenly, "Равномерно"),
-            (Justify::Stretch, "Растянуть"),
-        ];
         choose(
             ui,
-            if grid {
-                "Колонки"
-            } else {
-                "Размещение"
-            },
-            &mut settings.justify,
-            &places,
+            "Элементы по X",
+            &mut settings.justify_items,
+            &self_alignments(false),
         );
-        if distribute {
-            choose(ui, "Строки", &mut settings.lines, &places);
-        }
+        choose(ui, "Элементы по Y", &mut settings.align, &ALIGNMENTS);
+        let places = placements(true);
+        choose(ui, "Колонки", &mut settings.justify, &places);
+        choose(ui, "Строки", &mut settings.lines, &places);
     }
 }
 
+/// Индивидуальная привязка ячейки может быть снята отдельно от настроек всей сетки.
 fn optional_alignment(ui: &mut Ui, name: &str, current: &mut Option<Align>) {
-    choose(
-        ui,
-        name,
-        current,
-        &[
-            (None, "Авто"),
-            (Some(Align::Start), "В начале"),
-            (Some(Align::Center), "По центру"),
-            (Some(Align::End), "В конце"),
-            (Some(Align::Stretch), "Растянуть"),
-        ],
-    );
+    choose(ui, name, current, &self_alignments(true));
+}
+
+/// Записывает видимые размеры для свободного размещения и сохраняет режимы осей для следующей раскладки.
+fn keep_computed_size(layer: &Layer, sizing: Sizing) -> Properties {
+    let width = (layer.item.width == sizing).then_some(layer.bounds.width);
+    let height = (layer.item.height == sizing).then_some(layer.bounds.height);
+    Properties {
+        width,
+        height,
+        item: (width.is_some() || height.is_some()).then_some(layer.item),
+        ..Properties::default()
+    }
 }
 
 impl Editor {
+    /// На доске с раскладкой обе комбинации снимают её. На свободной доске включается выбранный режим.
     pub(crate) fn toggle_layout(&mut self, scene: &Scene, page: &Page, grid: bool) {
         if !self.actor.can_edit() {
             return;
@@ -150,13 +180,10 @@ impl Editor {
         if let Some(item) = self.selected(scene)
             && matches!(item.layer.kind, Kind::Board { .. })
         {
-            let next = if matches!(
-                (&item.layer.layout, grid),
-                (Layout::Flex { .. }, false) | (Layout::Grid { .. }, true)
-            ) {
-                Layout::Free
-            } else {
+            let next = if item.layer.layout.is_free() {
                 preset(grid)
+            } else {
+                Layout::Free
             };
             self.change_layout(&item.layer, next);
         } else if !self.canvas.selection.is_empty() {
@@ -172,22 +199,28 @@ impl Editor {
             *settings = *previous;
         }
         let remove = layout.is_free();
-        let mut operations = vec![self.layout_edit(layer, layout, None)];
+        let mut operations = if layer.layout.is_free() {
+            crate::actions::layout::infer(
+                &mut layout,
+                layer.children().iter().map(AsRef::as_ref),
+                true,
+            )
+        } else {
+            grid::reflow(layer, &layout)
+        };
+        operations.insert(0, self.layout_edit(layer, layout, None));
         if remove {
             for child in layer
                 .children()
                 .iter()
                 .filter(|l| !l.item.absolute && !l.hidden)
             {
-                let bounds = child.bounds;
                 operations.push(Operation::set(
                     child.id.clone(),
                     Properties {
-                        x: Some(bounds.x),
-                        y: Some(bounds.y),
-                        width: (child.item.width == Sizing::Fill).then_some(bounds.width),
-                        height: (child.item.height == Sizing::Fill).then_some(bounds.height),
-                        ..Properties::default()
+                        x: Some(child.bounds.x),
+                        y: Some(child.bounds.y),
+                        ..keep_computed_size(child, Sizing::Fill)
                     },
                 ));
             }
@@ -197,13 +230,14 @@ impl Editor {
 
     pub(super) fn layout_controls(&mut self, ui: &mut Ui, item: &Item, scene: &Scene) {
         let layer = &item.layer;
-        let parent = item
-            .parent
-            .map(|p| &scene.items[p].layer.layout)
-            .filter(|layout| !layout.is_free());
-        if parent.is_some() || !layer.layout.is_free() {
-            self.sizing_controls(ui, item, parent);
+        if let Some(index) = item.parent
+            && matches!(scene.items[index].layer.layout, Layout::Grid { .. })
+            && !layer.item.absolute
+            && let Some(cell) = layer.item.cell
+        {
+            self.grid_position(ui, item, &scene.items[index], cell);
         }
+        self.sizing_controls(ui, &[item], scene);
         if !matches!(layer.kind, Kind::Board { .. }) {
             return;
         }
@@ -233,77 +267,181 @@ impl Editor {
         }
         if let Layout::Grid { columns, rows, .. } = &layer.layout {
             self.track_controls(ui, item, columns, rows);
+            let mut next = layer.layout.clone();
+            grid_options(ui, &mut next);
+            if layer.layout != next {
+                self.change_layout(layer, next);
+            }
+        } else {
+            self.flex_controls(ui, &[item]);
         }
-        let mut next = layer.layout.clone();
-        options(ui, &mut next);
-        if layer.layout != next {
-            self.change_layout(layer, next);
+        self.spacing_controls(ui, &[item]);
+    }
+
+    /// Общие поля Flex меняют только указанную настройку в каждом выбранном контейнере.
+    fn flex_controls(&mut self, ui: &mut Ui, items: &[&Item]) {
+        let direction = flex_direction(items);
+        let direction = choice(
+            ui,
+            "Направление",
+            direction,
+            &[
+                (Direction::Row, "Ряд"),
+                (Direction::RowReverse, "Ряд обратно"),
+                (Direction::Column, "Столбец"),
+                (Direction::ColumnReverse, "Столбец обратно"),
+            ],
+        );
+        let wrapped = common(items, |item| {
+            matches!(item.layer.layout, Layout::Flex { wrap: true, .. })
+        });
+        let mut wrap = wrapped.unwrap_or(false);
+        let toggle = ui
+            .add(
+                egui::Checkbox::new(&mut wrap, "Переносить на новую строку")
+                    .indeterminate(wrapped.is_none()),
+            )
+            .changed();
+        let align = common(items, |l| l.layer.layout.settings().map(|s| s.align)).flatten();
+        let align = choice(ui, "Выравнивание", align, &ALIGNMENTS);
+        let justify = common(items, |l| l.layer.layout.settings().map(|s| s.justify)).flatten();
+        let justify = choice(ui, "Размещение", justify, &placements(false));
+        let lines = if wrap {
+            let current = common(items, |l| l.layer.layout.settings().map(|s| s.lines)).flatten();
+            let mut options = placements(false).to_vec();
+            options.push((Justify::Stretch, "Растянуть"));
+            choice(ui, "Строки", current, &options)
+        } else {
+            None
+        };
+        if !toggle && direction.is_none() && align.is_none() && justify.is_none() && lines.is_none()
+        {
+            return;
         }
+        let operations: Vec<_> = items
+            .iter()
+            .filter_map(|item| {
+                let layer = &item.layer;
+                let mut next = layer.layout.clone();
+                let Layout::Flex {
+                    direction: axis,
+                    wrap: enabled,
+                    settings,
+                } = &mut next
+                else {
+                    return None;
+                };
+                *axis = direction.unwrap_or(*axis);
+                if toggle {
+                    *enabled = wrap;
+                }
+                settings.align = align.unwrap_or(settings.align);
+                settings.justify = justify.unwrap_or(settings.justify);
+                settings.lines = lines.unwrap_or(settings.lines);
+                (next != layer.layout).then(|| self.layout_edit(layer, next, None))
+            })
+            .collect();
+        self.edit("Изменить раскладку", operations, After::Stay);
+    }
+
+    /// Разные контейнеры сохраняют собственную структуру. Общие поля доступны для набора Flex.
+    pub(super) fn selected_layout_controls(&mut self, ui: &mut Ui, items: &[&Item], scene: &Scene) {
+        if items.is_empty() {
+            return;
+        }
+        self.sizing_controls(ui, items, scene);
+        if items
+            .iter()
+            .all(|l| matches!(l.layer.layout, Layout::Flex { .. }))
+        {
+            ui.separator();
+            ui.label("РАСКЛАДКА");
+            self.flex_controls(ui, items);
+            self.spacing_controls(ui, items);
+        }
+    }
+
+    /// Промежутки и внутренние отступы для одной доски или нескольких Flex.
+    fn spacing_controls(&mut self, ui: &mut Ui, items: &[&Item]) {
+        let single = items
+            .iter()
+            .all(|l| matches!(l.layer.layout, Layout::Flex { wrap: false, .. }));
+        let column = flex_direction(items).is_some_and(|axis| !axis.horizontal());
         ui.label("Промежутки");
         ui.columns(2, |columns| {
-            self.spacing_field(&mut columns[0], item, Slot::ColumnGap, "По X");
-            self.spacing_field(&mut columns[1], item, Slot::RowGap, "По Y");
+            columns[0].add_enabled_ui(!single || !column, |ui| {
+                self.spacing_field(ui, items, Slot::ColumnGap, "По X");
+            });
+            columns[1].add_enabled_ui(!single || column, |ui| {
+                self.spacing_field(ui, items, Slot::RowGap, "По Y");
+            });
         });
         ui.label("Внутренние отступы");
         ui.columns(2, |columns| {
-            self.spacing_field(&mut columns[0], item, Slot::PaddingLeft, "Слева");
-            self.spacing_field(&mut columns[1], item, Slot::PaddingRight, "Справа");
-            self.spacing_field(&mut columns[0], item, Slot::PaddingTop, "Сверху");
-            self.spacing_field(&mut columns[1], item, Slot::PaddingBottom, "Снизу");
+            self.spacing_field(&mut columns[0], items, Slot::PaddingLeft, "Слева");
+            self.spacing_field(&mut columns[1], items, Slot::PaddingRight, "Справа");
+            self.spacing_field(&mut columns[0], items, Slot::PaddingTop, "Сверху");
+            self.spacing_field(&mut columns[1], items, Slot::PaddingBottom, "Снизу");
         });
     }
 
-    fn sizing_controls(&mut self, ui: &mut Ui, selected: &Item, parent: Option<&Layout>) {
-        let layer = &selected.layer;
-        let inside = parent.is_some();
-        let mut item = layer.item;
-        if inside {
-            ui.checkbox(&mut item.absolute, "Абсолютное положение");
+    /// Общие поля доступны только для режимов, поддерживаемых каждым выбранным слоем.
+    fn sizing_controls(&mut self, ui: &mut Ui, items: &[&Item], scene: &Scene) {
+        let inside = items.iter().all(|item| {
+            item.parent
+                .is_some_and(|p| !scene.items[p].layer.layout.is_free())
+        });
+        let hug = items.iter().all(|item| {
+            matches!(item.layer.layout, Layout::Flex { .. })
+                || items.len() == 1 && !item.layer.layout.is_free()
+        });
+        if !inside && !hug {
+            return;
         }
+        let absolute = common(items, |item| item.layer.item.absolute);
+        if inside {
+            let mut pin = absolute.unwrap_or(false);
+            if ui
+                .add(
+                    egui::Checkbox::new(&mut pin, "Абсолютное положение")
+                        .indeterminate(absolute.is_none()),
+                )
+                .changed()
+            {
+                self.change_items(scene, items, |item| {
+                    if item.absolute && !pin {
+                        item.z_index = None;
+                    }
+                    item.absolute = pin;
+                });
+            }
+            self.stacking(ui, items, scene);
+        }
+        let flow = inside && absolute == Some(false);
         let mut choices = vec![(Sizing::Fixed, "Фиксированная")];
-        if inside && !item.absolute {
+        if flow {
             choices.push((Sizing::Fill, "Заполнить"));
         }
-        if !layer.layout.is_free() {
+        if hug {
             choices.push((Sizing::Hug, "По содержимому"));
         }
         if choices.len() > 1 {
-            choose(ui, "Ширина", &mut item.width, &choices);
-            choose(ui, "Высота", &mut item.height, &choices);
-        }
-        if let Some(layout) = parent
-            && !item.absolute
-        {
-            self.item_settings(ui, selected, layout, &mut item);
-        }
-        if item != layer.item {
-            if !item.is_valid() {
-                self.error = Some("Проверь пределы размеров, отступы и координаты ячейки".into());
-                return;
+            let width = common(items, |l| l.layer.item.width);
+            let height = common(items, |l| l.layer.item.height);
+            if let Some(mode) = choice(ui, "Ширина", width, &choices) {
+                self.change_items(scene, items, |item| item.width = mode);
             }
-            let bounds = layer.bounds;
-            let pin = item.absolute && !layer.item.absolute;
-            if pin {
-                item.width = Sizing::Fixed;
-                item.height = Sizing::Fixed;
+            if let Some(mode) = choice(ui, "Высота", height, &choices) {
+                self.change_items(scene, items, |item| item.height = mode);
             }
-            let width = item.width == Sizing::Fixed && layer.item.width != Sizing::Fixed;
-            let height = item.height == Sizing::Fixed && layer.item.height != Sizing::Fixed;
-            self.set(
-                &layer.id,
-                Properties {
-                    item: Some(item),
-                    x: pin.then_some(bounds.x),
-                    y: pin.then_some(bounds.y),
-                    width: width.then_some(bounds.width),
-                    height: height.then_some(bounds.height),
-                    ..Properties::default()
-                },
-            );
+        }
+        if inside {
+            self.item_settings(ui, items, scene, flow);
         }
     }
 
-    fn layout_input(
+    /// Значение одного слоя сохраняет прежнюю проверку черновика и привязки.
+    pub(super) fn layout_input(
         &mut self,
         ui: &mut Ui,
         item: &Item,
@@ -323,53 +461,73 @@ impl Editor {
         }
     }
 
-    fn spacing_field(&mut self, ui: &mut Ui, item: &Item, slot: Slot, key: &str) {
-        let layer = &item.layer;
-        let Some(mut settings) = layer.layout.settings().copied() else {
-            return;
-        };
-        let Some(field) = slot.spacing(&mut settings) else {
-            return;
-        };
+    /// Меняем только одно поле или промежуток, остальные стороны у каждого слоя остаются своими.
+    fn spacing_field(&mut self, ui: &mut Ui, items: &[&Item], slot: Slot, key: &str) {
         let changed = ui
             .horizontal(|ui| {
                 ui.colored_label(self.colors.dim, key);
-                self.layout_input(ui, item, key, &field.to_string(), Some(slot))
+                self.selected_layout_input(ui, items, key, Some(slot), |layer| {
+                    let mut settings = *layer.layout.settings()?;
+                    slot.spacing(&mut settings).copied()
+                })
             })
             .inner;
-        if let Some(text) = changed {
-            let Some(value) = pixels(&text) else {
-                self.error = Some("Укажи отступ от 0 до 100 000 пикселей".into());
-                return;
-            };
-            if value.to_bits() == field.to_bits() {
-                return;
-            }
-            *field = value;
-            let mut next = layer.layout.clone();
-            if let Some(target) = next.settings_mut() {
-                *target = settings;
-                let operation = self.layout_edit(layer, next, Some(slot));
-                self.edit("Изменить отступ", vec![operation], After::Stay);
-            }
-        }
+        let Some(text) = changed else {
+            return;
+        };
+        let Some(value) = pixels(&text) else {
+            self.error = Some("Укажи отступ от 0 до 100 000 пикселей".into());
+            return;
+        };
+        let operations: Vec<_> = items
+            .iter()
+            .filter_map(|item| {
+                let layer = &item.layer;
+                let mut next = layer.layout.clone();
+                let field = slot.spacing(next.settings_mut()?)?;
+                if value.to_bits() == field.to_bits() {
+                    return None;
+                }
+                *field = value;
+                Some(self.layout_edit(layer, next, Some(slot)))
+            })
+            .collect();
+        self.edit("Изменить отступ", operations, After::Stay);
     }
 
-    // Scene layout includes the active theme's resolved numbers. Editing a
-    // different field must preserve the stored fallback and its token link.
-    fn layout_edit(&self, layer: &Layer, mut next: Layout, edited: Option<Slot>) -> Operation {
-        let mut fields = Properties::default();
-        let spacing = |slot: &Slot| Attribute::for_slot(*slot) == Attribute::Layout;
+    /// Отдельное поле инспектора использует то же сохранение токенов, что и жест на холсте.
+    fn layout_edit(&self, layer: &Layer, next: Layout, edited: Option<Slot>) -> Operation {
+        self.spacing_edit(layer, next, edited.as_slice())
+    }
+
+    /// Для нетронутых привязок возвращает исходные числа до подстановки активной темы.
+    pub(crate) fn spacing_edit(
+        &self,
+        layer: &Layer,
+        mut next: Layout,
+        edited: &[Slot],
+    ) -> Operation {
+        let mut fields = if next.is_free() {
+            keep_computed_size(layer, Sizing::Hug)
+        } else {
+            Properties::default()
+        };
+        let spacing = |slot: &Slot| {
+            matches!(
+                Attribute::for_slot(*slot),
+                Attribute::LayoutPadding | Attribute::LayoutGap
+            )
+        };
         if (layer.bindings.keys().any(spacing) || layer.component.source().is_some())
             && let Some(raw) = self.view.state.document.layer(&layer.id)
         {
-            let inherited = self.view.components.origin(raw, Attribute::Layout);
+            let inherited = self.view.components.layout(raw);
             let mut bindings = raw.bindings.clone();
             bindings.retain(|slot, _| !spacing(slot));
-            let mut stored = inherited.layout.settings().copied();
+            let mut stored = inherited.settings().copied();
             if let Some(settings) = next.settings_mut() {
                 for (&slot, binding) in &layer.bindings {
-                    if Some(slot) != edited
+                    if !edited.contains(&slot)
                         && let Some(field) = slot.spacing(settings)
                     {
                         if let Some(value) = stored.as_mut().and_then(|s| slot.spacing(s)) {

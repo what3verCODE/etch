@@ -1,4 +1,6 @@
 mod index;
+mod swap;
+pub(super) use swap::SwapPicker;
 
 use crate::{
     After, Editor,
@@ -6,7 +8,7 @@ use crate::{
 };
 use eframe::egui::{self, Key, Ui, vec2};
 use etch_core::{
-    document::Kind,
+    document::{Kind, NamedColor, new_id},
     edit::{Operation, Properties},
     scene::Scene,
 };
@@ -45,14 +47,17 @@ impl Group {
 enum Row {
     Heading(Group, usize),
     Asset(Group, usize),
+    Folder(usize),
 }
 
 #[derive(Default)]
 pub struct Assets {
     pub drag: Option<crate::viewport::ComponentDrag>,
     query: String,
+    color_edit: Option<(String, NamedColor, u64)>,
     category: Option<Group>,
     collapsed: BTreeSet<Group>,
+    closed_paths: BTreeSet<String>,
     focus: bool,
     index: Index,
     rows: Vec<Row>,
@@ -132,12 +137,22 @@ impl Assets {
             if !self.filtered() && self.collapsed.contains(&group) {
                 continue;
             }
-            self.rows.extend(
-                (0..total)
-                    .filter(|&i| self.index.matches(group, i, &query))
-                    .map(|i| Row::Asset(group, i)),
-            );
-            let count = self.rows.len() - start - 1;
+            let mut last = "";
+            let mut count = 0;
+            for i in (0..total).filter(|&i| self.index.matches(group, i, &query)) {
+                count += 1;
+                if group == Group::Components && query.is_empty() {
+                    let path = self.index.entries(group)[i].folder.as_str();
+                    if !path.is_empty() && path != last {
+                        self.rows.push(Row::Folder(i));
+                    }
+                    last = path;
+                    if self.closed_paths.contains(path) {
+                        continue;
+                    }
+                }
+                self.rows.push(Row::Asset(group, i));
+            }
             if count == 0 && !query.is_empty() {
                 self.rows.pop();
             } else {
@@ -179,6 +194,125 @@ impl Assets {
         clicked
     }
 
+    fn color_fields(&mut self, ui: &mut Ui, editor: &mut Editor, editable: bool) {
+        if let Some((id, paint, base)) = &mut self.color_edit {
+            ui.text_edit_singleline(&mut paint.name);
+            ui.text_edit_singleline(&mut paint.color);
+            ui.add(egui::Slider::new(&mut paint.opacity, 0.0..=1.0).text("Непрозрачность"));
+            if ui
+                .add_enabled(editable, egui::Button::new("Сохранить"))
+                .clicked()
+            {
+                editor.edit_at(
+                    *base,
+                    "Сохранить цвет",
+                    vec![Operation::SetColor {
+                        id: id.clone(),
+                        color: Some(paint.clone()),
+                    }],
+                    After::Stay,
+                );
+                self.color_edit = None;
+            } else if ui.button("Отмена").clicked() {
+                self.color_edit = None;
+            }
+        }
+    }
+
+    fn named_colors(&mut self, ui: &mut Ui, editor: &mut Editor, scene: &Scene) {
+        let view = Arc::clone(&editor.view);
+        let doc = &view.state.document;
+        let editable = editor.actor.can_edit()
+            && editor.pending.is_none()
+            && doc.pages[editor.page].library.is_none();
+        let selection = editor.canvas.root_items(scene).next();
+        self.color_fields(ui, editor, editable);
+        if doc.colors.is_empty() {
+            return;
+        }
+        let query = self.query.to_lowercase();
+        egui::ScrollArea::vertical()
+            .id_salt("named-colors")
+            .max_height(150.)
+            .show(ui, |ui| {
+                for (id, paint) in doc
+                    .colors
+                    .iter()
+                    .filter(|(_, p)| p.name.to_lowercase().contains(&query))
+                {
+                    ui.push_id(id, |ui| {
+                        let library = doc.pages.iter().find(|page| {
+                            page.library
+                                .as_ref()
+                                .is_some_and(|link| link.contains_color(id))
+                        });
+                        let label = library.map_or_else(
+                            || paint.name.clone(),
+                            |p| format!("{} / {}", p.name, paint.name),
+                        );
+                        let response = ui
+                            .horizontal(|ui| {
+                                ui.colored_label(style::color(&paint.color), "■");
+                                ui.selectable_label(
+                                    selection.is_some_and(|item| item.layer.fill_color_ref == *id),
+                                    &label,
+                                )
+                            })
+                            .inner;
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                response.enabled(),
+                                format!("Образец {label}"),
+                            )
+                        });
+                        if response.clicked() && editable && selection.is_some() {
+                            let ops = editor
+                                .canvas
+                                .roots(scene)
+                                .into_iter()
+                                .map(|layer| {
+                                    Operation::set(
+                                        layer,
+                                        Properties {
+                                            fill_color_ref: Some(id.clone()),
+                                            ..Properties::default()
+                                        },
+                                    )
+                                })
+                                .collect();
+                            editor.edit("Применить цвет", ops, After::Stay);
+                        }
+                        response.context_menu(|ui| {
+                            if ui
+                                .add_enabled(
+                                    editable && library.is_none(),
+                                    egui::Button::new("Изменить"),
+                                )
+                                .clicked()
+                            {
+                                self.color_edit =
+                                    Some((id.clone(), paint.clone(), view.state.revision));
+                                ui.close();
+                            }
+                        });
+                    });
+                }
+            });
+    }
+
+    fn folder_button(&self, ui: &mut Ui, i: usize) -> Option<String> {
+        let path = &self.index.entries(Group::Components)[i].folder;
+        let arrow = if self.closed_paths.contains(path) {
+            "▸"
+        } else {
+            "▾"
+        };
+        ui.button(format!("{arrow} {path}"))
+            .clicked()
+            .then(|| path.clone())
+    }
+
     fn show(&mut self, ui: &mut Ui, editor: &mut Editor) {
         let view = Arc::clone(&editor.view);
         let document = &view.state.document;
@@ -197,7 +331,10 @@ impl Assets {
                 return;
             }
         }
-        if self.rows.is_empty() {
+        if colors {
+            self.named_colors(ui, editor, scene);
+        }
+        if self.rows.is_empty() && (!colors || document.colors.is_empty()) {
             ui.weak("Ресурсы не найдены");
             return;
         }
@@ -215,6 +352,7 @@ impl Assets {
             list = list.vertical_scroll_offset(0.);
         }
         let mut toggle = None;
+        let mut folder = None;
         list.show_rows(ui, HEIGHT, self.rows.len(), |ui, range| {
             for entry in &self.rows[range] {
                 let area = row(ui, HEIGHT);
@@ -224,7 +362,19 @@ impl Assets {
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 );
                 match *entry {
+                    Row::Folder(i) => {
+                        if let Some(path) = self.folder_button(&mut ui, i) {
+                            folder = Some(path);
+                        }
+                    }
                     Row::Heading(group, count) => {
+                        if group == Group::Colors
+                            && enabled
+                            && let Some(item) = editor.canvas.root_items(scene).next()
+                            && let Some(edit) = new_color(&mut ui, &item.layer, view.state.revision)
+                        {
+                            self.color_edit = Some(edit);
+                        }
                         if self.heading(&mut ui, group, count, editor, scene) {
                             toggle = Some(group);
                         }
@@ -256,6 +406,16 @@ impl Assets {
                 }
             }
         });
+        self.toggle(folder, toggle);
+    }
+
+    fn toggle(&mut self, folder: Option<String>, toggle: Option<Group>) {
+        if let Some(path) = folder {
+            if !self.closed_paths.remove(&path) {
+                self.closed_paths.insert(path);
+            }
+            self.rebuild();
+        }
         if let Some(group) = toggle {
             if !self.collapsed.remove(&group) {
                 self.collapsed.insert(group);
@@ -263,6 +423,31 @@ impl Assets {
             self.rebuild();
         }
     }
+}
+
+fn new_color(
+    ui: &mut Ui,
+    layer: &etch_core::document::Layer,
+    revision: u64,
+) -> Option<(String, NamedColor, u64)> {
+    let create = ui.small_button("+");
+    create.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, "Создать цвет из заливки")
+    });
+    create
+        .on_hover_text("Создать цвет из заливки")
+        .clicked()
+        .then(|| {
+            (
+                new_id(),
+                NamedColor {
+                    name: layer.fill.clone(),
+                    color: layer.fill.clone(),
+                    opacity: layer.fill_opacity,
+                },
+                revision,
+            )
+        })
 }
 
 impl Editor {
@@ -281,6 +466,17 @@ impl Editor {
         ui.painter()
             .rect_filled(slot(area, 0., 2., 22., 22.), 5, style::color(fill));
         if response.clicked() {
+            if self.apply_text_asset(
+                ui.ctx(),
+                scene,
+                crate::text_edit::Change::Paint {
+                    color: Some(fill.into()),
+                    gradient: Some(etch_core::gradient::Gradient::None),
+                    opacity: None,
+                },
+            ) {
+                return;
+            }
             let operations = self
                 .canvas
                 .roots(scene)

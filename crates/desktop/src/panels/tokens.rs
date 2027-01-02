@@ -7,10 +7,10 @@ use crate::{After, Editor, style};
 use eframe::egui::{self, Ui, vec2};
 use etch_core::{
     component::Attribute,
-    document::{Kind, Layer},
+    document::{Kind, Layer, Stroke},
     edit::{Operation, Properties},
     scene::Scene,
-    tokens::{Binding, Slot, Value},
+    tokens::{Binding, Bindings, Library, Slot, Sources, Value},
 };
 use std::sync::Arc;
 
@@ -19,6 +19,10 @@ const fn label(slot: Slot) -> &'static str {
         Slot::Fill => "Заливка",
         Slot::StrokeColor => "Цвет обводки",
         Slot::StrokeWidth => "Толщина",
+        Slot::StrokeWidthTop => "Толщина сверху",
+        Slot::StrokeWidthRight => "Толщина справа",
+        Slot::StrokeWidthBottom => "Толщина снизу",
+        Slot::StrokeWidthLeft => "Толщина слева",
         Slot::Width => "Ширина",
         Slot::Height => "Высота",
         Slot::Radius => "Радиус",
@@ -55,6 +59,10 @@ const fn slots(value: &Value) -> &'static [Slot] {
             Slot::RadiusBottomRight,
             Slot::RadiusBottomLeft,
             Slot::StrokeWidth,
+            Slot::StrokeWidthTop,
+            Slot::StrokeWidthRight,
+            Slot::StrokeWidthBottom,
+            Slot::StrokeWidthLeft,
             Slot::Opacity,
             Slot::FontSize,
             Slot::FontWeight,
@@ -82,8 +90,11 @@ pub(super) const fn corner_order(layer: &Layer) -> [usize; 4] {
 }
 
 impl Editor {
+    /// Показывает доступные источники, наборы и темы с учётом прав и ожидаемой записи.
     pub(super) fn theme_picker(&mut self, ui: &mut Ui) {
+        let library = Arc::clone(&self.view.state.document.tokens);
         if self.actor.can_edit()
+            && !library.is_external()
             && ui
                 .add_enabled(
                     self.pending.is_none(),
@@ -95,32 +106,141 @@ impl Editor {
                 &self.view.state.document,
             ))));
         }
-        let library = Arc::clone(&self.view.state.document.tokens);
         if library.is_empty() {
             return;
         }
-        ui.label("ТЕМА ДОКУМЕНТА");
         ui.add_enabled_ui(self.actor.can_edit() && self.pending.is_none(), |ui| {
-            egui::ComboBox::from_id_salt("design-theme")
-                .width(ui.available_width())
-                .selected_text(&library.active)
-                .truncate()
-                .show_ui(ui, |ui| {
-                    for theme in &library.themes {
-                        let current = library.active == theme.name;
-                        if ui.selectable_label(current, &theme.name).clicked() && !current {
-                            self.edit(
-                                "Сменить тему",
-                                vec![Operation::SetTheme {
-                                    name: theme.name.clone(),
-                                }],
-                                After::Stay,
-                            );
-                        }
-                    }
-                });
+            if let Some(sources) = &library.sources {
+                self.token_source_picker(ui, sources);
+            }
+            ui.horizontal(|ui| {
+                if !library.sets.is_empty() {
+                    self.set_picker(ui, &library);
+                }
+                if !library.themes.is_empty() {
+                    self.named_themes(ui, &library);
+                }
+            });
         });
         ui.separator();
+    }
+
+    /// Выбор заменяет соседний вариант в той же группе. Повторный щелчок отключает группу.
+    fn named_themes(&mut self, ui: &mut Ui, library: &Library) {
+        let active = library.active_themes();
+        let title = if active.is_empty() {
+            String::from("Вручную")
+        } else {
+            active.join(" · ")
+        };
+        let button = egui::ComboBox::from_id_salt("design-theme")
+            .width(ui.available_width())
+            .selected_text(format!("Тема · {title}"))
+            .truncate()
+            .show_ui(ui, |ui| {
+                for theme in &library.themes {
+                    let current = library.is_active(&theme.name);
+                    if !ui.selectable_label(current, &theme.name).clicked() {
+                        continue;
+                    }
+                    let operation = if current {
+                        Operation::SetActiveThemes {
+                            themes: active
+                                .iter()
+                                .copied()
+                                .filter(|name| *name != theme.name)
+                                .map(str::to_owned)
+                                .collect(),
+                        }
+                    } else {
+                        Operation::SetTheme {
+                            name: theme.name.clone(),
+                        }
+                    };
+                    self.edit("Сменить тему", vec![operation], After::Stay);
+                }
+            })
+            .response;
+        button.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::ComboBox, button.enabled(), "Активные темы")
+        });
+        button.on_hover_text(title);
+    }
+
+    /// Выбирает локальный или подключённый справочник без правки его источника.
+    fn token_source_picker(&mut self, ui: &mut Ui, sources: &Sources) {
+        const OWN: &str = "Локальные токены";
+        let current = sources.current();
+        let name = sources
+            .providers
+            .get(current)
+            .map_or(OWN, |provider| &provider.name);
+        let button = egui::ComboBox::from_id_salt("token-source")
+            .width(ui.available_width())
+            .selected_text(format!("Источник · {name}"))
+            .truncate()
+            .show_ui(ui, |ui| {
+                let mut option = |id: &str, title: &str| {
+                    let selected = current == id;
+                    if ui
+                        .add(egui::Button::selectable(selected, title).truncate())
+                        .on_hover_text(title)
+                        .clicked()
+                        && !selected
+                    {
+                        self.edit(
+                            "Сменить источник токенов",
+                            vec![Operation::SetTokenSource { source: id.into() }],
+                            After::Stay,
+                        );
+                    }
+                };
+                option(&sources.local, OWN);
+                for (id, provider) in &sources.providers {
+                    option(id, &format!("{} · {id}", provider.name));
+                }
+            })
+            .response;
+        button.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::ComboBox, button.enabled(), "Источник токенов")
+        });
+    }
+
+    /// Предлагает ручной выбор наборов отдельно от именованных тем.
+    fn set_picker(&mut self, ui: &mut Ui, library: &Library) {
+        let button = ui
+            .menu_button("Наборы", |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(180.)
+                    .id_salt("active-token-sets")
+                    .show(ui, |ui| {
+                        let active_sets = library.active_sets();
+                        for set in &library.sets {
+                            let mut enabled = active_sets.contains(&set.name);
+                            if ui
+                                .checkbox(&mut enabled, format!("Набор {}", set.name))
+                                .changed()
+                            {
+                                let mut sets = active_sets.clone();
+                                if enabled {
+                                    sets.push(set.name.clone());
+                                } else {
+                                    sets.retain(|name| name != &set.name);
+                                }
+                                self.edit(
+                                    "Сменить активные наборы",
+                                    vec![Operation::SetActiveSets { sets }],
+                                    After::Stay,
+                                );
+                                ui.close();
+                            }
+                        }
+                    });
+            })
+            .response;
+        button.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, button.enabled(), "Активные наборы")
+        });
     }
 
     pub(super) fn token_asset(&mut self, ui: &mut Ui, scene: &Scene, name: &str, enabled: bool) {
@@ -172,7 +292,14 @@ impl Editor {
                 label(choices[0])
             ))
             .context_menu(|ui| {
+                let sides = self
+                    .canvas
+                    .root_items(scene)
+                    .all(|item| item.layer.supports_stroke_sides());
                 for slot in choices {
+                    if !sides && slot.stroke_side_index().is_some() {
+                        continue;
+                    }
                     if ui.button(label(*slot)).clicked() {
                         self.apply_token(scene, name, *slot);
                         ui.close();
@@ -194,7 +321,23 @@ impl Editor {
                     continue;
                 }
                 let mut bindings = item.layer.bindings.clone();
-                bindings.insert(slot, Binding::Token(name.into()));
+                if slot == Slot::StrokeWidth && item.layer.supports_stroke_sides() {
+                    bindings.remove(&Slot::StrokeWidth);
+                    for side in Slot::STROKE_SIDES {
+                        bindings.insert(side, Binding::Token(name.into()));
+                    }
+                } else {
+                    if slot.stroke_side_index().is_some()
+                        && let Some(common) = bindings.remove(&Slot::StrokeWidth)
+                    {
+                        for side in Slot::STROKE_SIDES {
+                            if item.layer.stroke.sides.is_none() || side == Slot::StrokeWidthTop {
+                                bindings.entry(side).or_insert_with(|| common.clone());
+                            }
+                        }
+                    }
+                    bindings.insert(slot, Binding::Token(name.into()));
+                }
                 let fields = Properties {
                     bindings: Some(bindings),
                     fill_opacity: (slot == Slot::Fill && item.layer.fill_opacity == 0.)
@@ -232,11 +375,25 @@ impl Editor {
                     let fields = if Attribute::for_slot(slot) == Attribute::Radius {
                         self.radius_edit(layer, slot.corner_index(), Radius::Detach)
                     } else {
-                        detach(layer, slot)
+                        let raw = self.view.state.document.layer(&layer.id).unwrap_or(layer);
+                        let origin = self.view.components.origin(raw, Attribute::for_slot(slot));
+                        detach(layer, slot, origin)
                     };
                     self.set(&layer.id, fields);
                 }
-                let name = format!("{} · {}", label(displayed), binding.name());
+                let name = if let Binding::Unavailable { token, library } = binding {
+                    let source = self
+                        .view
+                        .state
+                        .document
+                        .external_libraries
+                        .get(library)
+                        .and_then(|pending| pending.name.as_deref())
+                        .unwrap_or(library);
+                    format!("{} · {token} · нет библиотеки «{source}»", label(displayed))
+                } else {
+                    format!("{} · {}", label(displayed), binding.name())
+                };
                 ui.add(egui::Label::new(&name).truncate())
                     .on_hover_text(name);
             });
@@ -321,16 +478,44 @@ impl Editor {
     }
 }
 
-fn detach(layer: &Layer, slot: Slot) -> Properties {
+/// Не подменяет локальные значения сохранённых привязок проекцией текущей темы.
+pub(super) fn restore_stroke_values(next: &mut Stroke, origin: &Stroke, bindings: &Bindings) {
+    if bindings.contains_key(&Slot::StrokeColor) {
+        next.color.clone_from(&origin.color);
+        next.gradient.clone_from(&origin.gradient);
+        next.image.clone_from(&origin.image);
+    }
+    if bindings.contains_key(&Slot::StrokeWidth) {
+        next.width = origin.width;
+    }
+    if next.sides.is_some() {
+        let mut widths = next.widths();
+        for (index, slot) in Slot::STROKE_SIDES.into_iter().enumerate() {
+            if bindings.contains_key(&slot) {
+                widths[index] = origin.widths()[index];
+            }
+        }
+        next.set_widths(widths);
+    }
+}
+
+/// Отвязывает выбранное свойство с его текущим отображаемым значением.
+fn detach(layer: &Layer, slot: Slot, origin: &Layer) -> Properties {
     let mut bindings = layer.bindings.clone();
     bindings.remove(&slot);
-    let mut fields = Properties {
-        bindings: Some(bindings),
-        ..Properties::default()
-    };
+    let mut fields = Properties::default();
     match slot {
         Slot::Fill => fields.fill = Some(layer.fill.clone()),
-        Slot::StrokeColor | Slot::StrokeWidth => fields.stroke = Some(layer.stroke.clone()),
+        Slot::StrokeColor
+        | Slot::StrokeWidth
+        | Slot::StrokeWidthTop
+        | Slot::StrokeWidthRight
+        | Slot::StrokeWidthBottom
+        | Slot::StrokeWidthLeft => {
+            let mut next = layer.stroke.clone();
+            restore_stroke_values(&mut next, &origin.stroke, &bindings);
+            fields.stroke = Some(next);
+        }
         Slot::Width => fields.width = Some(layer.bounds.width),
         Slot::Height => fields.height = Some(layer.bounds.height),
         Slot::Opacity => fields.opacity = Some(layer.opacity),
@@ -359,5 +544,6 @@ fn detach(layer: &Layer, slot: Slot) -> Properties {
             }
         }
     }
+    fields.bindings = Some(bindings);
     fields
 }

@@ -1,6 +1,6 @@
 //! Recover editable lines from the geometry and actual paint of an Etch SVG.
 //! If an editor moves a line or changes its source, keep the separate shapes.
-use super::{Element, Import, Space, Style, group, href, name, roxmltree};
+use super::{Element, Import, Space, Style, group, href, name, paint::Trace, roxmltree};
 use etch_core::document::{Alignment, Kind, Layer, Stroke};
 use etch_core::vector::Vector;
 use std::sync::Arc;
@@ -56,6 +56,80 @@ fn follows(shape: Element<'_>, line: Element<'_>, align: Alignment) -> Option<bo
     })
 }
 
+/// Восстанавливаем стороны только по неизменённой геометрии, иначе импортируем обычный контур.
+fn band(shape: Element<'_>, line: Element<'_>, alignment: Alignment) -> Option<Trace> {
+    let source = if shape.has_tag_name("rect") {
+        let frame = super::Bounds::new(
+            attr(shape, "x")?,
+            attr(shape, "y")?,
+            attr(shape, "width")?,
+            attr(shape, "height")?,
+        );
+        if !frame.valid() {
+            return None;
+        }
+        let mut layer = Layer::new("source", "Контур", Kind::Rectangle, frame, "#000000");
+        layer.radius = attr(shape, "rx")?;
+        if !(0.0..=1_000_000.).contains(&layer.radius) {
+            return None;
+        }
+        layer
+    } else {
+        super::geometry::corner_source(shape)?
+    };
+    let values = line
+        .attribute("data-etch-sides")?
+        .split_ascii_whitespace()
+        .take(5)
+        .map(str::parse::<f32>)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let [width, right, bottom, left] = values.try_into().ok()?;
+    // Старые SVG хранят сплошную полосу и параметры пунктира в stroke-dasharray.
+    let pattern = line
+        .attribute("data-etch-pattern")
+        .map(serde_json::from_str)
+        .transpose()
+        .ok()?;
+    let stroke = Stroke {
+        pattern: pattern.unwrap_or_default(),
+        width,
+        alignment,
+        sides: Some(etch_core::stroke::Sides {
+            right,
+            bottom,
+            left,
+        }),
+        ..Stroke::default()
+    };
+    if !stroke.valid() || line.attribute("d")? != stroke.band(&source, source.bounds)?.to_svg() {
+        return None;
+    }
+    Some(Trace::Band(stroke.widths(), pattern))
+}
+
+/// Учитываем изменения каскада, из-за которых объединение линий изменило бы результат.
+fn modified(line: Element<'_>, style: &Style<'_>) -> bool {
+    style.get("clip-path") != line.attribute("clip-path")
+        || style.get("mask") != line.attribute("mask")
+        || style.get("stroke-width") != line.attribute("stroke-width")
+        || [
+            "transform",
+            "mix-blend-mode",
+            "paint-order",
+            "opacity",
+            "filter",
+            "display",
+            "visibility",
+            "stroke-dashoffset",
+            "marker-start",
+            "marker-end",
+            "marker-mid",
+        ]
+        .iter()
+        .any(|key| style.get(key).is_some())
+}
+
 fn tips(
     group: Element<'_>,
     path: Option<&Vector>,
@@ -65,7 +139,11 @@ fn tips(
     let ends = line.next_sibling_element()?;
     if ends.next_sibling_element().is_some()
         || !ends.has_tag_name("path")
-        || !ends.attribute("fill")?.eq_ignore_ascii_case(&stroke.color)
+        || if stroke.gradient.is_none() {
+            !ends.attribute("fill")?.eq_ignore_ascii_case(&stroke.color)
+        } else {
+            ends.attribute("fill")? != line.attribute("stroke")?
+        }
         || ends.attribute("fill-opacity") != Some("1")
         || ends.attribute("stroke") != Some("none")
         || stroke.opacity < 1.
@@ -188,7 +266,8 @@ impl<'a> Import<'a> {
         space: Space,
         parent: &Style<'a>,
         depth: u8,
-    ) -> Result<Option<(Element<'a>, Vec<Stroke>)>, String> {
+        original: &Layer,
+    ) -> Result<Option<Vec<Stroke>>, String> {
         let mut children = super::painted_children(node);
         let Some(base) = children.next() else {
             return Ok(None);
@@ -236,38 +315,39 @@ impl<'a> Import<'a> {
                 Some("center") => Alignment::Center,
                 _ => return Ok(None),
             };
-            let Some(doubled) = self.trace(shape, line, alignment, open) else {
-                return Ok(None);
-            };
             self.reserve(line, depth + u8::from(grouped))?;
             let style = self.css.resolve(line, parent)?;
-            if style.get("fill") != Some("none")
-                || style.get("clip-path") != line.attribute("clip-path")
-                || style.get("mask") != line.attribute("mask")
-                || style.get("stroke-width") != line.attribute("stroke-width")
-                || [
-                    "transform",
-                    "mix-blend-mode",
-                    "paint-order",
-                    "opacity",
-                    "filter",
-                    "display",
-                    "visibility",
-                    "stroke-dashoffset",
-                    "marker-start",
-                    "marker-end",
-                    "marker-mid",
-                ]
-                .iter()
-                .any(|key| style.get(key).is_some())
-            {
+            let trace = if line.has_attribute("data-etch-sides") {
+                if grouped
+                    || !original.supports_stroke_sides()
+                    || !line.has_tag_name("path")
+                    || style.get("stroke") != Some("none")
+                    || style.get("fill-rule") != Some("evenodd")
+                    || style.get("mask").is_some()
+                    || style.get("clip-path").is_some()
+                    || style.get("vector-effect").is_some()
+                {
+                    return Ok(None);
+                }
+                let Some(trace) = band(shape, line, alignment) else {
+                    return Ok(None);
+                };
+                trace
+            } else {
+                if style.get("fill") != Some("none") {
+                    return Ok(None);
+                }
+                match self.trace(shape, line, alignment, open) {
+                    None => return Ok(None),
+                    Some(true) => Trace::Double,
+                    Some(false) => Trace::Single,
+                }
+            };
+            if modified(line, &style) {
                 return Ok(None);
             }
-            let mut stroke = Stroke {
-                alignment,
-                ..Stroke::default()
-            };
-            self.stroke(line, &style, space, &mut stroke, doubled)?;
+            let mut stroke = self.stroke(line, &style, space, original, trace)?;
+            stroke.alignment = alignment;
             if grouped && tips(element, path.as_ref(), line, &mut stroke).is_none() {
                 return Ok(None);
             }
@@ -276,7 +356,7 @@ impl<'a> Import<'a> {
             }
             lines.push(stroke);
         }
-        Ok(Some((base, lines)))
+        Ok(Some(lines))
     }
 
     pub(super) fn stroke_stack(
@@ -288,31 +368,30 @@ impl<'a> Import<'a> {
     ) -> Result<Option<Layer>, String> {
         let mut children = super::painted_children(node);
         let mut fallback = Vec::new();
-        if let Some((base, mut lines)) = self.lines(node, space, style, depth)?
-            && let Some(front) = lines.pop()
+        // Геометрия исходного слоя нужна для градиентов в userSpaceOnUse.
+        // При изменённом контуре используем её повторно без повторного обхода вложенных слоёв.
+        if let Some(base) = children.next()
+            && let Some(original) = self.object(base, space, style, depth)?
         {
-            // Keep a modified fill stack as a mask. Re-reading it would double
-            // both the import count and the expansion cost of its descendants.
-            children.next();
-            if let Some(original) = self.object(base, space, style, depth)? {
-                if matches!(
-                    original.kind,
-                    Kind::Rectangle | Kind::Ellipse | Kind::Path { .. }
-                ) && !original.has_stroke()
-                    && !original.hidden
-                    && original.opacity >= 1.
-                    && !original.effects.active()
-                {
-                    self.report.layers -= 1;
-                    let mut shape = Arc::unwrap_or_clone(original);
-                    shape.name = name(node);
-                    shape.stroke = front;
-                    lines.reverse();
-                    shape.additional_strokes = lines;
-                    return Ok(Some(shape));
-                }
-                fallback.push(original);
+            if matches!(
+                original.kind,
+                Kind::Rectangle | Kind::Ellipse | Kind::Path { .. }
+            ) && !original.has_stroke()
+                && !original.hidden
+                && original.opacity >= 1.
+                && !original.effects.active()
+                && let Some(mut lines) = self.lines(node, space, style, depth, &original)?
+                && let Some(front) = lines.pop()
+            {
+                self.report.layers -= 1;
+                let mut shape = Arc::unwrap_or_clone(original);
+                shape.name = name(node);
+                shape.stroke = front;
+                lines.reverse();
+                shape.additional_strokes = lines;
+                return Ok(Some(shape));
             }
+            fallback.push(original);
         }
         self.report
             .warn(node, "Изменённые обводки SVG оставлены отдельными фигурами");

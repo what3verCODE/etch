@@ -153,7 +153,7 @@ impl<'a> Changes<'a> {
     }
 
     fn properties(&mut self, old: &Layer, layer: &Layer) -> Result<(), String> {
-        if std::mem::discriminant(&old.kind) != std::mem::discriminant(&layer.kind) {
+        if old.kind.shape_type() != layer.kind.shape_type() {
             return Err(format!("incompatible library layer {}", layer.id));
         }
         let mut fields = Properties::frozen(old, layer);

@@ -27,6 +27,10 @@ impl Default for Camera {
 }
 
 impl Camera {
+    pub const MIN_ZOOM: f32 = 0.01;
+    pub const MAX_ZOOM: f32 = 200.;
+    pub const STEP: f32 = 1.3;
+
     #[must_use]
     pub fn world(self, x: f32, y: f32) -> (f32, f32) {
         (self.x + x / self.zoom, self.y + y / self.zoom)
@@ -39,7 +43,7 @@ impl Camera {
 
     pub fn zoom_at(&mut self, x: f32, y: f32, scale: f32) {
         let anchor = self.world(x, y);
-        self.zoom = scale.clamp(0.01, 64.0);
+        self.zoom = scale.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
         self.x = anchor.0 - x / self.zoom;
         self.y = anchor.1 - y / self.zoom;
     }
@@ -76,6 +80,7 @@ impl Bounds {
 }
 
 /// A layer's geometry in page space. Hidden layers remain addressable from the tree.
+#[derive(Clone)]
 pub struct Item {
     pub layer: Arc<Layer>,
     pub parent: Option<usize>,
@@ -90,6 +95,13 @@ pub struct Item {
     pub opacity: f32,
     pub depth: u16,
     pub index: usize,
+}
+
+/// Непрозрачность слоя в буфере RGBA8 перед смешиванием с фоном.
+#[must_use]
+pub fn raster_opacity(opacity: f32) -> f32 {
+    const OPAQUE: f32 = u8::MAX as f32;
+    (opacity * OPAQUE).round() / OPAQUE
 }
 
 fn paint_extent(layer: &Layer, bounds: Bounds, transform: Transform) -> Bounds {
@@ -159,7 +171,7 @@ impl Item {
                 self.layer.path_bounds(bounds),
                 x,
                 y,
-                mask || self.layer.has_fill(),
+                mask || self.layer.hits_fill(),
                 self.layer.visible_strokes().filter(|_| !mask),
             );
         }
@@ -198,14 +210,41 @@ impl Scene {
         components: &crate::component::Components,
         document: &Document,
     ) -> Result<Self, String> {
-        let layers = project(
-            &page.layers,
-            tokens,
-            components,
-            &document.typographies,
-            Some(&mut crate::text::Typesetter::default()),
-        )?;
-        let mut scene = Self::from_layers(layers.as_deref().unwrap_or(&page.layers));
+        Self::refresh(page, tokens, components, document, None)
+    }
+
+    /// Повторно использует готовые ветви, если компоненты, стили текста и токены не менялись.
+    /// Индексы, порядок и ссылки на растровые маски всегда берутся из новой версии страницы.
+    ///
+    /// # Errors
+    /// Возвращает ошибку при неверных связях, раскладке или отсутствии изображения для маски.
+    pub fn refresh(
+        page: &Page,
+        tokens: &crate::tokens::Resolved,
+        components: &crate::component::Components,
+        document: &Document,
+        previous: Option<(&Page, &Self)>,
+    ) -> Result<Self, String> {
+        let mut typesetter = crate::text::Typesetter::default();
+        let mut layers = Vec::with_capacity(page.layers.len());
+        for layer in &page.layers {
+            // Положение корня в списке могло измениться при вставке или перестановке.
+            if let Some((before, scene)) = previous
+                && let Some(item) = scene.get(&layer.id)
+                && item.parent.is_none()
+                && before
+                    .layers
+                    .get(item.index)
+                    .is_some_and(|old| Arc::ptr_eq(old, layer))
+            {
+                layers.push(Arc::clone(&item.layer));
+                continue;
+            }
+            let projected =
+                project_layer(layer, tokens, components, document, Some(&mut typesetter))?;
+            layers.push(projected.unwrap_or_else(|| Arc::clone(layer)));
+        }
+        let mut scene = Self::from_layers(&layers);
         if !document.images.is_empty() {
             for item in &scene.items {
                 if let Some(mask) = item.layer.image_mask()
@@ -257,7 +296,10 @@ impl Scene {
         parent: Option<usize>,
         index: &mut Vec<Indexed>,
     ) {
-        for (i, layer) in layers.iter().enumerate() {
+        let order = parent.and_then(|p| self.items[p].layer.layout.paint_order(layers));
+        for position in 0..layers.len() {
+            let i = order.as_ref().map_or(position, |indices| indices[position]);
+            let layer = &layers[i];
             let mut bounds = layer.bounds;
             let mut transform = layer.transform;
             let mut locked = layer.locked;
@@ -326,6 +368,38 @@ impl Scene {
         }
     }
 
+    /// Ограничивает отрисовку и пространственные запросы выбранными поддеревьями.
+    /// Индексы и родители остаются исходными для операций редактирования и отсечения.
+    #[must_use]
+    pub fn isolated(&self, roots: &[String]) -> Self {
+        let mut items = self.items.clone();
+        let mut by_id = HashMap::new();
+        let mut index = Vec::new();
+        let mut depth = None;
+        let selected: std::collections::HashSet<_> = roots.iter().map(String::as_str).collect();
+        for (z, item) in items.iter_mut().enumerate() {
+            if depth.is_none_or(|parent| item.depth <= parent) {
+                depth = selected
+                    .contains(item.layer.id.as_str())
+                    .then_some(item.depth);
+            }
+            if depth.is_none() {
+                item.visible_bounds = None;
+                continue;
+            }
+            by_id.insert(item.layer.id.clone(), z);
+            if let Some(clip) = item.visible_bounds {
+                index.push(GeomWithData::new(Rectangle::from_aabb(clip.envelope()), z));
+            }
+        }
+        Self {
+            items,
+            by_id,
+            mask_images: self.mask_images.clone(),
+            index: RTree::bulk_load(index),
+        }
+    }
+
     #[must_use]
     pub fn get(&self, id: &str) -> Option<&Item> {
         self.by_id.get(id).map(|&z| &self.items[z])
@@ -369,7 +443,7 @@ impl Scene {
                     && (self.items[z].layer.combination.is_boolean()
                         || !matches!(
                             self.items[z].layer.kind,
-                            Kind::Group { .. } | Kind::SvgDefinitions
+                            Kind::Group { .. } | Kind::SvgDefinitions { .. }
                         ))
                     && self.items[z].contains(self, (x, y))
             })
@@ -382,54 +456,106 @@ pub(crate) fn project(
     layers: &[Arc<Layer>],
     tokens: &crate::tokens::Resolved,
     components: &crate::component::Components,
-    styles: &crate::text::Styles,
+    document: &Document,
     mut typesetter: Option<&mut crate::text::Typesetter>,
 ) -> Result<Option<Vec<Arc<Layer>>>, String> {
     let mut projected = None;
     for (index, layer) in layers.iter().enumerate() {
-        let nested = project(
-            layer.children(),
+        if let Some(result) = project_layer(
+            layer,
             tokens,
             components,
-            styles,
+            document,
             typesetter.as_deref_mut(),
-        )?;
-        let mut linked = components.inherit(layer)?;
-        crate::text::Typography::project(&mut linked, styles)?;
-        if nested.is_none()
-            && linked.bindings.is_empty()
-            && linked.layout.is_free()
-            && linked.combination.is_plain()
-            && (typesetter.is_none()
-                || !matches!(linked.kind, Kind::Text { .. })
-                || linked.positioned_lines().is_some())
-            && Arc::ptr_eq(layer, &linked)
-        {
-            continue;
+        )? {
+            projected.get_or_insert_with(|| layers.to_vec())[index] = result;
         }
-        let mut result = tokens.apply(&linked)?;
-        if let Some(typesetter) = typesetter.as_deref_mut() {
-            typesetter.reflow(&mut result)?;
-        }
-        if let Some(children) = nested
-            && let Kind::Board { children: current } | Kind::Group { children: current } =
-                &mut Arc::make_mut(&mut result).kind
-        {
-            *current = children;
-        }
-        if !result.layout.is_free() {
-            crate::layout::arrange(Arc::make_mut(&mut result), typesetter.as_deref_mut())?;
-        }
-        crate::combination::compose(&mut result)?;
-        projected.get_or_insert_with(|| layers.to_vec())[index] = result;
     }
     Ok(projected)
+}
+
+/// Возвращает только изменённую ветвь. Остальные дочерние слои сохраняют исходные ссылки.
+pub(super) fn project_layer(
+    layer: &Arc<Layer>,
+    tokens: &crate::tokens::Resolved,
+    components: &crate::component::Components,
+    document: &Document,
+    mut typesetter: Option<&mut crate::text::Typesetter>,
+) -> Result<Option<Arc<Layer>>, String> {
+    let nested = project(
+        layer.children(),
+        tokens,
+        components,
+        document,
+        typesetter.as_deref_mut(),
+    )?;
+    let mut linked = components.inherit(layer)?;
+    crate::text::Typography::project(&mut linked, &document.typographies)?;
+    if !linked.fill_color_ref.is_empty() {
+        let paint = document
+            .colors
+            .get(&linked.fill_color_ref)
+            .ok_or_else(|| format!("unknown named color on {}", linked.id))?;
+        let layer = Arc::make_mut(&mut linked);
+        layer.fill.clone_from(&paint.color);
+        layer.fill_opacity = paint.opacity;
+    }
+    if nested.is_none()
+        && linked.bindings.is_empty()
+        && linked.layout.is_free()
+        && linked.combination.is_plain()
+        && (typesetter.is_none()
+            || !matches!(linked.kind, Kind::Text { .. })
+            || linked.positioned_lines().is_some())
+        && Arc::ptr_eq(layer, &linked)
+    {
+        return Ok(None);
+    }
+    let mut result = tokens.apply(&linked)?;
+    if let Some(typesetter) = typesetter.as_deref_mut() {
+        typesetter.reflow(&mut result)?;
+    }
+    if let Some(children) = nested
+        && let Kind::Board { children: current } | Kind::Group { children: current } =
+            &mut Arc::make_mut(&mut result).kind
+    {
+        *current = children;
+    }
+    if !result.layout.is_free() {
+        crate::layout::arrange(Arc::make_mut(&mut result), typesetter)?;
+    }
+    crate::combination::compose(&mut result)?;
+    Ok(Some(result))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::document::Document;
+
+    #[test]
+    fn isolation_keeps_whole_subtrees_without_leaking_siblings_or_changing_the_source() {
+        let doc = Document::starter();
+        let scene = Scene::new(&doc.pages[1]);
+        let area = scene.get("board").expect("board").bounds;
+        let ids = |scene: &Scene| {
+            scene
+                .visible(area)
+                .into_iter()
+                .map(|item| item.layer.id.clone())
+                .collect::<Vec<_>>()
+        };
+        let single = scene.isolated(&["a".into()]);
+        assert_eq!(ids(&single), ["a"]);
+        assert_eq!(single.index_of("a"), scene.index_of("a"));
+        assert!(single.get("b").is_none());
+        assert!(single.hit((460., 180.)).is_none());
+        assert_eq!(single.hit((180., 180.)).expect("first").layer.id, "a");
+        assert_eq!(ids(&scene.isolated(&["b".into(), "a".into()])), ["a", "b"]);
+        let nested = scene.isolated(&["board".into(), "a".into()]);
+        assert_eq!(ids(&nested), ["board", "a", "b"]);
+        assert_eq!(ids(&scene), ids(&nested));
+    }
 
     #[test]
     fn click_through_uses_image_alpha_layer_opacity_and_fill_opacity_together() {
@@ -516,6 +642,59 @@ mod tests {
     }
 
     #[test]
+    fn refreshing_reordered_roots_keeps_layout_and_updates_changed_geometry() {
+        let doc = Document::starter();
+        let layout = serde_json::from_value(serde_json::json!({
+            "op":"set","id":"board","fields":{"layout":{"type":"flex"}}
+        }))
+        .expect("layout");
+        let mut doc = doc.apply(&[layout]).expect("arrange").document;
+        doc.pages[1].layers.push(Arc::new(Layer::new(
+            "changed",
+            "Box",
+            Kind::Rectangle,
+            Bounds::new(0., 0., 20., 20.),
+            "#000000",
+        )));
+        let before = &doc.pages[1];
+        let first = Scene::for_document(&doc, before).expect("sample");
+        let refresh = |next: &Document, scene: &Scene, previous: &Page| {
+            Scene::refresh(
+                &next.pages[1],
+                &next.tokens.resolve().expect("tokens"),
+                &crate::component::Components::collect(next).expect("components"),
+                next,
+                Some((previous, scene)),
+            )
+            .expect("updated")
+        };
+        let mut next = doc.clone();
+        let page = &mut next.pages[1];
+        page.layers.swap(0, 1);
+        Arc::make_mut(&mut page.layers[0]).bounds.x = 1000.;
+        let scene = refresh(&next, &first, before);
+        assert!(Arc::ptr_eq(
+            &scene.get("board").expect("root").layer,
+            &first.get("board").expect("original").layer
+        ));
+        assert_eq!(scene.get("board").expect("root").index, 1);
+        assert_eq!(scene.hit((1010., 10.)).expect("moved").layer.id, "changed");
+        let mut last = next.clone();
+        Arc::make_mut(&mut last.pages[1].layers[1]).bounds.x += 50.;
+        let updated = refresh(&last, &scene, &next.pages[1]);
+        let fresh = Scene::for_document(&last, &last.pages[1]).expect("fresh scene");
+        assert_ne!(
+            updated.get("a").expect("child").bounds,
+            scene.get("a").expect("before").bounds
+        );
+        for item in &fresh.items {
+            let actual = updated.get(&item.layer.id).expect("layer");
+            assert_eq!(actual.bounds, item.bounds);
+            assert_eq!(actual.layer, item.layer);
+        }
+    }
+
+    #[test]
     fn layout_controls_only_non_absolute_children_of_a_managed_parent() {
         let doc = Document::starter();
         let change = serde_json::from_value::<Vec<crate::edit::Operation>>(serde_json::json!([
@@ -531,6 +710,47 @@ mod tests {
         assert!(!scene.get("b").expect("pinned").managed(&scene));
         let free = Scene::new(&doc.pages[1]);
         assert!(!free.get("a").expect("free child").managed(&free));
+    }
+
+    #[test]
+    fn a_fractional_pointer_just_outside_a_board_cannot_hit_its_rounded_center_distance() {
+        let doc = Document::starter();
+        let scene = Scene::new(&doc.pages[1]);
+        let board = scene.get("board").expect("board");
+        // После вычитания центра такое смещение меньше шага f32, но точка уже снаружи.
+        for point in [(-0.000_001, 180.), (320., -0.000_001)] {
+            assert!(scene.hit(point).is_none());
+            assert!(!board.contains(&scene, point));
+        }
+        assert!(board.contains(&scene, (0., 180.)));
+        assert!(board.contains(&scene, (320., 0.)));
+    }
+
+    #[test]
+    fn an_unfilled_mask_is_pickable_only_within_its_silhouette() {
+        let area = Bounds::new(0., 0., 100., 100.);
+        let circle = Layer::new("circle", "Circle", Kind::Ellipse, area, "#FFFFFF");
+        let body = Layer::new("body", "Body", Kind::Rectangle, area, "#001122");
+        let mut group = Layer::new(
+            "group",
+            "Group",
+            Kind::Group {
+                children: vec![Arc::new(circle), Arc::new(body)],
+            },
+            area,
+            "#000000",
+        );
+        group.fill_opacity = 0.;
+        group.combination = crate::combination::Combination::Mask;
+        let mut page = Page::new("page", "Mask");
+        page.layers.push(Arc::new(group));
+        let doc = Document::new("doc", "Document", vec![page]);
+        let scene = Scene::for_document(&doc, &doc.pages[0]).expect("mask");
+        let mask = scene.get("group").expect("mask group");
+        assert!(mask.contains(&scene, (50., 50.)));
+        assert!(!mask.contains(&scene, (1., 1.)));
+        assert_eq!(scene.hit((50., 50.)).expect("contents").layer.id, "body");
+        assert!(scene.hit((1., 1.)).is_none());
     }
 
     #[test]
@@ -592,6 +812,7 @@ mod tests {
         assert!(scene.hit((50., 17.)).is_none());
         let outline = Arc::make_mut(page.layers.last_mut().expect("outline"));
         outline.additional_fills.push(crate::gradient::Fill {
+            image: None,
             color: "#112233".into(),
             opacity: 0.1,
             gradient: crate::gradient::Gradient::None,

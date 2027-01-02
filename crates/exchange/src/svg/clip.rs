@@ -1,9 +1,12 @@
 //! Keep a simple SVG clipping shape as the first editable child of a mask.
-use super::{Element, Import, geometry::Space, group, name, style::Style};
+use super::{
+    Element, Import, geometry::Space, group, images::Images, name, painted_children, style::Style,
+};
 use etch_core::{
     combination::Combination,
-    document::{Kind, Layer},
+    document::{Bounds, Kind, Layer},
     gradient::Fill,
+    media::Fit,
 };
 use kurbo::Affine;
 use std::sync::Arc;
@@ -26,19 +29,150 @@ fn clipped(style: &Style<'_>) -> bool {
     style.get("clip-path").is_some_and(|s| s != "none")
 }
 
-// The marker only invites this check. Read the actual SVG paints, and keep
-// the original mask if any edited child is no longer a covering rectangle.
-fn paint_stack(group: &Layer, mask: &Layer) -> Option<Layer> {
+/// Координаты исходника или внутренней рамки относительно контура заливки.
+fn placement(layer: &Layer, origin: (f32, f32), mask: &Layer) -> Option<Bounds> {
+    if layer.transform != mask.transform {
+        return None;
+    }
+    let frame = layer.bounds;
+    let (x, y) = frame.center();
+    let bounds = mask.bounds;
+    let (cx, cy) = mask
+        .transform
+        .inverse()
+        .point(bounds, (x + origin.0, y + origin.1));
+    Some(Bounds::new(
+        (cx - frame.width / 2. - bounds.x) / bounds.width,
+        (cy - frame.height / 2. - bounds.y) / bounds.height,
+        frame.width / bounds.width,
+        frame.height / bounds.height,
+    ))
+}
+
+/// После редактирования SVG режим подгонки применим только при совпадении реального положения пикселей.
+fn matches_frame(expected: Bounds, actual: Bounds) -> bool {
+    const TOLERANCE: f32 = 0.001;
+    (expected.x - actual.x).abs() <= TOLERANCE
+        && (expected.y - actual.y).abs() <= TOLERANCE
+        && (expected.width - actual.width).abs() <= TOLERANCE
+        && (expected.height - actual.height).abs() <= TOLERANCE
+}
+
+/// Разбирает один исходник с необязательным прямоугольным окном. Произвольные маски остаются масками.
+fn photo_fill(
+    images: &Images<'_>,
+    group: &Layer,
+    child: &Layer,
+    mask: &Layer,
+    hint: Option<&str>,
+) -> Option<Fill> {
+    let mut origin = (group.bounds.x, group.bounds.y);
+    let mut current = child;
+    let mut opacity = 1.;
+    let mut window = None;
+    while let Kind::Group { children } = &current.kind {
+        if current.effects.active() || current.hidden || !current.transform.is_identity() {
+            return None;
+        }
+        opacity *= current.opacity;
+        origin.0 += current.bounds.x;
+        origin.1 += current.bounds.y;
+        current = match children.as_slice() {
+            [only] if current.combination.is_plain() => only,
+            [frame, contents]
+                if current.combination.is_mask()
+                    && window.is_none()
+                    && matches!(frame.kind, Kind::Rectangle)
+                    && frame.radius == 0.
+                    && frame.radii.is_none()
+                    && !frame.hidden =>
+            {
+                window = Some(placement(frame, origin, mask)?);
+                contents
+            }
+            _ => return None,
+        };
+    }
+    let Kind::Image {
+        asset,
+        fit: Fit::Stretch,
+    } = &current.kind
+    else {
+        return None;
+    };
+    if current.hidden
+        || current.effects.active()
+        || current.has_stroke()
+        || current.radius > 0.
+        || current.radii.is_some()
+        || !current.additional_fills.is_empty()
+    {
+        return None;
+    }
+    let frame = placement(current, origin, mask)?;
+    let fit = match (window, hint) {
+        (Some(bounds), _) => Fit::window(bounds, true).ok()?,
+        (_, Some("cover")) => Fit::Cover,
+        (_, Some("contain")) => Fit::Contain,
+        _ => Fit::window(frame, false).ok()?,
+    };
+    let asset_frame = images.assets.get(asset)?.frame(
+        Bounds::new(0., 0., mask.bounds.width, mask.bounds.height),
+        fit,
+    );
+    let actual = Bounds::new(
+        frame.x * mask.bounds.width,
+        frame.y * mask.bounds.height,
+        frame.width * mask.bounds.width,
+        frame.height * mask.bounds.height,
+    );
+    if !matches_frame(asset_frame, actual) {
+        return None;
+    }
+    let mut paint = current.primary_fill();
+    paint.opacity *= current.opacity * opacity;
+    paint.image.as_mut()?.fit = fit;
+    Some(paint)
+}
+
+/// Число дочерних фигур, которые после разбора становятся красками одного слоя.
+fn descendants(layer: &Layer) -> usize {
+    layer
+        .children()
+        .iter()
+        .map(|child| 1 + descendants(child))
+        .sum()
+}
+
+/// Служебный атрибут разрешает проверку. Порядок, цвета и кадры берём из видимых элементов SVG.
+fn paint_stack(
+    node: Element<'_>,
+    images: &Images<'_>,
+    group: &Layer,
+    mask: &Layer,
+) -> Option<Layer> {
     let children = group.children();
-    if !(2..=Fill::MAX_ADDITIONAL + 1).contains(&children.len())
+    if !(1..=Fill::MAX_ADDITIONAL + 1).contains(&children.len())
+        || painted_children(node).count() != children.len()
         || group.effects.active()
         || mask.hidden
     {
         return None;
     }
     let mut paints = Vec::with_capacity(children.len());
-    for child in children {
-        if !matches!(child.kind, Kind::Rectangle)
+    for (child, source) in children.iter().zip(painted_children(node)) {
+        if !matches!(child.kind, Kind::Rectangle) {
+            paints.push(photo_fill(
+                images,
+                group,
+                child,
+                mask,
+                source.attribute("data-etch-fit"),
+            )?);
+            continue;
+        }
+        if children.len() == 1
+            || child.primary_image().is_some()
             || !child.additional_fills.is_empty()
             || child.radius > 0.
             || child.radii.is_some()
@@ -74,6 +208,16 @@ fn paint_stack(group: &Layer, mask: &Layer) -> Option<Layer> {
     shape.fill = front.color;
     shape.fill_opacity = front.opacity;
     shape.gradient = front.gradient;
+    if let Some(photo) = front.image {
+        if matches!(shape.kind, Kind::Rectangle) {
+            shape.kind = Kind::Image {
+                asset: photo.asset,
+                fit: photo.fit,
+            };
+        } else {
+            shape.fill_image = Some(photo);
+        }
+    }
     shape.additional_fills = paints;
     shape.opacity = group.opacity;
     shape.hidden = group.hidden;
@@ -140,8 +284,8 @@ impl Import<'_> {
             }
         };
         if node.attribute("data-etch-fills") == Some("1") {
-            if let Some(shape) = paint_stack(&layer, &mask) {
-                self.report.layers -= layer.children().len();
+            if let Some(shape) = paint_stack(node, &self.images, &layer, &mask) {
+                self.report.layers -= descendants(&layer);
                 return Ok(shape);
             }
             self.report.warn(

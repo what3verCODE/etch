@@ -1,10 +1,62 @@
 use crate::{After, Editor};
 use eframe::egui::{self, Ui};
 use etch_core::{
+    document::Layer,
     edit::{Operation, Properties},
-    layout::{Cell, Layout, Track},
+    layout::{Cell, GridCell, GridPosition, Layout, Track},
     scene::Item,
 };
+
+/// Смена оси перераспределяет только одиночные автоматические ячейки, без перестановки дерева.
+pub(super) fn reflow(layer: &Layer, next: &Layout) -> Vec<Operation> {
+    let (
+        Layout::Grid {
+            direction: from,
+            cells,
+            ..
+        },
+        Layout::Grid { direction: to, .. },
+    ) = (&layer.layout, next)
+    else {
+        return vec![];
+    };
+    if from == to {
+        return vec![];
+    }
+    let mut slots: Vec<_> = cells
+        .iter()
+        .filter(|slot| slot.flows())
+        .map(|slot| slot.cell)
+        .collect();
+    let occupied: std::collections::HashMap<_, _> = layer
+        .children()
+        .iter()
+        .filter(|child| !child.item.absolute)
+        .filter_map(|child| Some((child.item.cell?, child)))
+        .collect();
+    slots.sort_unstable_by_key(|cell| from.order(*cell));
+    let mut destinations = slots.clone();
+    destinations.sort_unstable_by_key(|cell| to.order(*cell));
+    slots
+        .into_iter()
+        .filter_map(|cell| occupied.get(&cell))
+        .zip(destinations)
+        .filter_map(|(child, cell)| {
+            let mut item = child.item;
+            if item.cell == Some(cell) {
+                return None;
+            }
+            item.cell = Some(cell);
+            Some(Operation::set(
+                child.id.clone(),
+                Properties {
+                    item: Some(item),
+                    ..Properties::default()
+                },
+            ))
+        })
+        .collect()
+}
 
 #[derive(Clone, Copy)]
 enum Axis {
@@ -92,6 +144,62 @@ enum Change {
 }
 
 impl Editor {
+    /// Имя и режим принадлежат ячейке контейнера. Перемещение ребёнка освобождает область.
+    pub(super) fn grid_position(&mut self, ui: &mut Ui, child: &Item, board: &Item, cell: Cell) {
+        let Layout::Grid { cells, .. } = &board.layer.layout else {
+            return;
+        };
+        let same = |slot: &GridCell| slot.cell.column == cell.column && slot.cell.row == cell.row;
+        let mut slot = cells
+            .iter()
+            .find(|slot| same(slot))
+            .cloned()
+            .unwrap_or(GridCell {
+                cell,
+                position: GridPosition::Manual,
+                area_name: None,
+            });
+        let previous = slot.clone();
+        let mut choices = vec![
+            (GridPosition::Manual, "Вручную"),
+            (GridPosition::Area, "Именованная"),
+        ];
+        if cell.column_span == 1 && cell.row_span == 1 {
+            choices.insert(0, (GridPosition::Auto, "В потоке"));
+        }
+        super::choose(ui, "Режим ячейки", &mut slot.position, &choices);
+        if slot.position == GridPosition::Area {
+            ui.label("Имя области");
+            let current = slot.area_name.as_deref().unwrap_or_default();
+            if let Some(value) = self.layout_input(ui, child, "Имя области", current, None)
+            {
+                let name = value.trim();
+                if name.chars().count() > 256 || name.contains(char::is_control) {
+                    self.error =
+                        Some("Имя области должно быть в одну строку, до 256 символов".into());
+                    return;
+                }
+                slot.area_name = (!name.is_empty()).then(|| name.to_owned());
+            }
+        } else if previous.position != slot.position {
+            slot.area_name = None;
+        }
+        if slot == previous {
+            return;
+        }
+        slot.cell = cell;
+        let mut layout = board.layer.layout.clone();
+        let Layout::Grid { cells, .. } = &mut layout else {
+            return;
+        };
+        if let Some(current) = cells.iter_mut().find(|slot| same(slot)) {
+            *current = slot;
+        } else {
+            cells.push(slot);
+        }
+        self.change_layout(&board.layer, layout);
+    }
+
     pub(super) fn track_controls(
         &mut self,
         ui: &mut Ui,
@@ -99,6 +207,10 @@ impl Editor {
         columns: &[Track],
         rows: &[Track],
     ) {
+        if self.canvas.grid.is_none() && ui.button("Редактировать сетку").clicked()
+        {
+            self.open_grid(item);
+        }
         for (axis, tracks) in [(Axis::Column, columns), (Axis::Row, rows)] {
             if let Some(change) = self.track_list(ui, item, axis, tracks) {
                 self.commit_track(item, axis, change);
@@ -204,7 +316,13 @@ impl Editor {
     fn commit_track(&mut self, item: &Item, axis: Axis, change: Change) {
         let layer = &item.layer;
         let mut layout = layer.layout.clone();
-        let Layout::Grid { columns, rows, .. } = &mut layout else {
+        let Layout::Grid {
+            columns,
+            rows,
+            cells,
+            ..
+        } = &mut layout
+        else {
             return;
         };
         let tracks = match axis {
@@ -216,6 +334,13 @@ impl Editor {
             Change::Add => tracks.push(Track::Fraction { value: 1. }),
             Change::Remove(index) => {
                 tracks.remove(index);
+                cells.retain_mut(|slot| {
+                    let Some(address) = axis.after_removal(slot.cell, index) else {
+                        return false;
+                    };
+                    slot.cell = address;
+                    true
+                });
             }
         }
         let mut operations = vec![self.layout_edit(layer, layout, None)];

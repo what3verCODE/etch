@@ -1,19 +1,26 @@
+mod flex;
 pub mod grid;
+pub mod grid_edit;
 mod handles;
 mod picking;
+mod placement;
+mod preview;
 mod relocation;
 mod snapping;
+pub mod spacing;
 mod transform;
 
 use eframe::egui::{Modifiers, Pos2, Rect, Vec2, vec2};
 use etch_core::{
-    document::{Bounds, Guide, Kind},
+    document::{Bounds, Document, Guide, Kind},
     edit::Operation,
     scene::{Camera, Item, Scene},
 };
+pub use flex::FlexDrop;
 pub use handles::{Frame, Handle};
 pub use picking::{MAX_SELECTION, TOO_MANY, selectable};
-pub use relocation::{Relocation, reparent};
+pub use placement::LayoutDrop;
+pub use relocation::{Relocation, protected, reparent};
 pub use snapping::{Feedback, Hint, Snapping};
 use std::collections::HashSet;
 pub use transform::Drag;
@@ -44,10 +51,12 @@ impl Tool {
 pub struct Canvas {
     pub camera: Camera,
     pub selection: Vec<String>,
+    pub scale_content: bool,
     pub tool: Tool,
     pub gesture: Option<Gesture>,
     pub pending: Option<Gesture>,
     pub path: Option<crate::pen::Mode>,
+    pub grid: Option<Box<grid_edit::GridEditor>>,
 }
 
 pub enum Gesture {
@@ -69,7 +78,7 @@ pub enum Gesture {
     },
     Draw {
         start: Pos2,
-        current: Pos2,
+        rect: Rect,
         base: u64,
         parent: String,
     },
@@ -78,6 +87,26 @@ pub enum Gesture {
         current: Pos2,
     },
     Transform(Box<Drag>),
+    Spacing(Box<spacing::Spacing>),
+}
+
+/// Выровненная рамка сохраняет точку нажатия в углу или в центре при Alt.
+fn drawing_rect(start: Pos2, point: Pos2, keys: Modifiers) -> Rect {
+    let end = if keys.shift {
+        let delta = point - start;
+        let side = delta.x.abs().max(delta.y.abs());
+        // При движении строго по оси Penpot достраивает квадрат вверх или влево.
+        let offset = |d: f32| if d > 0. { side } else { -side };
+        start + vec2(offset(delta.x), offset(delta.y))
+    } else {
+        point
+    };
+    let corner = if keys.alt {
+        start - (end - start)
+    } else {
+        start
+    };
+    Rect::from_two_pos(corner, end)
 }
 
 impl Canvas {
@@ -178,7 +207,9 @@ impl Canvas {
         let Some(gesture) = &mut self.gesture else {
             return Ok(());
         };
-        let snapping = if keys.alt {
+        let keep_snap = matches!(gesture, Gesture::Move { .. })
+            || self.scale_content && matches!(gesture, Gesture::Transform(_));
+        let snapping = if keys.alt && !keep_snap {
             Snapping::default()
         } else {
             snapping
@@ -198,11 +229,20 @@ impl Canvas {
                 relocation,
                 ..
             } => {
-                let raw = relocation::constrained(point - *start, keys.shift) / self.camera.zoom;
+                let copying = relocation.as_deref().is_some_and(Relocation::copying);
+                let offset = point - *start;
+                let raw = if keys.alt && !copying && offset.length() <= 10. {
+                    Vec2::ZERO
+                } else {
+                    relocation::constrained(offset, keys.shift) / self.camera.zoom
+                };
                 let target = relocation.as_deref().and_then(Relocation::target);
-                (*delta, *feedback) = snapping.translate(scene, ids, raw, self.camera.zoom, target);
+                (*delta, *feedback) =
+                    snapping.translate(scene, ids, raw, self.camera.zoom, target, copying);
             }
-            Gesture::Draw { current, .. } | Gesture::Area { current, .. } => *current = point,
+            Gesture::Draw { start, rect, .. } => *rect = drawing_rect(*start, point, keys),
+            Gesture::Area { current, .. } => *current = point,
+            Gesture::Spacing(drag) => drag.motion(scene, point, self.camera.zoom, keys)?,
             Gesture::Transform(drag) => {
                 drag.motion(scene, point, self.camera.zoom, keys, snapping.pixels)?;
             }
@@ -222,8 +262,24 @@ impl Canvas {
             .map_or(item.transform, |drag| drag.world(scene, item).transform)
     }
 
+    /// Текст в пересчитанной ветви нужно рисовать со строками из того же кадра, что и рамку.
+    pub fn preview_layer<'a>(&'a self, item: &'a Item) -> &'a etch_core::document::Layer {
+        match self.gesture.as_ref().or(self.pending.as_ref()) {
+            Some(Gesture::Transform(drag)) => drag.flow.layer(item),
+            Some(Gesture::Spacing(drag)) => drag.flow.layer(item),
+            _ => self
+                .grid
+                .as_ref()
+                .map_or(&item.layer, |grid| grid.flow.layer(item)),
+        }
+    }
+
     pub fn preview(&self, scene: &Scene, item: &Item) -> Bounds {
-        let mut bounds = item.bounds;
+        let mut bounds = self
+            .grid
+            .as_ref()
+            .and_then(|grid| grid.flow.bounds(item))
+            .unwrap_or(item.bounds);
         match self.gesture.as_ref().or(self.pending.as_ref()) {
             Some(Gesture::Move {
                 ids,
@@ -241,13 +297,14 @@ impl Canvas {
                 bounds.x += delta.x;
                 bounds.y += delta.y;
             }
+            Some(Gesture::Spacing(drag)) => return drag.bounds(item),
             Some(Gesture::Transform(drag)) => return drag.world(scene, item).bounds,
             _ => (),
         }
         bounds
     }
 
-    pub fn finish(&mut self, scene: &Scene) -> Option<(u64, Vec<Operation>)> {
+    pub fn finish(&mut self, scene: &Scene, document: &Document) -> Option<(u64, Vec<Operation>)> {
         let gesture = self.gesture.take()?;
         let change = match &gesture {
             Gesture::Move {
@@ -257,13 +314,13 @@ impl Canvas {
                 relocation: Some(drag),
                 ..
             } => {
-                if *delta == Vec2::ZERO {
+                if *delta == Vec2::ZERO && !drag.copying() {
                     if let Some(id) = drag.click() {
                         self.select(id, true);
                     }
                     return None;
                 }
-                (*base, drag.operations(scene, ids, *delta))
+                (*base, drag.operations(scene, ids, *delta, document))
             }
             Gesture::Transform(drag) => (drag.base, drag.operations(scene)),
             _ => return None,
@@ -277,8 +334,21 @@ impl Canvas {
 
     pub fn cancel(&mut self) {
         self.path = None;
+        self.grid = None;
         self.gesture = None;
         self.tool = Tool::Move;
+    }
+
+    /// У команд подгонки Penpot отступ задан в единицах страницы до масштабирования.
+    pub fn fit_bounds(&mut self, viewport: Rect, area: Bounds, padding: f32) {
+        let scale = (viewport.width() / padding.mul_add(2., area.width))
+            .min(viewport.height() / padding.mul_add(2., area.height));
+        let center = viewport.size() / 2.;
+        self.camera.zoom_at(center.x, center.y, scale);
+        // Для очень больших страниц точкой отсчёта служит левый верхний угол содержимого.
+        let fraction = if scale < Camera::MIN_ZOOM { 0. } else { 0.5 };
+        self.camera.x = area.width.mul_add(fraction, area.x) - center.x / self.camera.zoom;
+        self.camera.y = area.height.mul_add(fraction, area.y) - center.y / self.camera.zoom;
     }
 
     pub fn fit(&mut self, viewport: Rect, area: Bounds) {
@@ -311,13 +381,14 @@ impl Canvas {
 }
 
 pub fn move_by(scene: &Scene, id: String, dx: f32, dy: f32) -> Operation {
-    let (dx, dy) = scene
-        .get(&id)
-        .and_then(|item| item.parent)
-        .map_or((dx, dy), |p| {
-            scene.items[p].transform.inverse().vector((dx, dy))
-        });
+    let (dx, dy) = local_delta(scene, scene.get(&id).and_then(|item| item.parent), dx, dy);
     Operation::Move { id, dx, dy }
+}
+
+fn local_delta(scene: &Scene, parent: Option<usize>, dx: f32, dy: f32) -> (f32, f32) {
+    parent.map_or((dx, dy), |p| {
+        scene.items[p].transform.inverse().vector((dx, dy))
+    })
 }
 
 pub fn enclosing_board<'a>(scene: &'a Scene, item: &Item) -> Option<&'a str> {
@@ -433,7 +504,16 @@ mod tests {
         assert_eq!(canvas.preview(&scene, item).x, 104.5);
         canvas
             .motion(&scene, pos2(109., 90.), snapping, Modifiers::ALT)
-            .expect("bypass");
+            .expect("copy keeps guides");
+        assert_eq!(canvas.preview(&scene, item).x, 104.5);
+        canvas
+            .motion(
+                &scene,
+                pos2(109., 90.),
+                Snapping::default(),
+                Modifiers::NONE,
+            )
+            .expect("guides off");
         assert!((canvas.preview(&scene, item).x - 105.3333).abs() < 0.001);
     }
 
@@ -457,7 +537,7 @@ mod tests {
             )
             .expect("move");
         let preview = canvas.preview(&scene, scene.get("a").expect("visible"));
-        let (_, move_ops) = canvas.finish(&scene).expect("move");
+        let (_, move_ops) = canvas.finish(&scene, &initial).expect("move");
         let result = initial.apply(&move_ops).expect("commit");
         let scene = Scene::new(&result.document.pages[1]);
         let item = scene.get("a").expect("visible");
@@ -527,7 +607,7 @@ mod tests {
         let mut transparent = shape("transparent", 160., 91.);
         transparent.opacity = 0.;
         let mut defs = shape("defs", 190., 91.);
-        defs.kind = Kind::SvgDefinitions;
+        defs.kind = Kind::SvgDefinitions { stylesheet: None };
         let board = Layer::new(
             "other",
             "Other",
@@ -667,7 +747,7 @@ mod tests {
                 Modifiers::NONE,
             )
             .expect("move");
-        let (_, edits) = canvas.finish(&scene).expect("one drag");
+        let (_, edits) = canvas.finish(&scene, &doc).expect("one drag");
         let moved = edits
             .iter()
             .map(|edit| {
@@ -702,7 +782,7 @@ mod tests {
         assert_eq!(canvas.preview(&scene, scene.get("a").expect("a")).x, 104.0);
         assert_eq!(doc.layer("a").expect("original").bounds.x, 80.0);
         canvas.cancel();
-        assert!(canvas.finish(&scene).is_none());
+        assert!(canvas.finish(&scene, &doc).is_none());
         assert_eq!(canvas.preview(&scene, scene.get("a").expect("a")).x, 80.0);
         canvas.start_move(&scene, "a", pos2(90.0, 90.0), false, 3);
         canvas
@@ -721,7 +801,7 @@ mod tests {
                 Modifiers::NONE,
             )
             .expect("move");
-        let (base, ops) = canvas.finish(&scene).expect("commit");
+        let (base, ops) = canvas.finish(&scene, &doc).expect("commit");
         assert_eq!(base, 3);
         assert_eq!(ops.len(), 1);
         assert_eq!(

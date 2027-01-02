@@ -92,23 +92,68 @@ impl Layer {
         let y = f64::from(bounds.y) - offset;
         let right = f64::from(bounds.x) + f64::from(bounds.width) + offset;
         let bottom = f64::from(bounds.y) + f64::from(bounds.height) + offset;
-        let mut path = BezPath::new();
-        path.move_to((x + tl, y));
-        for (start, center, radius, angle) in [
-            ((right - tr, y), (right - tr, y + tr), tr, -FRAC_PI_2),
-            ((right, bottom - br), (right - br, bottom - br), br, 0.),
-            ((x + bl, bottom), (x + bl, bottom - bl), bl, FRAC_PI_2),
-            ((x, y + tl), (x + tl, y + tl), tl, PI),
-        ] {
-            path.line_to(start);
-            if radius > 0. {
-                Arc::new(Point::from(center), (radius, radius), angle, FRAC_PI_2, 0.)
-                    .to_cubic_beziers(0.01, |a, b, end| path.curve_to(a, b, end));
+        outline(
+            [x, y, right, bottom],
+            [(tl, tl), (tr, tr), (br, br), (bl, bl)],
+        )
+    }
+
+    /// Соседние стороны изменяют две полуоси скругления независимо.
+    pub(crate) fn side_path(&self, frame: Bounds, offsets: [f32; 4]) -> BezPath {
+        let [top, right, bottom, left] = offsets;
+        let width = frame.width + (left + right);
+        let height = frame.height + (top + bottom);
+        // Когда внутренние края пересеклись, у обводки нет отверстия.
+        if width <= 0. || height <= 0. {
+            return BezPath::new();
+        }
+        let x = frame.x - left;
+        let y = frame.y - top;
+        let mut radii = [(0., 0.); 4];
+        let shifts = [(left, top), (right, top), (right, bottom), (left, bottom)];
+        for ((axes, radius), (dx, dy)) in radii
+            .iter_mut()
+            .zip(self.corner_radii(frame, 0.))
+            .zip(shifts)
+        {
+            if radius > 0. && radius + dx > 0. && radius + dy > 0. {
+                *axes = (radius + dx, radius + dy);
             }
         }
-        path.close_path();
-        path
+        let [tl, tr, br, bl] = radii;
+        let horizontal = (tl.0 + tr.0).max(bl.0 + br.0).max(width);
+        let vertical = (tl.1 + bl.1).max(tr.1 + br.1).max(height);
+        let ratio = (width / horizontal).min(height / vertical);
+        outline(
+            [x, y, x + width, y + height].map(f64::from),
+            radii.map(|(rx, ry)| (f64::from(rx * ratio), f64::from(ry * ratio))),
+        )
     }
+}
+
+/// Замкнутый контур с независимыми горизонтальными и вертикальными радиусами.
+fn outline([x, y, right, bottom]: [f64; 4], [tl, tr, br, bl]: [(f64, f64); 4]) -> BezPath {
+    let mut path = BezPath::new();
+    path.move_to((x + tl.0, y));
+    for (start, center, radii, angle) in [
+        ((right - tr.0, y), (right - tr.0, y + tr.1), tr, -FRAC_PI_2),
+        (
+            (right, bottom - br.1),
+            (right - br.0, bottom - br.1),
+            br,
+            0.,
+        ),
+        ((x + bl.0, bottom), (x + bl.0, bottom - bl.1), bl, FRAC_PI_2),
+        ((x, y + tl.1), (x + tl.0, y + tl.1), tl, PI),
+    ] {
+        path.line_to(start);
+        if radii.0 > 0. && radii.1 > 0. {
+            Arc::new(Point::from(center), radii, angle, FRAC_PI_2, 0.)
+                .to_cubic_beziers(0.01, |a, b, end| path.curve_to(a, b, end));
+        }
+    }
+    path.close_path();
+    path
 }
 
 #[cfg(test)]

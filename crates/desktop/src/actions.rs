@@ -1,4 +1,5 @@
 pub mod alignment;
+pub mod layout;
 mod shapes;
 
 use eframe::egui::{Context, Event, Key, Modifiers};
@@ -8,7 +9,7 @@ use etch_core::{
     edit::{Operation, Properties},
     layout::Layout,
     protocol::{Action, Actor, ChangeKind, Snapshot},
-    scene::Scene,
+    scene::{Camera, Scene},
 };
 use std::sync::Arc;
 
@@ -20,23 +21,39 @@ pub enum Wrapper {
     Component,
 }
 
-pub fn duplicate(layer: &Layer, root: bool) -> Arc<Layer> {
+/// При дублировании оригинала опорой оверлея остаётся сама кнопка или её контейнер в копии.
+pub fn duplicate(layer: &Layer) -> Arc<Layer> {
+    copy_original(layer, &mut std::collections::HashMap::new())
+}
+
+fn copy_original<'a>(
+    layer: &'a Layer,
+    ancestors: &mut std::collections::HashMap<&'a str, String>,
+) -> Arc<Layer> {
     let mut copy = layer.clone();
     copy.id = new_id();
+    ancestors.insert(&layer.id, copy.id.clone());
     if let etch_core::component::Component::Main(main) = &mut copy.component {
         main.id = new_id();
         main.library = None;
     }
-    if root {
-        copy.bounds.x += 16.0;
-        copy.bounds.y += 16.0;
-    }
-    if let Kind::Board { children } | Kind::Group { children } = &mut copy.kind {
-        for child in children {
-            *child = duplicate(child, false);
+    for anchor in copy.overlay_anchors_mut() {
+        if let Some(local) = ancestors.get(anchor.as_str()) {
+            anchor.clone_from(local);
         }
     }
+    if let Kind::Board { children } | Kind::Group { children } = &mut copy.kind {
+        for (child, original) in children.iter_mut().zip(layer.children()) {
+            *child = copy_original(original, ancestors);
+        }
+    }
+    ancestors.remove(layer.id.as_str());
     Arc::new(copy)
+}
+
+fn in_undo_history(change: &etch_core::protocol::Change, member: Option<&str>) -> bool {
+    change.author == Actor::Agent
+        || change.member.as_ref().map(|author| author.id.as_str()) == member
 }
 
 fn undo_pair(state: &Snapshot, member: Option<&str>) -> (Option<u64>, Option<u64>) {
@@ -49,9 +66,7 @@ fn undo_pair(state: &Snapshot, member: Option<&str>) -> (Option<u64>, Option<u64
             active.remove(&target);
             undone.remove(&target);
         }
-        if change.author != Actor::Agent
-            && change.member.as_ref().map(|author| author.id.as_str()) != member
-        {
+        if !in_undo_history(change, member) {
             continue;
         }
         if kind == ChangeKind::Edit {
@@ -66,7 +81,99 @@ fn undo_pair(state: &Snapshot, member: Option<&str>) -> (Option<u64>, Option<u64
     (active.last().copied(), undone.last().copied())
 }
 
+/// Выделение относится к конкретной правке в открытом документе и не попадает в общий файл.
+pub struct SelectionChange {
+    page: String,
+    before: Vec<String>,
+    after: Vec<String>,
+    reverted: bool,
+}
+
 impl Editor {
+    /// При повторе восстанавливаем результат исходной правки, даже если перед отменой выбрали другой слой.
+    pub(super) fn selection_change(
+        &self,
+        action: &Action,
+        after: &After,
+    ) -> Option<SelectionChange> {
+        if let Action::Undo { revision, .. } = action {
+            let previous = self.selection_history.get(revision)?;
+            return Some(SelectionChange {
+                page: previous.page.clone(),
+                before: previous.after.clone(),
+                after: previous.before.clone(),
+                reverted: !previous.reverted,
+            });
+        }
+        let ids = match after {
+            After::Select(ids) | After::Duplicate { ids, .. } => ids.clone(),
+            After::Images { id, .. } => vec![id.clone()],
+            _ => return None,
+        };
+        Some(SelectionChange {
+            page: self.view.state.document.pages[self.page].id.clone(),
+            before: self.canvas.selection.clone(),
+            after: ids,
+            reverted: false,
+        })
+    }
+
+    /// Подтверждение записи связывает локальную историю выбора с действительной ревизией.
+    pub(super) fn committed_action(&mut self, receipt: &etch_core::protocol::Receipt) -> After {
+        const MAX_UNDO_SIZE: usize = 50;
+        let after = self.pending.take().unwrap_or_default();
+        let Some(change) = self.pending_selection.take() else {
+            return after;
+        };
+        let current = self.view.state.document.id == receipt.document
+            && self.view.state.revision == receipt.revision;
+        let here = current && self.view.state.document.pages[self.page].id == change.page;
+        let result = if here {
+            match after {
+                After::Stay => After::Select(change.after.clone()),
+                // После Escape сохраняем копию для повтора, но сразу снимаем выделение.
+                After::Duplicate { select: false, .. } => After::Select(Vec::new()),
+                action => action,
+            }
+        } else {
+            if matches!(after, After::Images { .. }) {
+                self.error =
+                    Some("Макет изменился. Добавление оставшихся изображений остановлено.".into());
+            }
+            After::Stay
+        };
+        if current {
+            self.selection_history.insert(receipt.revision, change);
+            if self.selection_history.len() > MAX_UNDO_SIZE {
+                self.selection_history.pop_first();
+            }
+        }
+        result
+    }
+
+    /// Новая правка оставляет прежние действия доступными для отмены, но отбрасывает ветку повтора.
+    pub(super) fn prune_selection_history(&mut self, previous: u64) {
+        if self.selection_history.is_empty() {
+            return;
+        }
+        let state = &self.view.state;
+        if state.revision < previous {
+            self.selection_history.clear();
+            return;
+        }
+        let member = self.member.as_ref().map(|author| author.id.as_str());
+        let next = state
+            .history
+            .partition_point(|change| change.revision <= previous);
+        for change in &state.history[next..] {
+            if let Some(target) = change.undo_of {
+                self.selection_history.remove(&target);
+            } else if in_undo_history(change, member) {
+                self.selection_history.retain(|_, saved| !saved.reverted);
+            }
+        }
+    }
+
     pub(super) fn undo(&mut self, redo: bool) {
         let (undo, again) = undo_pair(
             &self.view.state,
@@ -92,7 +199,20 @@ impl Editor {
             .canvas
             .roots(scene)
             .into_iter()
-            .map(|id| Operation::Delete { id })
+            .map(|id| {
+                if scene.get(&id).is_some_and(|item| {
+                    item.layer
+                        .component
+                        .definition()
+                        .is_some_and(|d| d.library.is_none())
+                        && !std::iter::successors(item.parent, |&i| scene.items[i].parent)
+                            .any(|i| scene.items[i].layer.component.definition().is_some())
+                }) {
+                    Operation::ArchiveComponent { id }
+                } else {
+                    Operation::Delete { id }
+                }
+            })
             .collect();
         self.edit("Удалить слои", ops, After::Select(Vec::new()));
     }
@@ -182,6 +302,7 @@ impl Editor {
                 }
             }
         }
+        let placements = layout::wrap(&mut group, &items, scene, nested);
         let mut ops = vec![Operation::Insert {
             parent: parent.clone(),
             index: Some(top.index + 1),
@@ -195,13 +316,8 @@ impl Editor {
                 x: item.layer.bounds.x - bounds.x,
                 y: item.layer.bounds.y - bounds.y,
             });
-            if nested
-                && item.managed(scene)
-                && let Some(size) = shapes::freeze_fill(&item.layer)
-            {
-                ops.push(size);
-            }
         }
+        ops.extend(placements);
         self.layers.expanded.insert(id.clone());
         self.edit(name, ops, After::Select(vec![id]));
     }
@@ -247,31 +363,44 @@ impl Editor {
     }
 
     pub(super) fn reorder(&mut self, scene: &Scene, page: &Page, up: bool, all: bool) {
-        let [id] = self.canvas.selection.as_slice() else {
-            return;
-        };
-        let Some(item) = scene.get(id) else {
-            return;
-        };
-        let last = item
-            .parent
-            .map_or(page.layers.len(), |i| scene.items[i].layer.children().len())
-            .saturating_sub(1);
-        let index = match (up, all) {
-            (true, true) => last,
-            (false, true) => 0,
-            (true, false) => (item.index + 1).min(last),
-            (false, false) => item.index.saturating_sub(1),
-        };
-        if item.index != index {
-            self.edit(
-                "Порядок слоёв",
-                vec![Operation::Reorder {
-                    id: id.clone(),
+        let mut orders = std::collections::BTreeMap::new();
+        let mut operations = Vec::new();
+        for (rank, item) in self.canvas.root_items(scene).enumerate() {
+            if item
+                .parent
+                .is_some_and(|p| scene.items[p].layer.component.source().is_some())
+            {
+                continue;
+            }
+            // Penpot берёт границу из исходного дерева, а вставляет уже после перестановок предыдущих слоёв.
+            let order = orders.entry(item.parent).or_insert_with(|| {
+                let count = item
+                    .parent
+                    .map_or(page.layers.len(), |i| scene.items[i].layer.children().len());
+                (0..count).collect::<Vec<_>>()
+            });
+            let Some(current) = order.iter().position(|&i| i == item.index) else {
+                continue;
+            };
+            let gap = match (up, all) {
+                (true, true) => order.len(),
+                (false, true) => rank,
+                (true, false) => item.index + 2,
+                (false, false) => item.index.saturating_sub(1),
+            }
+            .min(order.len());
+            let index = gap - usize::from(current < gap);
+            if current != index {
+                order.remove(current);
+                order.insert(index, item.index);
+                operations.push(Operation::Reorder {
+                    id: item.layer.id.clone(),
                     index,
-                }],
-                After::Stay,
-            );
+                });
+            }
+        }
+        if !operations.is_empty() {
+            self.edit("Порядок слоёв", operations, After::Stay);
         }
     }
 
@@ -282,7 +411,11 @@ impl Editor {
         }
         self.canvas.cancel();
         self.connection = None;
+        self.picker = None;
         self.canvas.tool = tool;
+        if !matches!(tool, Tool::Move | Tool::Pan | Tool::Comment) {
+            self.canvas.scale_content = false;
+        }
         if tool == Tool::Comment {
             self.rail = Rail::Comments;
         } else if self.rail == Rail::Comments {
@@ -296,7 +429,11 @@ impl Editor {
     }
 
     fn nudge(&mut self, scene: &Scene, key: Key, fast: bool) {
-        let step = if fast { 10.0 } else { 1.0 };
+        let managed = self
+            .canvas
+            .root_items(scene)
+            .any(|item| item.managed(scene));
+        let step = if fast && !managed { 10.0 } else { 1.0 };
         let (dx, dy) = match key {
             Key::ArrowUp => (0.0, -step),
             Key::ArrowDown => (0.0, step),
@@ -313,7 +450,9 @@ impl Editor {
             }) = &mut self.canvas.pending
             && *previous == ids
         {
-            *delta += offset;
+            if !managed {
+                *delta += offset;
+            }
             *queued += offset;
             return;
         }
@@ -324,17 +463,30 @@ impl Editor {
         if ids.is_empty() || !self.actor.can_edit() {
             return;
         }
-        let operations = ids
+        let managed = ids
             .iter()
-            .map(|id| crate::canvas::move_by(scene, id.clone(), delta.x, delta.y))
-            .collect();
+            .any(|id| scene.get(id).is_some_and(|item| item.managed(scene)));
+        let operations = if managed {
+            layout::steps(scene, &ids, delta)
+        } else {
+            ids.iter()
+                .map(|id| crate::canvas::move_by(scene, id.clone(), delta.x, delta.y))
+                .collect()
+        };
+        if operations.is_empty() {
+            return;
+        }
         if self.pending.is_none() {
             self.canvas.pending = Some(crate::canvas::Gesture::Move {
                 ids,
                 relocation: None,
                 feedback: [None; 2],
                 base: self.view.state.revision,
-                delta,
+                delta: if managed {
+                    eframe::egui::Vec2::ZERO
+                } else {
+                    delta
+                },
                 start: eframe::egui::Pos2::ZERO,
             });
         }
@@ -367,12 +519,24 @@ impl Editor {
 
     // Keep the grabbed layers stable and let Escape cancel the move before
     // closing a search. Display and snapping shortcuts remain available.
-    fn move_owns_key(&mut self, ctx: &Context) -> bool {
+    fn move_owns_key(&mut self, ctx: &Context, scene: &Scene) -> bool {
         if !matches!(
             self.canvas.gesture,
             Some(crate::canvas::Gesture::Move { .. })
         ) {
             return false;
+        }
+        // Alt+Escape оставляет перенос активным, одиночный Escape после отпускания Alt завершает его.
+        if self
+            .canvas
+            .relocation()
+            .is_some_and(crate::canvas::Relocation::copying)
+            && ctx.input_mut(|input| input.consume_key(input.modifiers, Key::Escape))
+        {
+            if !ctx.input(|input| input.modifiers.alt) {
+                self.finish_move(scene, false);
+            }
+            return true;
         }
         let [cancel, tab, enter] = ctx.input_mut(|input| {
             [Key::Escape, Key::Tab, Key::Enter].map(|key| input.consume_key(Modifiers::NONE, key))
@@ -388,7 +552,7 @@ impl Editor {
 
     pub(super) fn shortcuts(&mut self, ctx: &Context, scene: &Scene, page: &Page) {
         self.sync_path(scene, ctx);
-        if eframe::egui::Popup::is_any_open(ctx) {
+        if self.picker_shortcuts(ctx) || eframe::egui::Popup::is_any_open(ctx) {
             return;
         }
         if self.rail == Rail::Comments
@@ -404,10 +568,10 @@ impl Editor {
             return;
         }
         if self.connection.is_some()
-            || self.move_owns_key(ctx)
+            || self.move_owns_key(ctx, scene)
             || matches!(
                 self.canvas.gesture,
-                Some(crate::canvas::Gesture::Transform(_))
+                Some(crate::canvas::Gesture::Transform(_) | crate::canvas::Gesture::Spacing(_))
             )
         {
             if ctx.input(|input| input.key_pressed(Key::Escape)) {
@@ -420,6 +584,8 @@ impl Editor {
             || self.dialog.is_some()
             || self.inline.is_some()
             || ctx.egui_wants_keyboard_input()
+            || self.blur_swap_search(ctx)
+            || self.grid_shortcuts(ctx, scene, page)
         {
             return;
         }
@@ -442,26 +608,16 @@ impl Editor {
                 key,
                 modifiers,
                 pressed: true,
+                repeat,
                 ..
             } = event
-                && self.path_key(scene, key, modifiers)
+                && (self.path_key(scene, key, modifiers)
+                    || (repeat && key == Key::K && modifiers.is_none())
+                    || (!repeat && self.clipboard_key(ctx, key, modifiers)))
             {
                 continue;
             }
             match event {
-                Event::Key {
-                    key: key @ (Key::C | Key::V),
-                    modifiers,
-                    pressed: true,
-                    repeat: false,
-                    ..
-                } if modifiers.command && modifiers.alt && !modifiers.shift => {
-                    if key == Key::C {
-                        self.copy_properties(ctx);
-                    } else {
-                        self.request_properties(ctx);
-                    }
-                }
                 Event::Key {
                     key,
                     modifiers,
@@ -476,11 +632,29 @@ impl Editor {
                 } => self.key(ctx, key, modifiers, scene, page),
                 Event::Copy => self.copy_layers(ctx, scene, page, false),
                 Event::Cut => self.copy_layers(ctx, scene, page, true),
-                Event::Paste(text) => self.paste_clipboard(ctx, scene, page, text),
-                Event::PasteImage(image) => self.paste_image(ctx, scene, page, image),
+                Event::Paste(text) => self.paste_clipboard(ctx, text, false),
+                Event::PasteImage(image) => self.paste_image(ctx, image),
                 _ => (),
             }
         }
+    }
+
+    /// Обрабатывает сочетания, которые egui не переводит в события копирования и вставки.
+    fn clipboard_key(&mut self, ctx: &Context, key: Key, modifiers: Modifiers) -> bool {
+        if key == Key::C && modifiers == Modifiers::ALT | Modifiers::SHIFT {
+            self.copy_workspace_link(ctx);
+            return true;
+        }
+        if !modifiers.command {
+            return false;
+        }
+        match (key, modifiers.alt, modifiers.shift) {
+            (Key::C, true, false) => self.copy_properties(ctx),
+            (Key::V, true, false) => self.request_properties(ctx),
+            (Key::V, false, true) => self.request_replace_paste(ctx),
+            _ => return false,
+        }
+        true
     }
 
     pub(super) fn command(&mut self, key: Key, m: Modifiers, scene: &Scene, page: &Page) {
@@ -528,8 +702,8 @@ impl Editor {
             Key::ArrowUp | Key::ArrowDown => {
                 self.reorder(scene, page, key == Key::ArrowUp, m.shift);
             }
-            Key::Plus | Key::Equals => self.zoom = Some(Zoom::Exact(self.canvas.camera.zoom * 1.2)),
-            Key::Minus => self.zoom = Some(Zoom::Exact(self.canvas.camera.zoom / 1.2)),
+            Key::Plus | Key::Equals => self.zoom = Some(Zoom::Step(Camera::STEP)),
+            Key::Minus => self.zoom = Some(Zoom::Step(1. / Camera::STEP)),
             _ => (),
         }
     }
@@ -581,7 +755,12 @@ impl Editor {
             Key::G if m.shift => self.ungroup(scene, page),
             Key::G => self.prefix = Some(std::time::Instant::now()),
             Key::K if m.shift => self.open_import(),
+            Key::K if self.actor.can_edit() && page.library.is_none() => {
+                self.canvas.scale_content = !self.canvas.scale_content;
+            }
             Key::V | Key::I | Key::D if go => self.go_shortcut(ctx, key, scene, page),
+            Key::I if m.is_none() => self.begin_picker(ctx, page),
+            Key::F if !m.shift => self.toggle_isolation(scene),
             Key::F1 | Key::Questionmark => self.show_shortcuts(),
             Key::Slash if m.shift => self.show_shortcuts(),
             Key::Escape if self.close_layer_search() => (),
@@ -615,10 +794,10 @@ impl Editor {
                 self.nudge(scene, key, m.shift);
             }
             Key::Num0 if m.shift => self.zoom = Some(Zoom::Exact(1.0)),
-            Key::Num1 if m.shift => self.zoom = Some(Zoom::Fit),
+            Key::Num1 if m.shift => self.zoom = Some(Zoom::All),
             Key::Num2 if m.shift => self.zoom = Some(Zoom::Selected),
-            Key::Equals | Key::Plus => self.zoom = Some(Zoom::Exact(self.canvas.camera.zoom * 1.2)),
-            Key::Minus => self.zoom = Some(Zoom::Exact(self.canvas.camera.zoom / 1.2)),
+            Key::Equals | Key::Plus => self.zoom = Some(Zoom::Step(Camera::STEP)),
+            Key::Minus => self.zoom = Some(Zoom::Step(1. / Camera::STEP)),
             Key::Tab => {
                 // Tab already moves through layers when the canvas owns the keyboard.
                 ctx.memory_mut(|m| m.move_focus(eframe::egui::FocusDirection::None));

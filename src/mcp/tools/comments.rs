@@ -1,6 +1,7 @@
 use crate::mcp::Session;
 use etch_core::document::{Document, Layer, Page};
 use etch_core::protocol::{Anchor, Thread};
+use etch_core::team::Identity;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,6 +16,9 @@ pub(super) struct Comments {
     page: Option<String>,
     /// Use false for open discussions, true for resolved, omit for both.
     resolved: Option<bool>,
+    /// Only threads where the current user wrote a message, including replies.
+    #[serde(default)]
+    mine: bool,
     /// Case-insensitive substring in any message, including replies.
     query: Option<String>,
     /// Suppress message bodies. Open a single result using `get_thread` and its link.
@@ -28,8 +32,10 @@ pub(super) struct Comments {
 }
 
 impl Comments {
-    fn matches(&self, thread: &Thread, query: Option<&str>) -> bool {
+    /// Поиск и авторство могут относиться к разным репликам одной ветки.
+    fn matches(&self, thread: &Thread, query: Option<&str>, identity: &Identity) -> bool {
         self.resolved.is_none_or(|status| thread.resolved == status)
+            && (!self.mine || thread.includes_author(identity.role, identity.member.as_ref()))
             && query.is_none_or(|text| thread.find_message(text).is_some())
     }
 }
@@ -73,17 +79,19 @@ fn marker_pages<'a>(document: &'a Document, threads: &[&'a Thread]) -> HashMap<&
     found
 }
 
+/// Применяет фильтры ко всем веткам до выбора запрошенной порции.
 fn selected<'a>(
     document: &'a Document,
     threads: &'a [Thread],
     args: &Comments,
+    identity: &Identity,
 ) -> (Vec<(&'a Thread, Option<&'a Page>)>, usize) {
     let query = args.query.as_ref().map(|q| q.to_lowercase());
     let offset = args.offset.unwrap_or_default();
     let limit = args.limit.unwrap_or(usize::MAX);
     let matching = threads
         .iter()
-        .filter(|t| args.matches(t, query.as_deref()))
+        .filter(|t| args.matches(t, query.as_deref(), identity))
         .collect::<Vec<_>>();
     // Without a page filter no location check is needed to count skipped threads.
     let subset = if args.page.is_none() {
@@ -117,7 +125,12 @@ fn selected<'a>(
     )
 }
 
-pub(super) fn read(session: &mut Session, args: &Comments) -> Result<Value, String> {
+/// Читает обсуждения с учётом актуальной учётной записи клиента и позиции в журнале.
+pub(super) fn read(
+    session: &mut Session,
+    args: &Comments,
+    identity: &Identity,
+) -> Result<Value, String> {
     super::validate_search(args.limit, args.query.as_deref())?;
     let state = session.read(&args.document)?;
     if args
@@ -134,7 +147,7 @@ pub(super) fn read(session: &mut Session, args: &Comments) -> Result<Value, Stri
     {
         return Err("missing page".into());
     }
-    let (selected, total) = selected(&state.document, &state.threads, args);
+    let (selected, total) = selected(&state.document, &state.threads, args, identity);
     let mut threads = Vec::new();
     let mut scenes = HashMap::new();
     for (thread, page) in selected {

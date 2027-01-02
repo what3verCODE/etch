@@ -29,7 +29,7 @@ pub(super) fn project(center: Pos2, transform: Transform, point: Pos2) -> Pos2 {
     center + vec2(x, y)
 }
 
-pub(super) fn corners(rect: Rect, transform: Transform) -> [Pos2; 4] {
+pub fn corners(rect: Rect, transform: Transform) -> [Pos2; 4] {
     super::corners(rect).map(|p| project(rect.center(), transform, p))
 }
 
@@ -90,9 +90,11 @@ impl Paint {
             .get(&item.layer.id)
             .map(|texture| texture.rect(rect))
             .or_else(|| {
-                (item.layer.combination.is_boolean() || item.layer.has_stroke()).then(|| {
-                    canvas.screen(area, item.layer.paint_bounds(canvas.preview(scene, item)))
-                })
+                let layer = canvas.preview_layer(item);
+                (layer.combination.is_boolean()
+                    || layer.has_stroke()
+                    || matches!(&layer.kind, etch_core::document::Kind::Text {options,..} if options.growth == etch_core::text::Growth::Fixed))
+                    .then(|| canvas.screen(area, layer.paint_bounds(canvas.preview(scene, item))))
             });
         let orientation = canvas.orientation(scene, item);
         let extent = content.map_or_else(
@@ -237,6 +239,13 @@ impl Paint {
         }
     }
 
+    /// Подрезает края фотографии до поворота слоя и применения масок родителей.
+    pub fn windowed_mesh(&self, mesh: Mesh, rect: Rect) {
+        if rect.is_positive() {
+            self.mesh(clip_mask(mesh, &mask(rect, [0.; 4], Transform::default())));
+        }
+    }
+
     pub fn mesh(&self, mut mesh: Mesh) {
         if !self.transform.is_identity() {
             for vertex in &mut mesh.vertices {
@@ -274,18 +283,61 @@ fn clipped(mut mesh: Mesh, masks: &[Mask]) -> Mesh {
         if mesh.indices.is_empty() {
             break;
         }
-        mesh = clip_mask(&mesh, mask);
+        mesh = clip_mask(mesh, mask);
     }
     mesh
 }
 
-fn clip_mask(mesh: &Mesh, mask: &Mask) -> Mesh {
+/// Для выпуклой маски каждый бит отмечает сторону, за которую вышла вершина.
+/// Общие вершины соседних треугольников проверяются один раз.
+fn outside_edges(mask: &Mask, mesh: &Mesh) -> Vec<u64> {
+    let Mask::Convex(hull) = mask else {
+        return Vec::new();
+    };
+    // Для сложных контуров используем обычное отсечение по всем сторонам.
+    if hull.len() > u64::BITS as usize {
+        return Vec::new();
+    }
+    let bounds = mesh.calc_bounds();
+    let mut outside = vec![0; mesh.vertices.len()];
+    for (i, (&from, &to)) in hull.iter().zip(hull.iter().cycle().skip(1)).enumerate() {
+        // Проверяем угол рамки с минимальным знаковым расстоянием до прямой.
+        let corner = Pos2::new(
+            if to.y > from.y {
+                bounds.max.x
+            } else {
+                bounds.min.x
+            },
+            if to.x > from.x {
+                bounds.min.y
+            } else {
+                bounds.max.y
+            },
+        );
+        if cross(from, to, corner) >= 0. {
+            continue;
+        }
+        let bit = 1 << i;
+        for (code, vertex) in outside.iter_mut().zip(&mesh.vertices) {
+            if cross(from, to, vertex.pos) < 0. {
+                *code |= bit;
+            }
+        }
+    }
+    outside
+}
+
+/// Полностью видимые треугольники сохраняем без пересчёта координат и цвета.
+fn clip_mask(mesh: Mesh, mask: &Mask) -> Mesh {
+    let outside = outside_edges(mask, &mesh);
+    if !outside.is_empty() && outside.iter().all(|&bits| bits == 0) {
+        return mesh;
+    }
     let mut out = Mesh::with_texture(mesh.texture_id);
     let mut polygon = Vec::with_capacity(8);
     let mut scratch = Vec::with_capacity(8);
     for indices in mesh.triangles() {
         let triangle = indices.map(|i| mesh.vertices[i as usize]);
-        let bounds = Rect::from_points(&triangle.map(|v| v.pos));
         let mut part = |hull: &[Pos2]| {
             polygon.clear();
             polygon.extend(triangle);
@@ -309,8 +361,16 @@ fn clip_mask(mesh: &Mesh, mask: &Mask) -> Mesh {
             }
         };
         match mask {
+            Mask::Convex(hull) if !outside.is_empty() => {
+                let [a, b, c] = indices.map(|i| outside[i as usize]);
+                // Если все вершины за одной стороной, пересечения нет.
+                if a & b & c == 0 {
+                    part(if a | b | c == 0 { &[] } else { hull });
+                }
+            }
             Mask::Convex(hull) => part(hull),
             Mask::Triangles(triangles) => {
+                let bounds = Rect::from_points(&triangle.map(|v| v.pos));
                 for points in triangles {
                     if bounds.intersects(Rect::from_points(points)) {
                         part(points);
@@ -352,6 +412,120 @@ fn clip_edge(input: &[Vertex], out: &mut Vec<Vertex>, from: Pos2, to: Pos2) {
 mod tests {
     use super::*;
     use eframe::egui::{Color32, TextureId, pos2};
+
+    /// Внутренние текстурированные квадраты сохраняют общие вершины даже у границы маски.
+    #[test]
+    fn clipping_keeps_a_shared_quad_intact_and_rejects_an_entirely_outside_mesh() {
+        let bounds = Rect::from_min_max(pos2(0., 0.), pos2(100., 80.));
+        let mut mesh = Mesh::with_texture(TextureId::User(11));
+        mesh.add_rect_with_uv(
+            bounds,
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+            Color32::BLUE,
+        );
+        let contour = mask(bounds, [0.; 4], Transform::default());
+        let visible = clip_mask(mesh.clone(), &contour);
+        assert_eq!(visible.vertices, mesh.vertices);
+        assert_eq!(visible.indices, mesh.indices);
+        assert_eq!(visible.texture_id, mesh.texture_id);
+
+        for delta in [
+            vec2(0., 81.),
+            vec2(101., 0.),
+            vec2(0., -81.),
+            vec2(-101., 0.),
+        ] {
+            let frame = mask(bounds.translate(delta), [0.; 4], Transform::default());
+            let invisible = clip_mask(mesh.clone(), &frame);
+            assert_eq!(invisible.indices.len(), 0);
+            assert_eq!(invisible.vertices.len(), 0);
+        }
+    }
+
+    /// На сильно скруглённых досках число рёбер выходит за пределы битовой маски.
+    #[test]
+    fn clipping_against_a_large_rounded_board_preserves_the_last_curved_edge() {
+        let bounds = Rect::from_min_max(pos2(0., 0.), pos2(500., 500.));
+        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
+        let mut mesh = Mesh::with_texture(TextureId::User(11));
+        mesh.add_rect_with_uv(bounds, uv, Color32::WHITE);
+        let clipped = clip_mask(mesh, &mask(bounds, [170.; 4], Transform::default()));
+        assert!(clipped.is_valid());
+        assert_eq!(clipped.texture_id, TextureId::User(11));
+        let mut area = 0.;
+        for face in clipped.triangles() {
+            let [a, b, c] = face.map(|i| clipped.vertices[i as usize].pos);
+            area = cross(a, b, c).abs().mul_add(0.5, area);
+        }
+        let expected = ((4. - std::f32::consts::PI) * 170.).mul_add(-170., 500. * 500.);
+        assert!((area - expected).abs() < 27., "area {area}");
+        for vertex in &clipped.vertices {
+            let center = pos2(
+                vertex.pos.x.clamp(170., 330.),
+                vertex.pos.y.clamp(170., 330.),
+            );
+            assert!(vertex.pos.distance(center) <= 170.001);
+            assert!(vertex.uv.distance(vertex.pos / 500.) < 0.0001);
+        }
+    }
+
+    /// Проверяем площадь, цвет и UV при прохождении сетки через границы выпуклой маски.
+    #[test]
+    fn clipped_grid_preserves_the_mask_area_and_interpolated_texture() {
+        let mut source = Mesh::with_texture(TextureId::User(3));
+        for row in 0..=20_u8 {
+            for column in 0..=20_u8 {
+                let pos = pos2(f32::from(column), f32::from(row));
+                source.vertices.push(Vertex {
+                    pos,
+                    uv: pos / 20.,
+                    color: Color32::BLUE,
+                });
+            }
+        }
+        for y in 0..20 {
+            for x in 0..20 {
+                let a = y * 21 + x;
+                source.add_triangle(a, a + 1, a + 21);
+                source.add_triangle(a + 1, a + 22, a + 21);
+            }
+        }
+        let area = Rect::from_min_max(pos2(3.2, 4.1), pos2(16.8, 15.9));
+        let transform = Transform {
+            rotation: 12.,
+            flip_x: true,
+            flip_y: false,
+        };
+        let contour = mask(area, [3., 1., 5., 0.], transform);
+        let Mask::Convex(border) = &contour else {
+            panic!("convex rectangle")
+        };
+        let expected = border
+            .iter()
+            .zip(border.iter().cycle().skip(1))
+            .map(|(&from, &to)| cross(area.center(), from, to) / 2.)
+            .sum::<f32>();
+        let result = clipped(source, &[contour]);
+        let actual: f32 = result
+            .triangles()
+            .map(|ids| {
+                let [a, b, c] = ids.map(|i| result.vertices[i as usize].pos);
+                cross(a, b, c).abs() * 0.5
+            })
+            .sum();
+        assert!(
+            (actual - expected).abs() < 0.001,
+            "area {actual} vs {expected}"
+        );
+        assert_eq!(result.texture_id, TextureId::User(3));
+        assert!(
+            result
+                .vertices
+                .iter()
+                .all(|v| v.color == Color32::BLUE && v.uv.distance(v.pos / 20.) < 0.0001)
+        );
+    }
+
     #[test]
     fn asymmetric_image_clips_keep_texture_coordinates_and_follow_reflections() {
         let bounds = Rect::from_min_max(pos2(0., 0.), pos2(100., 80.));

@@ -1,0 +1,46 @@
+{
+  "normal": {
+    "width": {
+      "$type": "sizing",
+      "$value": "170px"
+    },
+    "accent": {
+      "$type": "color",
+      "$value": "#0088ff"
+    }
+  },
+  "compact": {
+    "width": {
+      "$type": "sizing",
+      "$value": "96px"
+    },
+    "accent": {
+      "$type": "color",
+      "$value": "#ff8800"
+    }
+  },
+  "$themes": [
+    {
+      "id": "00000000-0000-4040-8040-000000000001",
+      "name": "Normal",
+      "group": "Density",
+      "selectedTokenSets": {
+        "normal": "enabled"
+      }
+    },
+    {
+      "id": "00000000-0000-4040-8040-000000000002",
+      "name": "Compact",
+      "group": "Density",
+      "selectedTokenSets": {
+        "compact": "enabled"
+      }
+    }
+  ],
+  "$metadata": {
+    "tokenSetOrder": [
+      "normal",
+      "compact"
+    ]
+  }
+}

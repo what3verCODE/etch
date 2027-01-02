@@ -67,8 +67,13 @@ fn copy(source: &Document, id: &str) -> Document {
     let mut document = Document::new(id, &source.name, source.pages.clone());
     document.plugin_data.clone_from(&source.plugin_data);
     document.images = source.images.clone();
+    document
+        .deleted_components
+        .clone_from(&source.deleted_components);
+    document.colors = Arc::clone(&source.colors);
     document.typographies = Arc::clone(&source.typographies);
     document.tokens = Arc::clone(&source.tokens);
+    document.external_libraries = Arc::clone(&source.external_libraries);
     document
 }
 
@@ -150,6 +155,39 @@ mod tests {
     };
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn older_document_keeps_navigation_when_editing_a_caption_and_saving_again() {
+        let old = json!({"type":"etch/document","version":1,"document":{
+            "id":"studio","name":"Forma","pages":[{"id":"posters","name":"Афиша","background":"#E8E9EA",
+            "layers":[{"id":"listing","name":"Listing","kind":{"type":"board","children":[
+                {"id":"brand","name":"FORMA","kind":{"type":"text","text":"FORMA","size":17.0,"weight":700,"line_height":1.25,"tracking":0.0},
+                "bounds":{"x":45.0,"y":19.0,"width":84.2,"height":24.65},"fill":"#141416",
+                "fill_opacity":1.0,"opacity":1.0,"radius":0.0,"hidden":false,"locked":false,
+                "click":{"action":"navigate","target":"listing"}}]},
+                "bounds":{"x":0,"y":0,"width":360,"height":640},"fill":"#FFFFFF",
+                "fill_opacity":1.0,"opacity":1.0,"radius":0.0,"hidden":false,"locked":false}]}]
+        }});
+        let doc = read(old.to_string().as_bytes()).expect("legacy").document;
+        let change = Operation::set(
+            "brand".into(),
+            Properties {
+                text: Some("Studio".into()),
+                ..Properties::default()
+            },
+        );
+        let edited = doc.apply(&[change]).expect("edit").document;
+        let dir = tempfile::tempdir().expect("folder");
+        let path = dir.path().join("updated.etch");
+        save(&edited, &path).expect("save");
+        let reopened = read(fs::File::open(path).expect("file"))
+            .expect("reopen")
+            .document;
+        assert_eq!(reopened.pages, edited.pages);
+        let caption = reopened.layer("brand").expect("caption");
+        assert_eq!(caption.click.target(), Some("listing"));
+        assert!(matches!(&caption.kind, Kind::Text{text,..} if text=="Studio"));
+    }
 
     #[test]
     fn copied_libraries_keep_instances_and_become_editable_without_external_updates() {

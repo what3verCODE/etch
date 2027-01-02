@@ -1,10 +1,16 @@
 //! A component drag remains a preview until the pointer is released on a valid target.
 use super::composite::corners;
-use crate::{After, Editor, Library, View, canvas::Frame, inspect, style::ACCENT};
+use crate::{
+    After, Editor, Library, View,
+    canvas::{Frame, LayoutDrop},
+    inspect,
+    style::ACCENT,
+};
 use eframe::egui::{self, Color32, CursorIcon, Key, Pos2, Rect, Shape, Stroke, Ui, vec2};
 use etch_core::{
-    document::{Bounds, Kind, Layer, Page, new_id},
+    document::{Layer, Page, new_id},
     edit::Operation,
+    layout::ItemLayout,
     scene::{Item, Scene},
 };
 
@@ -14,7 +20,7 @@ pub struct ComponentDrag {
     page: String,
     component: String,
     frame: Frame,
-    absolute: bool,
+    item: ItemLayout,
 }
 
 impl ComponentDrag {
@@ -40,43 +46,18 @@ impl ComponentDrag {
                 bounds: view.template_bounds(main),
                 transform: main.transform,
             },
-            absolute: main.item.absolute,
+            item: main.item,
         }
     }
 
-    fn destination<'a>(
+    fn draw(
         &self,
-        scene: &'a Scene,
-        point: (f32, f32),
-    ) -> Result<Option<&'a Item>, &'static str> {
-        // A locked frame is a real target. Looking through it to a lower board
-        // or to the page would silently place the new component somewhere else.
-        let board = scene
-            .intersecting(Bounds::new(point.0, point.1, 0., 0.))
-            .filter(|item| {
-                matches!(item.layer.kind, Kind::Board { .. }) && item.contains(scene, point)
-            })
-            .max_by_key(|item| scene.index_of(&item.layer.id));
-        let Some(board) = board else { return Ok(None) };
-        if board.locked {
-            return Err("Доска заблокирована");
-        }
-        for item in std::iter::successors(Some(board), |item| item.parent.map(|n| &scene.items[n]))
-        {
-            if !item.layer.component.is_none() {
-                return Err("Внутрь компонента вставить нельзя");
-            }
-            if !item.layer.combination.is_plain() {
-                return Err("Доска внутри маски или объединения");
-            }
-        }
-        if !self.absolute && !board.layer.layout.is_free() {
-            return Err("Выбери доску без автораскладки");
-        }
-        Ok(Some(board))
-    }
-
-    fn draw(&self, ui: &Ui, editor: &Editor, pos: Pos2, parent: Option<&Item>) {
+        ui: &Ui,
+        editor: &Editor,
+        pos: Pos2,
+        parent: Option<&Item>,
+        slot: Option<&LayoutDrop>,
+    ) {
         let painter = ui.painter();
         if let Some(item) = parent {
             let frame = editor.canvas.screen(ui.max_rect(), item.bounds);
@@ -100,6 +81,9 @@ impl ComponentDrag {
             ACCENT.gamma_multiply(0.14),
             Stroke::new(1.5, ACCENT),
         ));
+        if let Some(slot) = slot {
+            slot.draw(&editor.canvas, painter, ui.max_rect());
+        }
         let anchor = Rect::from_points(&outline).center_bottom() + vec2(0., 18.);
         let label = format!(
             "{} × {}",
@@ -146,6 +130,7 @@ impl Editor {
         base: u64,
         component: &str,
         parent: &str,
+        slot: Option<(LayoutDrop, ItemLayout)>,
         (x, y): (f32, f32),
     ) {
         let id = new_id();
@@ -153,14 +138,18 @@ impl Editor {
             id: id.clone(),
             component: component.into(),
             parent: parent.into(),
-            index: None,
+            index: slot.as_ref().and_then(|(target, _)| target.index()),
             x,
             y,
         };
+        let mut operations = vec![op];
+        if let Some((target, item)) = slot {
+            target.assign(&mut operations, &id, item, &self.view.state.document);
+        }
         self.edit_at(
             base,
             "Вставить экземпляр",
-            vec![op],
+            operations,
             After::Select(vec![id]),
         );
     }
@@ -195,10 +184,10 @@ impl Editor {
             let target = if toolbar.contains(pos) || self.ruler(area, pos).is_some() {
                 Err("Перетащи на холст")
             } else {
-                drag.destination(scene, point)
+                LayoutDrop::destination(scene, point, drag.item.absolute)
             };
             match target {
-                Ok(parent) => {
+                Ok((parent, slot)) => {
                     ui.ctx().set_cursor_icon(CursorIcon::Copy);
                     if released {
                         let (x, y) = parent.map_or(point, |p| p.local(point));
@@ -207,10 +196,16 @@ impl Editor {
                             y - drag.frame.bounds.height / 2.,
                         );
                         let parent = parent.map_or(&page.id, |p| &p.layer.id);
-                        self.place_component(drag.base, &drag.component, parent, origin);
+                        self.place_component(
+                            drag.base,
+                            &drag.component,
+                            parent,
+                            slot.map(|target| (target, drag.item)),
+                            origin,
+                        );
                         return;
                     }
-                    drag.draw(ui, self, pos, parent);
+                    drag.draw(ui, self, pos, parent, slot.as_ref());
                 }
                 Err(reason) => {
                     forbidden(ui, pos, reason);

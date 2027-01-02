@@ -16,7 +16,7 @@ fn parents(scene: &Scene, from: Option<usize>) -> impl Iterator<Item = usize> + 
 pub fn selectable(item: &Item) -> bool {
     !item.locked
         && item.visible_bounds.is_some()
-        && !matches!(item.layer.kind, Kind::SvgDefinitions)
+        && !matches!(item.layer.kind, Kind::SvgDefinitions { .. })
 }
 
 impl Canvas {
@@ -94,7 +94,8 @@ impl Canvas {
         let mut containers = parents(scene, leaf.parent)
             .filter(|&i| {
                 let item = &scene.items[i];
-                selectable(item)
+                scene.get(&item.layer.id).is_some()
+                    && selectable(item)
                     && match item.layer.kind {
                         Kind::Group { .. } => true,
                         Kind::Board { .. } => {

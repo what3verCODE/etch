@@ -1,6 +1,6 @@
 //! Images are embedded once per referenced asset. Never open external paths or URLs.
 use etch_core::{
-    document::{Document, Kind, Layer, new_id, valid_id},
+    document::{Document, Layer, new_id, valid_id},
     edit::Operation,
     media::{MAX_BYTES, MAX_PIXELS, Raster},
 };
@@ -10,9 +10,7 @@ use std::{
 };
 
 fn referenced<'a>(layer: &'a Layer, ids: &mut BTreeSet<&'a str>) {
-    if let Kind::Image { asset, .. } = &layer.kind {
-        ids.insert(asset);
-    }
+    ids.extend(layer.image_assets());
     for child in layer.children() {
         referenced(child, ids);
     }

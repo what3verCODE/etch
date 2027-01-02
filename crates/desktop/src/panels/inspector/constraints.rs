@@ -7,7 +7,11 @@ use etch_core::{
     scene::Item,
 };
 
-fn common<T: Copy + PartialEq>(items: &[&Item], value: impl Fn(&Item) -> T) -> Option<T> {
+/// Возвращает общее поле выбранных слоёв или отсутствие значения при различии.
+pub(in crate::panels) fn common<T: Copy + PartialEq>(
+    items: &[&Item],
+    value: impl Fn(&Item) -> T,
+) -> Option<T> {
     let (first, rest) = items.split_first()?;
     let first = value(first);
     rest.iter()

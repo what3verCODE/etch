@@ -14,13 +14,15 @@ pub const HELP: &str =
     "etch [--profile DIR] [--role designer|agent|commenter|viewer|spectator] [COMMAND]
   --document ID [--page ID | --layer ID]  open a document, a page or a specific layer
   --thread LINK                       open an etch:// comment at its current position
+  LINK                                open a copied etch:// page, board or comment link
   FILE.etch | FILE.penpot             preview in a window before creating a copy
   --benchmark                         open the 10,100-layer scene
   --measure                           run the route on --benchmark or --document ID --layer ID
   --measure-open                      report startup timings and close without editing
   mcp                                 run an MCP stdio client
   serve                               start the local document service
-  import FILE.penpot [--file ID]      preview the import without writing
+  import FILE.penpot [--file ID]      preview the import or list files when a choice is required
+         [--library FILE.penpot ...]  supply a missing Penpot library (repeat for more archives)
   import FILE.svg                     preview an editable SVG board
   import FILE.etch                    preview an independent editable copy
          [--apply [--project ID] [--accept-losses]]  create a new editable document
@@ -46,13 +48,27 @@ pub fn run(
     let path = PathBuf::from(args.next().ok_or("expected file path")?);
     if cmd == "import" {
         let mut selected = None;
+        let mut libraries = Vec::new();
         let mut project = None;
         let mut apply = false;
         let mut losses = false;
         while let Some(flag) = args.next() {
             match flag.to_str() {
-                Some("--file") => selected = Some(value(args.next())?),
+                Some("--file") if selected.is_none() => selected = Some(value(args.next())?),
+                Some("--library") => {
+                    let library = PathBuf::from(args.next().ok_or("expected library path")?);
+                    if libraries.len() >= penpot::MAX_LIBRARIES
+                        || libraries.contains(&library)
+                        || library == path
+                    {
+                        return Err("duplicate or excessive library archive".into());
+                    }
+                    libraries.push(library);
+                }
                 Some("--project") if project.is_none() => project = Some(value(args.next())?),
+                Some("--file" | "--project") => {
+                    return Err("select only one file and project".into());
+                }
                 Some("--apply") => apply = true,
                 Some("--accept-losses") => losses = true,
                 _ => return Err("unknown import option, see --help".into()),
@@ -69,6 +85,9 @@ pub fn run(
         let is_etch = path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("etch"));
+        if (is_svg || is_etch) && !libraries.is_empty() {
+            return Err("--library applies only to Penpot archives".into());
+        }
         if (is_svg || is_etch) && selected.is_some() {
             return Err("--file applies only to Penpot archives".into());
         }
@@ -91,7 +110,18 @@ pub fn run(
                 !preview.report.issues.is_empty(),
             )
         } else {
-            let preview = penpot::read(source, selected.as_deref())?;
+            let package = penpot::Package::open(source)?;
+            if selected.is_none() && package.default_file().is_none() {
+                let choices =
+                    serde_json::json!({"selection_required": true, "files": package.files()});
+                println!("{choices}");
+                if apply {
+                    return Err("select a document with --file ID before importing".into());
+                }
+                return Ok(());
+            }
+            let sources = open_libraries(&libraries)?;
+            let preview = package.preview_with_libraries(selected.as_deref(), sources)?;
             (
                 preview.document,
                 serde_json::to_string(&preview.report),
@@ -113,6 +143,18 @@ pub fn run(
         export(&path, args, profile, actor)?;
     }
     Ok(())
+}
+
+/// Открывает только перечисленные пользователем экспорты после выбора основного документа.
+fn open_libraries(paths: &[PathBuf]) -> Result<Vec<BufReader<File>>, String> {
+    paths
+        .iter()
+        .map(|file| {
+            File::open(file)
+                .map(BufReader::new)
+                .map_err(|why| format!("cannot open library: {why}"))
+        })
+        .collect()
 }
 
 fn import_document(

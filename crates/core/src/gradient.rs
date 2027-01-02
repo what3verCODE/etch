@@ -3,6 +3,21 @@ use crate::document::{Bounds, Kind, Layer, rgb};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FillHit {
+    #[default]
+    Visible,
+    Transparent,
+}
+
+impl FillHit {
+    #[must_use]
+    pub const fn is_visible(&self) -> bool {
+        matches!(self, Self::Visible)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Gradient {
@@ -45,6 +60,8 @@ pub struct Fill {
     pub opacity: f32,
     #[serde(default, skip_serializing_if = "Gradient::is_none")]
     pub gradient: Gradient,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<Box<crate::media::Image>>,
 }
 
 impl Fill {
@@ -54,11 +71,18 @@ impl Fill {
     pub fn valid(&self) -> bool {
         rgb(&self.color).is_some()
             && (0.0..=1.).contains(&self.opacity)
-            && self.gradient.ramp().is_none_or(Ramp::valid)
+            && self.gradient.valid()
+            && (self.image.is_none() || self.gradient.is_none())
     }
 }
 
 impl Layer {
+    /// Текст принимает градиент на слое или фрагменте независимо от стека заливок фигур.
+    #[must_use]
+    pub const fn supports_gradient(&self) -> bool {
+        self.kind.supports_gradient()
+    }
+
     #[must_use]
     pub const fn supports_additional_fills(&self) -> bool {
         self.kind.supports_paints()
@@ -70,7 +94,13 @@ impl Layer {
             color: self.fill.clone(),
             opacity: self.fill_opacity,
             gradient: self.gradient.clone(),
+            image: self.primary_image().map(crate::media::Image::copy_of),
         }
+    }
+
+    #[must_use]
+    pub fn hits_fill(&self) -> bool {
+        self.fill_hit == FillHit::Transparent || self.has_fill()
     }
 
     #[must_use]
@@ -88,7 +118,15 @@ impl Layer {
     }
 
     pub(crate) fn validate_fills(&self) -> Result<(), String> {
-        if !self.gradient.valid_for(&self.kind) {
+        if self.fill_image.is_some()
+            && (!self.supports_additional_fills()
+                || matches!(self.kind, Kind::Rectangle | Kind::Image { .. }))
+        {
+            return Err(format!("invalid image fill on {}", self.id));
+        }
+        if !self.gradient.valid_for(&self.kind)
+            || (!self.gradient.is_none() && self.primary_image().is_some())
+        {
             return Err(format!("invalid gradient on {}", self.id));
         }
         if !self.additional_fills.is_empty()
@@ -103,10 +141,15 @@ impl Layer {
 }
 
 impl Kind {
+    const fn supports_gradient(&self) -> bool {
+        self.supports_paints() || matches!(self, Self::Text { .. })
+    }
+
     const fn supports_paints(&self) -> bool {
         matches!(
             self,
             Self::Rectangle
+                | Self::Image { .. }
                 | Self::Ellipse
                 | Self::Board { .. }
                 | Self::Path { .. }
@@ -129,10 +172,15 @@ impl Gradient {
         }
     }
 
+    /// Проверяет геометрию градиента и точки цвета независимо от назначения краски.
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        self.ramp().is_none_or(Ramp::valid)
+    }
+
     #[must_use]
     pub fn valid_for(&self, kind: &Kind) -> bool {
-        self.ramp()
-            .is_none_or(|r| kind.supports_paints() && r.valid())
+        self.is_none() || (kind.supports_gradient() && self.valid())
     }
 
     /// The horizontal coordinate is the linear color position. For a radial

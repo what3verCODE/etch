@@ -1,13 +1,16 @@
-use super::{Canvas, Frame, Handle, handles::rotation, local_preview};
+use super::{Canvas, Frame, Handle, handles::rotation, local_preview, preview::FlowPreview};
 use eframe::egui::{Modifiers, Pos2, Rect};
 use etch_core::{
     document::{Bounds, Layer},
     edit::{Operation, Properties},
+    layout::Sizing,
+    media::Fit,
+    protocol::Snapshot,
     scene::{Item, Scene},
     tokens::Slot,
     transform::Transform,
 };
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 
 pub struct Drag {
     pub base: u64,
@@ -17,11 +20,63 @@ pub struct Drag {
     start: Pos2,
     center: Pos2,
     uniform: bool,
+    scale_content: bool,
     multiple: bool,
+    images: Vec<ImageWindow>,
     parts: Vec<Part>,
     by_id: HashMap<String, usize>,
     layouts: Vec<String>,
-    flow_bounds: HashMap<String, Bounds>,
+    pub(super) flow: FlowPreview,
+}
+
+/// Положение картинки до начала изменения рамки, в неповёрнутых осях слоя.
+struct ImageWindow {
+    index: usize,
+    fit: Option<Fit>,
+    frame: Bounds,
+    keep: bool,
+}
+
+impl ImageWindow {
+    /// При заполнении сохраняется само окно, при вписывании — занятая пикселями часть.
+    fn new(item: &Item, state: &Snapshot, index: usize, (asset, fit): (&str, Fit)) -> Option<Self> {
+        let frame = match fit {
+            Fit::Contain | Fit::Crop(_) => {
+                state.document.images.get(asset)?.frame(item.bounds, fit)
+            }
+            Fit::Cover | Fit::Stretch | Fit::Window { .. } => fit.destination(item.bounds),
+        };
+        Some(Self {
+            index,
+            fit: None,
+            frame,
+            keep: matches!(
+                fit,
+                Fit::Cover
+                    | Fit::Window {
+                        keep_aspect_ratio: true,
+                        ..
+                    }
+            ),
+        })
+    }
+
+    /// Возвращает координаты исходного фото в новой рамке, в том числе после поворота или отражения.
+    fn crop(&self, before: Frame, after: Frame) -> Result<Fit, String> {
+        let (x, y) = before.bounds.center();
+        let (cx, cy) = after.bounds.center();
+        let (dx, dy) = before.transform.inverse().vector((cx - x, cy - y));
+        let shift_x = (before.bounds.width - after.bounds.width).mul_add(0.5, dx);
+        let shift_y = (before.bounds.height - after.bounds.height).mul_add(0.5, dy);
+        let relative = Bounds::new(
+            (self.frame.x - before.bounds.x - shift_x) / after.bounds.width,
+            (self.frame.y - before.bounds.y - shift_y) / after.bounds.height,
+            self.frame.width / after.bounds.width,
+            self.frame.height / after.bounds.height,
+        );
+        Fit::window(relative, self.keep)
+            .map_err(|_| "Слишком большая разница размеров изображения и рамки".into())
+    }
 }
 
 struct Part {
@@ -46,17 +101,6 @@ fn layout_roots(layer: &Layer, roots: &mut Vec<String>) {
     }
 }
 
-fn record_layout(before: &Layer, after: &Layer, changes: &mut HashMap<String, Bounds>) {
-    for (old, new) in before.children().iter().zip(after.children()) {
-        if !Arc::ptr_eq(old, new) {
-            if old.bounds != new.bounds {
-                changes.insert(new.id.clone(), new.bounds);
-            }
-            record_layout(old, new, changes);
-        }
-    }
-}
-
 impl Drag {
     pub fn begin(
         canvas: &Canvas,
@@ -65,27 +109,38 @@ impl Drag {
         start: Pos2,
         frame: Frame,
         handle: Handle,
-        base: u64,
+        state: &Snapshot,
     ) -> Result<Self, &'static str> {
         let mut drag = Self {
-            base,
+            base: state.revision,
             handle,
             frame,
             initial: frame,
             start,
             center: canvas.screen(area, frame.bounds).center(),
             uniform: false,
+            scale_content: canvas.scale_content && matches!(handle, Handle::Resize(_)),
             multiple: canvas.selection.len() > 1,
+            images: Vec::new(),
             parts: Vec::new(),
             by_id: HashMap::new(),
             layouts: Vec::new(),
-            flow_bounds: HashMap::new(),
+            flow: FlowPreview::default(),
         };
-        for id in &canvas.selection {
-            let item = scene.get(id).ok_or("Слой уже удалён")?;
+        for item in canvas.root_items(scene) {
             drag.include(item)?;
             if matches!(handle, Handle::Resize(_)) {
-                layout_roots(&item.layer, &mut drag.layouts);
+                if !drag.multiple {
+                    drag.images = item
+                        .layer
+                        .paint_images()
+                        .enumerate()
+                        .filter_map(|(index, paint)| ImageWindow::new(item, state, index, paint?))
+                        .collect();
+                }
+                if !drag.scale_content {
+                    layout_roots(&item.layer, &mut drag.layouts);
+                }
             }
         }
         if drag.parts.len() > 2 {
@@ -136,6 +191,12 @@ impl Drag {
     }
 
     pub fn world(&self, scene: &Scene, item: &Item) -> Frame {
+        if let Some(bounds) = self.flow.bounds(item) {
+            return Frame {
+                bounds,
+                transform: item.transform,
+            };
+        }
         if let Some(part) = self.part(&item.layer.id) {
             return part.world;
         }
@@ -150,17 +211,18 @@ impl Drag {
         // Preview only the visible children. The document writes the actual
         // changes once for the whole subtree on release.
         let local = Frame {
-            bounds: self
-                .flow_bounds
-                .get(&item.layer.id)
-                .copied()
-                .unwrap_or_else(|| {
-                    item.layer
-                        .within_resized_parent(&parent.layer, frame.bounds)
-                }),
+            bounds: item
+                .layer
+                .within_resized_parent(&parent.layer, frame.bounds),
             transform: item.layer.transform,
         };
         frame.child(local)
+    }
+
+    /// Предпросмотр картинки должен совпадать с единственной операцией при отпускании.
+    pub fn image_fit(&self, id: &str, index: usize) -> Option<Fit> {
+        self.part(id)?;
+        self.images.iter().find(|image| image.index == index)?.fit
     }
 
     pub fn motion(
@@ -184,16 +246,36 @@ impl Drag {
                 }
             }
             Handle::Resize(side) => {
-                keys.shift |= self.uniform;
-                self.initial
-                    .resized(side, (point - self.start) / zoom, keys, snap)
+                keys.shift |= self.uniform || self.scale_content;
+                let mut delta = (point - self.start) / zoom;
+                // В режиме K Alt меняет начало отсчёта на центр, но не удваивает приращение.
+                if self.scale_content && keys.alt {
+                    delta *= 0.5;
+                }
+                let mut next = self.initial.resized(side, delta, keys, snap);
+                if self.scale_content
+                    && keys.alt
+                    && snap
+                    && next != self.initial
+                    && next.transform.is_identity()
+                {
+                    next.bounds.x = next.bounds.x.round();
+                    next.bounds.y = next.bounds.y.round();
+                }
+                next
             }
         };
-        if self.frame == frame {
+        let cropping = keys.command && !self.images.is_empty() && self.initial != frame;
+        if self.frame == frame
+            && self.images.first().is_some_and(|image| image.fit.is_some()) == cropping
+        {
             return Ok(());
         }
         self.frame = frame;
-        self.flow_bounds.clear();
+        for image in &mut self.images {
+            image.fit = None;
+        }
+        self.flow.clear();
         for part in &mut self.parts {
             let Some(item) = scene.get(&part.id) else {
                 continue;
@@ -203,33 +285,135 @@ impl Drag {
                 part.local = Frame::local(item);
             } else {
                 part.update_root(scene, item, self.initial, self.frame, self.multiple);
+                if cropping {
+                    for image in &mut self.images {
+                        image.fit = Some(image.crop(self.initial, part.world)?);
+                    }
+                }
             }
+        }
+        if self.scale_content {
+            return self.preview_scale(scene);
+        }
+        if !self.multiple
+            && matches!(self.handle, Handle::Resize(_))
+            && let Some(part) = self.parts.first()
+            && let Some(item) = scene.get(&part.id)
+            && item.managed(scene)
+        {
+            let resized = resize_preview(item, part.local.bounds)?;
+            self.flow.arrange(scene, item, resized)?;
+            if let Some(bounds) = self.flow.bounds(item) {
+                self.frame.bounds = bounds;
+            }
+            return Ok(());
         }
         for id in &self.layouts {
             let item = scene
                 .get(id)
                 .ok_or_else(|| format!("Доска {id} уже удалена"))?;
-            let bounds = self.world(scene, item).bounds;
+            let frame = self.world(scene, item);
+            let bounds = frame.bounds;
             if bounds.width.to_bits() != item.bounds.width.to_bits()
                 || bounds.height.to_bits() != item.bounds.height.to_bits()
             {
-                let preview = item.layer.preview_resize(bounds.width, bounds.height)?;
-                record_layout(&item.layer, &preview, &mut self.flow_bounds);
+                let preview = resize_preview(item, bounds)?;
+                self.flow.record(frame, &std::sync::Arc::new(preview));
             }
         }
         Ok(())
     }
 
+    fn preview_scale(&mut self, scene: &Scene) -> Result<(), String> {
+        if self.frame == self.initial {
+            return Ok(());
+        }
+        for part in &self.parts {
+            let item = scene.get(&part.id).ok_or("Слой уже удалён")?;
+            let factor = part.local.bounds.width / item.layer.bounds.width;
+            let mut scaled = item.layer.preview_scale(factor)?;
+            scaled.bounds = part.local.bounds;
+            if item.managed(scene) {
+                self.flow.arrange(scene, item, scaled)?;
+                if let Some(bounds) = self.flow.bounds(item) {
+                    self.frame.bounds = bounds;
+                }
+            } else {
+                self.flow.record(part.world, &std::sync::Arc::new(scaled));
+            }
+        }
+        Ok(())
+    }
+
+    /// Фиксирует окна всех фотографий при изменении рамки или пропорциональном масштабе.
+    fn apply_crops(&self, layer: &Layer, fields: &mut Properties) {
+        for image in &self.images {
+            if let Some(fit) = image.fit {
+                if image.index == 0 {
+                    fields.fit = Some(fit);
+                } else if let Some(photo) = fields
+                    .additional_fills
+                    .get_or_insert_with(|| layer.additional_fills.clone())
+                    .get_mut(image.index - 1)
+                    .and_then(|fill| fill.image.as_mut())
+                {
+                    photo.fit = fit;
+                }
+            }
+        }
+    }
+
+    fn scale_operations(&self, scene: &Scene) -> Vec<Operation> {
+        let mut operations = Vec::new();
+        for part in &self.parts {
+            let Some(item) = scene.get(&part.id) else {
+                return Vec::new();
+            };
+            let fields = part.fields(item);
+            if fields.width.is_none() && fields.height.is_none() {
+                continue;
+            }
+            operations.push(Operation::Scale {
+                id: part.id.clone(),
+                factor: part.local.bounds.width / item.layer.bounds.width,
+                x: fields.x,
+                y: fields.y,
+            });
+            let mut crops = Properties::default();
+            self.apply_crops(&item.layer, &mut crops);
+            if crops.fit.is_some() || crops.additional_fills.is_some() {
+                operations.push(Operation::set(part.id.clone(), crops));
+            }
+        }
+        operations
+    }
+
     pub fn operations(&self, scene: &Scene) -> Vec<Operation> {
+        if self.scale_content {
+            return self.scale_operations(scene);
+        }
         self.parts
             .iter()
             .filter_map(|part| {
                 let item = scene.get(&part.id)?;
-                let fields = part.fields(item);
+                let mut fields = part.fields(item);
+                self.apply_crops(&item.layer, &mut fields);
                 (fields != Properties::default()).then(|| Operation::set(part.id.clone(), fields))
             })
             .collect()
     }
+}
+
+/// Редактирование рамки фиксирует только действительно изменённые оси.
+fn resize_preview(item: &Item, bounds: Bounds) -> Result<Layer, String> {
+    let mut layer = (*item.layer).clone();
+    if item.bounds.width.to_bits() != bounds.width.to_bits() {
+        layer.item.width = Sizing::Fixed;
+    }
+    if item.bounds.height.to_bits() != bounds.height.to_bits() {
+        layer.item.height = Sizing::Fixed;
+    }
+    layer.preview_resize(bounds.width, bounds.height)
 }
 
 fn scaled(frame: Frame, initial: Bounds, target: Bounds) -> Bounds {

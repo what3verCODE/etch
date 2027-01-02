@@ -151,7 +151,7 @@ impl List {
         let current = &view.state.document.pages[page_index].id;
         for (index, thread) in view.state.threads.iter().enumerate().rev() {
             if self.status.includes(thread.resolved)
-                && (!self.mine || thread.messages.iter().any(|m| m.authored_by(actor, member)))
+                && (!self.mine || thread.includes_author(actor, member))
                 && let Some(message) = thread.find_message(&query)
                 && (!self.current_page || page(view, thread).is_some_and(|p| p.id == *current))
             {

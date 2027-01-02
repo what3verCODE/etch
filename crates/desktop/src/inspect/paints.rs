@@ -6,18 +6,42 @@ use etch_core::{
 };
 
 const fn painted(layer: &Layer) -> bool {
-    !matches!(layer.kind, Kind::Group { .. } | Kind::SvgDefinitions)
+    !matches!(layer.kind, Kind::Group { .. } | Kind::SvgDefinitions { .. })
         || layer.combination.is_boolean()
 }
 
 pub fn fills(layer: &Layer) -> impl Iterator<Item = (&str, f32, &Gradient)> {
-    let enabled = painted(layer) && !matches!(layer.kind, Kind::Image { .. });
-    layer.fills().filter(move |(_, opacity, gradient)| {
-        enabled
-            && *opacity > 0.
-            && gradient
-                .ramp()
-                .is_none_or(|ramp| ramp.stops.iter().any(|stop| stop.opacity > 0.))
+    let enabled = painted(layer);
+    layer
+        .fills()
+        .zip(layer.paint_images())
+        .filter_map(|(paint, image)| image.is_none().then_some(paint))
+        .filter(move |(_, opacity, gradient)| {
+            enabled
+                && *opacity > 0.
+                && gradient
+                    .ramp()
+                    .is_none_or(|ramp| ramp.stops.iter().any(|stop| stop.opacity > 0.))
+        })
+}
+
+/// Цвета отдельных диапазонов не должны попадать в список фонов CSS всего блока.
+pub fn fragment_paints(layer: &Layer) -> impl Iterator<Item = (&str, f32, &Gradient)> {
+    let ranges = match &layer.kind {
+        Kind::Text { ranges, .. } => ranges.as_slice(),
+        _ => &[],
+    };
+    ranges.iter().filter_map(|range| {
+        let local = &range.style;
+        let opacity = local.fill_opacity.unwrap_or(layer.fill_opacity);
+        if opacity <= 0. || (local.fill.is_none() && local.gradient.is_none()) {
+            return None;
+        }
+        Some((
+            local.fill.as_deref().unwrap_or(&layer.fill),
+            opacity,
+            &local.gradient,
+        ))
     })
 }
 
@@ -34,20 +58,25 @@ pub(super) fn detail(stroke: &Stroke) -> String {
         Alignment::Center => "По центру",
         Alignment::Outer => "Снаружи",
     };
+    let widths = if stroke.uneven() {
+        stroke.widths().map(decimal).join(" / ")
+    } else {
+        decimal(stroke.width)
+    };
     let style = match stroke.pattern {
         Pattern::Solid => "Сплошная".to_owned(),
         Pattern::Dotted => "Точки".into(),
         Pattern::Dashed { dash, gap } => {
-            let automatic = stroke.width + 10.;
-            format!(
-                "Пунктир {} / {}",
-                decimal(dash.unwrap_or(automatic)),
-                decimal(gap.unwrap_or(automatic))
-            )
+            let length = |run: Option<f32>| match run {
+                Some(n) => decimal(n),
+                None if stroke.uneven() => "авто".to_owned(),
+                None => decimal(stroke.width + 10.),
+            };
+            format!("Пунктир {} / {}", length(dash), length(gap))
         }
         Pattern::Mixed => "Смешанная".into(),
     };
-    format!("{} px · {side} · {style}", decimal(stroke.width))
+    format!("{widths} px · {side} · {style}")
 }
 
 impl Editor {
@@ -83,39 +112,44 @@ impl Editor {
         false
     }
 
+    /// Показывает доступные для копирования цвета с учётом непрозрачности всей краски.
+    fn paint_colors(&self, ui: &mut Ui, color: &str, opacity: f32, gradient: &Gradient) -> bool {
+        let mut copied = false;
+        if let Some(ramp) = gradient.ramp() {
+            let name = if matches!(gradient, Gradient::Linear(_)) {
+                "Линейный"
+            } else {
+                "Радиальный"
+            };
+            ui.label(format!("{name} · {}%", decimal(opacity * 100.)));
+            for (j, stop) in ramp.stops.iter().enumerate() {
+                ui.push_id(j, |ui| {
+                    copied |= self.chip(ui, &stop.color, stop.opacity * opacity, Some(stop.offset));
+                });
+            }
+        } else {
+            copied |= self.chip(ui, color, opacity, None);
+        }
+        copied
+    }
+
     pub(super) fn paint_chips(&self, ui: &mut Ui, layer: &Layer) -> bool {
         let mut copied = false;
-        for (i, (color, opacity, gradient)) in fills(layer).enumerate() {
+        for (i, (color, opacity, gradient)) in
+            fills(layer).chain(fragment_paints(layer)).enumerate()
+        {
             if i == 0 {
                 ui.separator();
                 ui.colored_label(self.colors.dim, "ЗАЛИВКИ");
             }
             ui.push_id(("inspect-fill", i), |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if let Some(ramp) = gradient.ramp() {
-                        let name = if matches!(gradient, Gradient::Linear(_)) {
-                            "Линейный"
-                        } else {
-                            "Радиальный"
-                        };
-                        ui.label(format!("{name} · {}%", decimal(opacity * 100.)));
-                        for (j, stop) in ramp.stops.iter().enumerate() {
-                            ui.push_id(j, |ui| {
-                                copied |= self.chip(
-                                    ui,
-                                    &stop.color,
-                                    stop.opacity * opacity,
-                                    Some(stop.offset),
-                                );
-                            });
-                        }
-                    } else {
-                        copied |= self.chip(ui, color, opacity, None);
-                    }
+                    copied |= self.paint_colors(ui, color, opacity, gradient);
                 });
             });
         }
         let mut patterned = false;
+        let mut gradient = false;
         let mut count = 0;
         for (i, stroke) in outlines(layer).enumerate() {
             if i == 0 {
@@ -124,12 +158,24 @@ impl Editor {
             }
             ui.push_id(("inspect-stroke", i), |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    copied |= self.chip(ui, &stroke.color, stroke.opacity, None);
+                    if stroke.image.is_some() {
+                        ui.label(format!("Изображение · {}%", decimal(stroke.opacity * 100.)));
+                    } else {
+                        copied |=
+                            self.paint_colors(ui, &stroke.color, stroke.opacity, &stroke.gradient);
+                    }
                     ui.weak(detail(stroke));
                 });
             });
             count += 1;
             patterned |= stroke.pattern != Pattern::Solid;
+            gradient |= !stroke.gradient.is_none();
+        }
+        if gradient {
+            ui.colored_label(
+                self.colors.dim,
+                "Для точной передачи градиентных обводок и скруглений используй SVG.",
+            );
         }
         if patterned {
             let hint = if count > 1 {

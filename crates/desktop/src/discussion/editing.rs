@@ -125,7 +125,7 @@ impl Correction {
         ui.horizontal_wrapped(|ui| {
             let save = ui
                 .add_enabled(ready, egui::Button::new("Сохранить правку"))
-                .on_hover_text("Ctrl+Enter")
+                .on_hover_text(crate::style::shortcut(ui, Modifiers::COMMAND, Key::Enter))
                 .clicked();
             if ready && (save || enter) {
                 Some(Decision::Save)

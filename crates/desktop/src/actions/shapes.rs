@@ -1,6 +1,6 @@
 use super::Wrapper;
 use crate::Editor;
-use eframe::egui::{ComboBox, Ui};
+use eframe::egui::{ComboBox, Key, KeyboardShortcut, Modifiers, Ui};
 use etch_core::{
     combination::Combination,
     document::{Kind, Layer, Page},
@@ -9,13 +9,38 @@ use etch_core::{
     scene::Scene,
 };
 
-const MODES: [(Combination, &str, &str); 6] = [
-    (Combination::Plain, "Группа", "Ctrl+Shift+M"),
-    (Combination::Mask, "Маска", "Ctrl+M"),
-    (Combination::Union, "Объединение", "Ctrl+Alt+U"),
-    (Combination::Difference, "Вычитание", "Ctrl+Alt+D"),
-    (Combination::Intersection, "Пересечение", "Ctrl+Alt+I"),
-    (Combination::Exclude, "Исключение", "Ctrl+Alt+E"),
+const COMMAND_ALT: Modifiers = Modifiers::COMMAND.plus(Modifiers::ALT);
+const MODES: [(Combination, &str, KeyboardShortcut); 6] = [
+    (
+        Combination::Plain,
+        "Группа",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::M),
+    ),
+    (
+        Combination::Mask,
+        "Маска",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::M),
+    ),
+    (
+        Combination::Union,
+        "Объединение",
+        KeyboardShortcut::new(COMMAND_ALT, Key::U),
+    ),
+    (
+        Combination::Difference,
+        "Вычитание",
+        KeyboardShortcut::new(COMMAND_ALT, Key::D),
+    ),
+    (
+        Combination::Intersection,
+        "Пересечение",
+        KeyboardShortcut::new(COMMAND_ALT, Key::I),
+    ),
+    (
+        Combination::Exclude,
+        "Исключение",
+        KeyboardShortcut::new(COMMAND_ALT, Key::E),
+    ),
 ];
 
 pub fn name(mode: Combination) -> &'static str {
@@ -98,6 +123,37 @@ impl Editor {
         self.set(&layer.id, fields);
     }
 
+    /// Команда на панели свойств и в контекстном меню преобразует верхние выбранные слои одной правкой.
+    pub(crate) fn flatten_button(&mut self, ui: &mut Ui, scene: &Scene, menu: bool) {
+        if self.canvas.path.is_some()
+            || self.canvas.selection.is_empty()
+            || !self.canvas.selection.iter().all(|id| {
+                let Some(item) = scene.get(id) else {
+                    return false;
+                };
+                !item.locked
+                    && item.layer.can_flatten()
+                    && (!menu
+                        || self.canvas.selection.len() == 1
+                        || !matches!(item.layer.kind, Kind::Path { .. }))
+            })
+        {
+            return;
+        }
+        if ui.button("Flatten").clicked() {
+            let operations = self
+                .canvas
+                .roots(scene)
+                .into_iter()
+                .map(|id| Operation::Flatten { id })
+                .collect();
+            self.edit("Flatten", operations, crate::After::Stay);
+            if menu {
+                ui.close();
+            }
+        }
+    }
+
     pub(crate) fn group_picker(&mut self, ui: &mut Ui, layer: &Layer) {
         ComboBox::from_id_salt(("combination", &layer.id))
             .selected_text(name(layer.combination))
@@ -132,6 +188,7 @@ impl Editor {
                 } else {
                     command
                 };
+                let shortcut = crate::style::shortcut(ui, shortcut.modifiers, shortcut.logical_key);
                 if ui
                     .selectable_label(current == Some(mode), format!("{label}    {shortcut}"))
                     .clicked()

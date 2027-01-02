@@ -34,10 +34,10 @@ use etch_core::{
     transport::Client,
 };
 pub use measure::Measurement;
-pub use open::Focus;
+pub use open::{Focus, WorkspaceLink};
 use panels::Inspector;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -71,6 +71,15 @@ enum After {
     #[default]
     Stay,
     Select(Vec<String>),
+    Images {
+        id: String,
+        next: Box<files::Batch>,
+    },
+    Duplicate {
+        source: String,
+        ids: Vec<String>,
+        select: bool,
+    },
     Path(pen::Selection),
     Page(String),
     EditText(String),
@@ -83,6 +92,9 @@ enum After {
 
 enum Zoom {
     Fit,
+    All,
+    Isolation,
+    Step(f32),
     Restore(workspace::Position),
     Selected,
     Exact(f32),
@@ -106,6 +118,7 @@ struct Pixels {
 #[serde(default)]
 struct Preferences {
     panels: bool,
+    sidebar_width: Option<u16>,
     rulers: bool,
     guides: Guides,
     pixels: Pixels,
@@ -120,11 +133,15 @@ struct Editor {
     page: usize,
     page_list: panels::Pages,
     canvas: Canvas,
+    drawn_layers: Option<viewport::Layers>,
+    picker: Option<viewport::Picker>,
+    isolation: Option<viewport::Isolation>,
     cameras: HashMap<String, workspace::Position>,
     local: Option<workspace::Local>,
     colors: Palette,
     light: bool,
     preferences: Preferences,
+    sidebar: panels::Sidebar,
     rail: Rail,
     player: Option<player::Player>,
     connection: Option<player::Connection>,
@@ -147,7 +164,10 @@ struct Editor {
     zoom: Option<Zoom>,
     viewport: Option<Rect>,
     clipboard: Option<clipboard::Pending>,
+    last_duplicate: Option<clipboard::Duplicate>,
     last_selection: Option<Selection>,
+    pending_selection: Option<actions::SelectionChange>,
+    selection_history: BTreeMap<u64, actions::SelectionChange>,
     presence: viewport::Presence,
     discussion: Discussion,
     inspector: Inspector,
@@ -169,11 +189,15 @@ impl Editor {
             page: 0,
             page_list: panels::Pages::default(),
             canvas: Canvas::default(),
+            drawn_layers: None,
+            picker: None,
+            isolation: None,
             cameras: HashMap::new(),
             local: None,
             colors: style::theme(ctx, false),
             light: false,
             preferences: Preferences::default(),
+            sidebar: panels::Sidebar::default(),
             rail: Rail::Design,
             player: None,
             connection: None,
@@ -196,7 +220,10 @@ impl Editor {
             zoom: Some(Zoom::Fit),
             viewport: None,
             clipboard: None,
+            last_duplicate: None,
             last_selection: None,
+            pending_selection: None,
+            selection_history: BTreeMap::new(),
             presence: viewport::Presence::default(),
             discussion: Discussion::default(),
             inspector: Inspector::default(),
@@ -243,6 +270,7 @@ impl Editor {
         } else {
             &self.view.state.document.id
         };
+        self.pending_selection = self.selection_change(&action, &after);
         let write = Write {
             document: document.clone(),
             key: new_id(),
@@ -284,6 +312,7 @@ impl Editor {
     }
 
     fn interrupt_gestures(&mut self) {
+        self.picker = None;
         self.canvas.cancel();
         self.canvas.pending = None;
         self.connection = None;
@@ -318,12 +347,23 @@ impl Editor {
         self.flash("Права доступа изменились");
     }
 
+    fn failed_edit(&mut self, error: String) {
+        self.error = Some(error);
+        self.write_failed();
+        self.canvas.pending = None;
+        self.closing = false;
+    }
+
     fn receive(&mut self, ctx: &Context) {
         while let Ok(event) = self.worker.events.try_recv() {
             match event {
                 Event::Access(user) => self.set_access(user, ctx),
                 Event::Updated(next) => self.replace_view(next, ctx),
                 Event::Created(next) => self.created_document(next, ctx),
+                Event::RevealOriginal(component) => self.reveal_original(&component),
+                Event::LibraryPreview(update) => {
+                    self.browser.update = self.documents.as_ref().map(|_| update);
+                }
                 Event::Location(location) => self.location = location,
                 Event::Participants {
                     document,
@@ -334,21 +374,18 @@ impl Editor {
                 }
                 Event::Preview(view) => self.view_version(ctx, view),
                 Event::Notice(error) => self.notice(error),
-                Event::Failed(error) => {
-                    self.error = Some(error);
-                    self.write_failed();
-                    self.canvas.pending = None;
-                    self.closing = false;
-                }
+                Event::Failed(error) => self.failed_edit(error),
                 Event::Committed(receipt) => {
                     let preview = self.canvas.pending.take();
-                    match self.pending.take().unwrap_or_default() {
-                        After::Select(ids) => {
-                            if ids
-                                .iter()
-                                .all(|id| self.view.scenes[self.page].get(id).is_some())
-                            {
-                                self.canvas.selection = ids;
+                    match self.committed_action(&receipt) {
+                        After::Select(ids) => self.confirm_selection(ids, None),
+                        After::Images { id, next } => {
+                            self.confirm_selection(vec![id], None);
+                            next.insert(self);
+                        }
+                        After::Duplicate { source, ids, .. } => {
+                            if self.view.state.document.id == receipt.document {
+                                self.confirm_selection(ids, Some(source));
                             }
                         }
                         After::Nudge(delta) => {
@@ -458,13 +495,15 @@ impl Editor {
         let changed = self.view.state.document.id != next.state.document.id;
         if changed {
             self.save_workspace();
+            self.selection_history.clear();
         }
         if self.versions.preview.is_none() && !Arc::ptr_eq(&next.fonts, &self.view.fonts) {
             ctx.set_fonts(next.fonts.definitions.clone());
         }
         let current = &self.view.state.document;
         let document = &next.state.document;
-        let id = &current.pages[self.page].id;
+        let previous_page = self.page;
+        let id = &current.pages[previous_page].id;
         let target = document.pages.iter().position(|p| &p.id == id);
         if changed {
             if self.view.catalog_only {
@@ -482,6 +521,8 @@ impl Editor {
         if changed || target.is_none() {
             self.assets.drag = None;
             self.canvas = Canvas::default();
+            self.last_duplicate = None;
+            self.isolation = None;
             if changed {
                 self.cameras.clear();
             } else {
@@ -506,7 +547,9 @@ impl Editor {
         }
         let update = changed || next.state.revision != self.view.state.revision;
         let switch = changed || target.is_none();
-        self.view = next;
+        // Освобождение индекса и геометрии большой страницы может занять целый кадр.
+        self.drawn_layers = None;
+        let previous = std::mem::replace(&mut self.view, next);
         if switch {
             if changed {
                 self.restore_document();
@@ -516,6 +559,16 @@ impl Editor {
             self.switch_text();
         }
         if update {
+            self.prune_selection_history(previous.state.revision);
+            if let Some(isolation) = self.isolation.take() {
+                self.isolation = isolation.refresh(
+                    &previous.scenes[previous_page],
+                    &self.view.scenes[self.page],
+                );
+                if self.isolation.is_none() {
+                    self.restore_page();
+                }
+            }
             if self.canvas.pending.is_some() && self.canvas.relocation().is_some() {
                 self.layers
                     .follow(&self.view.scenes[self.page], &self.canvas.selection);
@@ -523,6 +576,7 @@ impl Editor {
             self.canvas.discard_move_preview();
             self.update_rows();
         }
+        self.send(Command::Release(previous));
     }
 
     fn go_to(&mut self, id: &str) {
@@ -531,7 +585,9 @@ impl Editor {
             && i != self.page
         {
             self.remember_page();
+            self.isolation = None;
             self.page = i;
+            self.last_duplicate = None;
             self.assets.drag = None;
             self.canvas.cancel();
             self.canvas.discard_move_preview();
@@ -549,6 +605,16 @@ impl Editor {
     }
 
     fn track_selection(&mut self) {
+        if let Some(mode) = &self.isolation
+            && self
+                .canvas
+                .selection
+                .iter()
+                .any(|id| mode.scene.get(id).is_none())
+        {
+            self.isolation = None;
+            self.update_rows();
+        }
         let document = &self.view.state.document;
         let page = &document.pages[self.page].id;
         if self.last_selection.as_ref().is_some_and(|s| {
@@ -617,31 +683,35 @@ impl Editor {
         }
         let view = Arc::clone(&self.view);
         let page = &view.state.document.pages[self.page];
-        let scene = &view.scenes[self.page];
         if self.player.is_some() {
             self.playback(ui);
             self.status(ui, area);
             return;
         }
         if !self.confirm_exclusion(ui) {
-            self.shortcuts(ui.ctx(), scene, page);
+            let active = self.active_scene();
+            self.shortcuts(ui.ctx(), &active, page);
         }
-        let width = if self.preferences.panels {
-            (area.width() * 0.22).clamp(228.0, 318.0)
-        } else {
-            0.0
-        };
+        let (left_width, right_width) = self.panel_widths(area.width());
         let center = slot(
             area,
-            width,
-            0.0,
-            width.mul_add(-2.0, area.width()),
+            left_width,
+            0.,
+            (area.width() - right_width - left_width).max(0.),
             area.height(),
         );
         if self.preferences.panels {
-            let left = slot(area, 0.0, 0.0, width, area.height());
-            let right = slot(area, area.width() - width, 0.0, width, area.height());
-            self.left(&mut section(ui, left, "left"), page, scene);
+            if left_width > 0. {
+                let left = slot(area, 0., 0., left_width, area.height());
+                self.left(&mut section(ui, left, "left"), page, &self.active_scene());
+            }
+            let right = slot(
+                area,
+                area.width() - right_width,
+                0.,
+                right_width,
+                area.height(),
+            );
             self.right(
                 &mut section(ui, right, "right"),
                 &view.state.document.pages[self.page],
@@ -651,8 +721,9 @@ impl Editor {
         self.surface(
             &mut section(ui, center, "surface"),
             &view.state.document.pages[self.page],
-            &view.scenes[self.page],
+            &self.active_scene(),
         );
+        self.sidebar_handle(ui, center);
         self.catalog(ui.ctx());
         self.files(ui.ctx());
         self.track_selection();

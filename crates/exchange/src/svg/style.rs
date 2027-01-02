@@ -66,6 +66,7 @@ fn inherited(name: &str) -> bool {
             | "font-family"
             | "font-weight"
             | "font-style"
+            | "direction"
             | "text-anchor"
             | "text-decoration"
             | "visibility"

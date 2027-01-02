@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-pub const VERSION: u16 = 15;
+pub const VERSION: u16 = 17;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -222,6 +222,14 @@ impl ThreadLink {
 }
 
 impl Thread {
+    /// Учитывает автора первого сообщения и всех ответов, даже после смены роли участника.
+    #[must_use]
+    pub fn includes_author(&self, role: Actor, member: Option<&Member>) -> bool {
+        self.messages
+            .iter()
+            .any(|message| message.authored_by(role, member))
+    }
+
     /// Index of the first matching message, including replies. An empty query selects the opening post.
     #[must_use]
     pub fn find_message(&self, lowercase_query: &str) -> Option<usize> {
@@ -384,6 +392,18 @@ impl Snapshot {
     /// # Errors
     /// Gaps, mismatched documents and inconsistent patches require a fresh snapshot.
     pub fn receive(&mut self, update: &Update) -> Result<(), String> {
+        self.receive_with_cache(update, &mut crate::document::ValidationCache::default())
+    }
+
+    /// Последовательно применяет событие с сохранением результатов проверки неизменённых ветвей.
+    ///
+    /// # Errors
+    /// Пропуск, несогласованная правка или другая версия документа требуют свежего снимка.
+    pub fn receive_with_cache(
+        &mut self,
+        update: &Update,
+        cache: &mut crate::document::ValidationCache,
+    ) -> Result<(), String> {
         let receipt = &update.receipt;
         if receipt.document != self.document.id {
             return Err("unexpected document".into());
@@ -425,7 +445,7 @@ impl Snapshot {
                 {
                     return Err("revision gap".into());
                 }
-                self.document = self.document.replay(inverse)?;
+                self.document = self.document.replay_with_cache(inverse, cache)?;
                 self.history.push(change.clone());
             }
         }

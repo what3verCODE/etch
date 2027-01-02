@@ -37,7 +37,7 @@ pub(super) struct Context {
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-enum LayerKind {
+pub(super) enum LayerKind {
     Board,
     Group,
     Rectangle,
@@ -58,7 +58,7 @@ impl From<&Kind> for LayerKind {
             Kind::Path { .. } => Self::Path,
             Kind::Image { .. } => Self::Image,
             Kind::Text { .. } => Self::Text,
-            Kind::SvgDefinitions => Self::SvgDefinitions,
+            Kind::SvgDefinitions { .. } => Self::SvgDefinitions,
         }
     }
 }
@@ -177,7 +177,11 @@ impl Context {
 fn summary(scene: &Scene, item: &Item, page: &Page) -> Value {
     let layer = &item.layer;
     let kind = json!({"type":LayerKind::from(&layer.kind),"child_count":layer.children().len()});
-    layer_info(scene, item, page, kind)
+    let mut row = layer_info(scene, item, page, kind);
+    if !layer.component.is_none() {
+        row["component"] = json!(layer.component);
+    }
+    row
 }
 
 fn layer_info(scene: &Scene, item: &Item, page: &Page, kind: Value) -> Value {
@@ -200,9 +204,13 @@ pub(super) fn describe(scene: &Scene, item: &Item, page: &Page) -> Value {
         kind => layer_info(scene, item, page, json!(kind)),
     };
     row["fill"] = json!(layer.fill);
+    if !layer.fill_color_ref.is_empty() {
+        row["fill_color_ref"] = json!(layer.fill_color_ref);
+    }
     row["radius"] = json!(layer.radius);
     row["click"] = json!(layer.click);
     row["fill_opacity"] = json!(layer.fill_opacity);
+    row["fill_hit"] = json!(layer.fill_hit);
     row["stroke"] = json!(layer.stroke);
     if !layer.additional_strokes.is_empty() {
         row["additional_strokes"] = json!(layer.additional_strokes);
@@ -218,6 +226,9 @@ pub(super) fn describe(scene: &Scene, item: &Item, page: &Page) -> Value {
     row["world_transform"] = json!(item.transform);
     row["extent"] = json!(item.extent());
     row["gradient"] = json!(layer.gradient);
+    if let Some(photo) = &layer.fill_image {
+        row["fill_image"] = json!(photo);
+    }
     if !layer.additional_fills.is_empty() {
         row["additional_fills"] = json!(layer.additional_fills);
     }

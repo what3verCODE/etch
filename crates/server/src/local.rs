@@ -1,3 +1,4 @@
+mod checkpoints;
 mod recovery;
 
 use crate::{
@@ -26,6 +27,7 @@ const POLL: Duration = Duration::from_millis(20);
 const STARTUP: Duration = Duration::from_secs(12);
 const RECOVERY: Duration = Duration::from_secs(60);
 const SWEEP: Duration = Duration::from_secs(10);
+const IDLE_CHECKPOINT: Duration = Duration::from_millis(500);
 
 #[derive(Serialize, Deserialize)]
 struct Endpoint {
@@ -326,16 +328,25 @@ fn start(profile: &Path, postgres: Option<&str>, port: Option<u16>) -> Result<()
     let file = private_file(&path).map_err(io_error)?;
     serde_json::to_writer(&file, endpoint.as_ref()).map_err(|e| e.to_string())?;
     drop(file);
+    let state = Arc::new(Mutex::new(backend));
+    let (checkpoints, worker) = checkpoints::start(Arc::clone(&state));
     let result = accept(
         &listener,
         &endpoint,
         &Arc::new(Shared {
-            state: Mutex::new(backend),
+            state,
+            checkpoints,
             changed: Condvar::new(),
+            reconnect: postgres.map(|url| (profile.to_owned(), url.to_owned())),
             reader: recovery::reader(profile, postgres, endpoint.database.as_ref()),
+            replies: transport::LocalReplies::default(),
         }),
     );
-    fs::remove_file(path).map_err(io_error)?;
+    // При штатном выходе все сеансы закрыты, канал освобождён.
+    if result.is_ok() && worker.is_some_and(|task| task.join().is_err()) {
+        eprintln!("Etch: не удалось завершить подготовку снимка");
+    }
+    clear_endpoint(&path)?;
     result
 }
 
@@ -352,9 +363,12 @@ pub fn exclusive(profile: &Path) -> Result<File, String> {
 }
 
 struct Shared {
-    state: Mutex<Server>,
+    state: Arc<Mutex<Server>>,
+    checkpoints: Option<checkpoints::Sender>,
     changed: Condvar,
     reader: Option<recovery::Reader>,
+    reconnect: Option<(std::path::PathBuf, String)>,
+    replies: transport::LocalReplies,
 }
 
 impl Shared {
@@ -372,6 +386,13 @@ impl Shared {
         let actor = state.registry.identity(access)?;
         let result = state.handle(actor, session, request);
         let advanced = previous != state.cursor;
+        if advanced
+            && let (Some(jobs), Ok(Reply::Committed(receipt))) = (&self.checkpoints, &result)
+            && let Some(snapshot) = state.checkpoint_candidate(&receipt.document)
+        {
+            // Если поток занят, очередная запись повторит попытку либо создаст обязательный снимок.
+            let _skipped = jobs.try_send(snapshot);
+        }
         drop(state);
         if advanced {
             self.changed.notify_all();
@@ -388,6 +409,7 @@ fn accept(
     let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
     let mut idle = Instant::now();
     let mut swept = idle;
+    let mut checked = idle;
     let mut session = 0;
     loop {
         if endpoint.persistent
@@ -414,6 +436,21 @@ fn accept(
                 };
                 if !endpoint.persistent && workers.is_empty() && idle.elapsed() > grace {
                     return Ok(());
+                }
+                // Пока никто не подключён, используем паузу перед автоостановкой без задержки входа.
+                if workers.is_empty()
+                    && session != 0
+                    && idle.elapsed() >= IDLE_CHECKPOINT
+                    && idle.elapsed() < grace
+                    && checked.elapsed() >= IDLE_CHECKPOINT
+                    && let Some(jobs) = &server.checkpoints
+                {
+                    checked = Instant::now();
+                    if let Ok(state) = server.state.try_lock()
+                        && let Some(snapshot) = state.idle_checkpoint()
+                    {
+                        let _skipped = jobs.try_send(snapshot);
+                    }
                 }
                 thread::sleep(POLL);
                 continue;
@@ -469,7 +506,11 @@ fn service_session(
     loop {
         let request = read_packet(stream)?;
         let reply = server.handle(&access, session, request);
-        transport::write_reply(stream, &reply)?;
+        if endpoint.persistent {
+            transport::write_reply(stream, &reply)?;
+        } else {
+            server.replies.write(stream, &reply)?;
+        }
     }
 }
 #[cfg(test)]

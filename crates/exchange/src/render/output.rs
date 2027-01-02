@@ -14,7 +14,7 @@ use image::{
 use resvg::{tiny_skia, usvg};
 use zip::{ZipWriter, write::SimpleFileOptions};
 
-fn encode(format: Format, svg: String, quality: Option<u8>) -> Result<Vec<u8>, String> {
+pub(super) fn encode(format: Format, svg: String, quality: Option<u8>) -> Result<Vec<u8>, String> {
     format.check_quality(quality)?;
     match format {
         Format::Svg => Ok(svg.into_bytes()),
@@ -166,7 +166,7 @@ fn archive<'a>(
             for preset in presets {
                 let name = names.reserve(&item.layer.name, preset);
                 let data = drawing
-                    .svg(area, preset.size, &[item])
+                    .svg(area, preset.size, &[item], preset.format)
                     .and_then(|svg| encode(preset.format, svg, preset.quality))
                     .map_err(|why| format!("exporting {name}: {why}"))?;
                 archive
@@ -247,14 +247,16 @@ fn raster(svg: &str) -> Result<tiny_skia::Pixmap, String> {
 fn raster_filter_scale(group: &usvg::Group) -> f32 {
     let mut limit = 1_f32;
     for filter in group.filters() {
-        let bounds = group.abs_layer_bounding_box();
+        let Some(bounds) = group.abs_layer_bounding_box() else {
+            continue;
+        };
         let (sx, sy) = group.abs_transform().get_scale();
         let mut passes = 2.;
         let mut spread = 0.;
-        for primitive in filter.primitives() {
+        for node in filter.nodes() {
             passes += 1.;
-            if let usvg::filter::Kind::Morphology(op) = primitive.kind() {
-                spread += op.radius_x().get().mul_add(sx, op.radius_y().get() * sy);
+            if let filtra_types::Primitive::Morphology(op) = &node.primitive {
+                spread += op.radius_x.mul_add(sx, op.radius_y * sy);
             }
         }
         limit = limit.min(filter_limit(
@@ -273,11 +275,20 @@ fn raster_filter_scale(group: &usvg::Group) -> f32 {
 }
 
 pub(super) fn render_raster(svg: &str, preview: bool) -> Result<tiny_skia::Pixmap, String> {
+    static FONTS: std::sync::LazyLock<usvg::FontdbResolver> = std::sync::LazyLock::new(|| {
+        usvg::FontdbResolver::new(|| Arc::clone(crate::fonts::database()))
+    });
+    let resolvers = usvg::Resolvers {
+        font: &*FONTS,
+        ..usvg::Resolvers::default()
+    };
+    // Холст использует линейную фильтрацию. Бикубическая размывает даже неизменённую ось.
     let options = usvg::Options {
-        fontdb: Arc::clone(crate::fonts::database()),
+        image_rendering: usvg::ImageRendering::Smooth,
         ..usvg::Options::default()
     };
-    let tree = usvg::Tree::from_str(svg, &options).map_err(|e| format!("render SVG: {e}"))?;
+    let tree =
+        usvg::Tree::from_str(svg, &options, &resolvers).map_err(|e| format!("render SVG: {e}"))?;
     let limit = raster_filter_scale(tree.root());
     if limit < 1. && !preview {
         return Err("filter exceeds rendering budget, reduce filter radius or output scale".into());
@@ -602,8 +613,193 @@ mod tests {
         }
     }
 
+    /// У штатного Papyrus в macOS нет кириллицы. Раньше она становилась курсивом даже в прямом начертании.
+    #[cfg(target_os = "macos")]
     #[test]
-    fn vertical_alignment_moves_both_svg_baselines_and_clips_the_same_png_rows() {
+    fn cyrillic_missing_from_a_latin_face_uses_the_same_regular_glyphs_in_png_pdf_and_layout() {
+        use etch_core::document::{Layer, Page};
+        use etch_core::text::Typesetter;
+        let source = ["Papyrus", "Futura", "Zapfino"]
+            .into_iter()
+            .find(|f| crate::fonts::available(f))
+            .expect("Latin family");
+        let replacement = ["Noto Sans", "Segoe UI", "Arial", "Helvetica"]
+            .into_iter()
+            .find(|family| crate::fonts::available(family))
+            .expect("Cyrillic family");
+        let draw = |family: &str| {
+            let kind=serde_json::from_value(serde_json::json!({
+                "type":"text","text":"Цена","size":28,"line_height":1.25,"family":family,"weight":400,
+                "options":{"growth":"auto_width"}
+            })).expect("caption");
+            let mut layer = Layer::new(
+                "price",
+                "Price",
+                kind,
+                Bounds::new(0., 0., 190., 44.),
+                "#1972E2",
+            );
+            Typesetter::default()
+                .measure_within(&mut layer)
+                .expect("advance");
+            let advance = layer.positioned_lines().expect("measured")[0].bounds.width;
+            let mut page = Page::new("one", "Caption");
+            page.layers.push(Arc::new(layer));
+            let doc = Document::new("doc", "Document", vec![page]);
+            let export = Export {
+                page: "one",
+                layers: &["price".into()],
+                size: super::super::Size::default(),
+            };
+            let drawing = Drawing::new(&doc, "one").expect("visible layers");
+            let svg = export.svg(&doc).expect("visible text");
+            assert!(svg.contains(family), "{svg}");
+            let raster = drawing.export(&export, Format::Png).expect("raster layout");
+            let png = png(&raster).expect("image");
+            let vector = drawing.export(&export, Format::Pdf).expect("print layout");
+            let pdf = pdf(&vector).expect("print");
+            let names = String::from_utf8_lossy(&pdf)
+                .lines()
+                .filter(|line| line.contains("/BaseFont"))
+                .collect::<String>();
+            assert_ne!(names, "");
+            (advance, png, names)
+        };
+        let (width, rendered, fonts) = draw(source);
+        let (reference, expected, actual) = draw(replacement);
+        assert!(
+            rendered == expected,
+            "unexpected substitute in raster output"
+        );
+        assert_eq!(fonts, actual);
+        assert!((width - reference).abs() < 0.01, "{width}, {reference}");
+    }
+
+    /// В смешанной подписи замена покрывает целую русскую графему, но соседние цифры сохраняют исходный курсив.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn exporting_a_mixed_italic_caption_only_substitutes_the_missing_cyrillic_word() {
+        use etch_core::document::{Layer, Page};
+        let primary = ["Futura", "Zapfino"]
+            .into_iter()
+            .find(|f| crate::fonts::available(f))
+            .expect("Latin italic");
+        let replacement = crate::fonts::fallback_family().expect("Cyrillic family");
+        let kind = serde_json::from_value(serde_json::json!({
+            "type":"text","text":"Е́жик 199","weight":700,"family":primary,"size":20,
+            "options":{"italic":true},"ranges":[{"start":0,"end":5,"style":{"fill":"#1378FA"}}]
+        }))
+        .expect("caption");
+        let mut page = Page::new("one", "Caption");
+        page.layers.push(Arc::new(Layer::new(
+            "price",
+            "Price",
+            kind,
+            Bounds::new(0., 0., 240., 50.),
+            "#111111",
+        )));
+        let doc = Document::new("doc", "Document", vec![page]);
+        let export = Export {
+            page: "one",
+            layers: &["price".into()],
+            size: super::super::Size::default(),
+        };
+        let svg = export.svg(&doc).expect("mixed");
+        let tree = usvg::roxmltree::Document::parse(&svg).expect("xml");
+        let word = tree
+            .descendants()
+            .find(|n| n.is_element() && n.text() == Some("Е́жик"))
+            .expect("accented word");
+        assert_eq!(word.attribute("font-family"), Some(replacement));
+        assert_eq!(word.attribute("font-style"), Some("normal"));
+        assert_eq!(word.attribute("font-weight"), Some("400"));
+        assert_eq!(
+            word.parent_element().and_then(|n| n.attribute("fill")),
+            Some("#1378FA")
+        );
+        let digits = tree
+            .descendants()
+            .find(|n| n.is_element() && n.text() == Some(" 199"))
+            .expect("price");
+        assert_eq!(digits.attribute("font-style"), Some("italic"));
+        assert_eq!(digits.attribute("font-weight"), Some("700"));
+        assert!(
+            digits
+                .attribute("font-family")
+                .is_some_and(|s| s.starts_with(primary))
+        );
+        let original = doc
+            .layer("price")
+            .expect("price")
+            .text_style()
+            .expect("source");
+        assert_eq!(
+            (original.family, original.weight, original.italic),
+            (primary, 700, true)
+        );
+    }
+
+    /// В экспорте видны и верхняя, и нижняя строка, даже если исходная рамка ниже текста.
+    #[test]
+    fn fixed_text_overflow_is_visible_in_svg_png_and_pdf_but_respects_the_parent_clip() {
+        use etch_core::document::{Kind, Layer, Page};
+        let kind = serde_json::from_value(serde_json::json!({
+            "type":"text","text":"Заказ\nДрузья","size":20,"line_height":1.5,
+            "options":{"align":"right","growth":"fixed"},
+            "ranges":[{"start":6,"end":12,"style":{"fill":"#0000FF"}}]
+        }))
+        .expect("caption");
+        let text = Layer::new(
+            "label",
+            "Caption",
+            kind,
+            Bounds::new(0., 0., 170., 30.),
+            "#FF0000",
+        );
+        let mut page = Page::new("one", "Caption");
+        page.layers.push(Arc::new(Layer::new(
+            "card",
+            "Card",
+            Kind::Board {
+                children: vec![Arc::new(text)],
+            },
+            Bounds::new(32., 40., 200., 30.),
+            "#FFFFFF",
+        )));
+        let doc = Document::new("doc", "Document", vec![page]);
+        let render = |layer: &str| {
+            let layers = [layer.to_string()];
+            let export = Export {
+                page: "one",
+                layers: &layers,
+                size: super::super::Size::default(),
+            };
+            let drawing = Drawing::new(&doc, "one").expect("visible layers");
+            let svg = export.svg(&doc).expect("svg");
+            let pixels = drawing.export(&export, Format::Png).expect("raster layout");
+            let bitmap = tiny_skia::Pixmap::decode_png(&png(&pixels).expect("png")).expect("image");
+            let vector = drawing.export(&export, Format::Pdf).expect("print layout");
+            let pdf = pdf(&vector).expect("pdf");
+            (svg, bitmap, pdf)
+        };
+        let blue = |p: &tiny_skia::PremultipliedColorU8| p.blue() > 90 && p.red() < 50;
+        let (svg, png, pdf) = render("label");
+        assert!(svg.contains("Друзья"));
+        assert_eq!(png.height(), 60, "{svg}");
+        assert!(png.pixels().iter().any(blue));
+        assert!(png.pixels().iter().any(|p| p.red() > 90 && p.blue() < 50));
+        assert!(String::from_utf8_lossy(&pdf).contains(&format!(
+            "/MediaBox [0 0 {} {}]",
+            png.width(),
+            png.height()
+        )));
+        let (_, board, _) = render("card");
+        assert_eq!(board.height(), 30);
+        assert!(board.pixels().iter().all(|p| !blue(p)));
+    }
+
+    #[test]
+    fn vertical_alignment_moves_both_svg_baselines_without_hiding_fixed_overflow_in_png() {
         use etch_core::document::{Kind, Layer, Page};
         let draw = |align: &str, height: f32| {
             let kind: Kind = serde_json::from_value(serde_json::json!({
@@ -669,8 +865,7 @@ mod tests {
             assert_eq!(second, Some(blue.expect("second row") + u32::from(offset)));
         }
         let (_, first, last) = draw("bottom", 36.);
-        assert_eq!(first, None);
-        assert!(last.is_some());
+        assert!(first.expect("above frame") < last.expect("inside frame"));
     }
 
     #[test]

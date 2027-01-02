@@ -1,10 +1,11 @@
 use super::{Drawing, Input, Mode, Phase};
 use crate::{After, Editor, Tool};
+use eframe::egui::Modifiers;
 use etch_core::{
     document::{Kind, Layer, Stroke, new_id},
     edit::Operation,
     scene::Scene,
-    vector::{Control, Node, Nodes, Vector},
+    vector::{Contour, Control, Node, Nodes, Vector},
 };
 use kurbo::{Point, Vec2};
 use std::sync::Arc;
@@ -17,12 +18,59 @@ pub(super) fn line_stroke(tool: Tool) -> Stroke {
     }
 }
 
-fn constrained(previous: Point, next: Point, step: f64) -> Point {
+/// Для линий, сегментов пера и ручек Shift сохраняет длину и округляет угол до 15°.
+pub(super) fn constrained(previous: Point, next: Point) -> Point {
+    const STEP: f64 = 15_f64.to_radians();
     let delta = next - previous;
-    previous + Vec2::from_angle((delta.atan2() / step).round() * step) * delta.hypot()
+    previous + Vec2::from_angle((delta.atan2() / STEP).round() * STEP) * delta.hypot()
+}
+
+/// На каждой оси учитываем ближайший узел в пределах десяти экранных пикселей.
+fn align_nodes(contour: &Contour, point: Point, zoom: f64) -> Point {
+    const DISTANCE: f64 = 10.;
+    let mut result = point;
+    let mut dx = DISTANCE / zoom;
+    let mut dy = dx;
+    for node in &contour.nodes {
+        let x = (node.point.x - point.x).abs();
+        if x <= dx {
+            dx = x;
+            result.x = node.point.x;
+        }
+        let y = (node.point.y - point.y).abs();
+        if y <= dy {
+            dy = y;
+            result.y = node.point.y;
+        }
+    }
+    result
+}
+
+/// Выше 300% Penpot разрешает ставить узел или изгиб на половину пикселя.
+pub(super) fn snap_pixel(point: Point, zoom: f64) -> Point {
+    let step = if zoom > 3. { 0.5 } else { 1. };
+    let snap = |v: f64| (v / step + 0.5).floor() * step;
+    Point::new(snap(point.x), snap(point.y))
 }
 
 impl Editor {
+    /// Предпросмотр и щелчок используют одну и ту же точку следующего узла.
+    pub(super) fn pen_point(&self, contour: &Contour, mut point: Point, keys: Modifiers) -> Point {
+        let zoom = f64::from(self.canvas.camera.zoom);
+        if self.preferences.pixels.snap {
+            point = snap_pixel(point, zoom);
+        }
+        if self.preferences.dynamic {
+            point = align_nodes(contour, point, zoom);
+        }
+        if keys.shift
+            && let Some(last) = contour.nodes.last()
+        {
+            point = constrained(last.point, point);
+        }
+        point
+    }
+
     fn line_input(&mut self, mut draft: Drawing, input: &Input, scene: &Scene) {
         if draft.base != self.view.state.revision
             || self.pending.is_some()
@@ -38,7 +86,7 @@ impl Editor {
             draft.contour.nodes.truncate(1);
             if start.distance(input.point) * f64::from(self.canvas.camera.zoom) > 10. {
                 let end = if input.modifiers.shift {
-                    constrained(start, input.point, 15_f64.to_radians())
+                    constrained(start, input.point)
                 } else {
                     input.point
                 };
@@ -67,19 +115,21 @@ impl Editor {
                 draft.contour.closed = true;
                 finish = true;
             } else {
-                if !pencil && self.preferences.pixels.snap && !input.modifiers.alt {
-                    point = point.round();
+                if !pencil {
+                    point = self.pen_point(&draft.contour, point, input.modifiers);
                 }
-                if input.modifiers.shift
-                    && let Some(last) = draft.contour.nodes.last()
+                if draft.contour.nodes.len() < 16383
+                    && draft
+                        .contour
+                        .nodes
+                        .last()
+                        .is_none_or(|node| node.point != point)
                 {
-                    point = constrained(last.point, point, std::f64::consts::FRAC_PI_4);
-                }
-                if draft.contour.nodes.len() < 16383 {
                     draft.contour.nodes.push(Node::corner(point));
+                    draft.redo.clear();
+                    // Смещение узла из-за привязки не считается движением мыши за ручку.
+                    draft.start = Some(input.point);
                 }
-                draft.redo.clear();
-                draft.start = Some(point);
             }
         } else if let Some(start) = draft.start
             && matches!(input.phase, Phase::Motion | Phase::Release)
@@ -99,7 +149,7 @@ impl Editor {
                 && let Some(node) = draft.contour.nodes.last_mut()
             {
                 if input.modifiers.shift {
-                    point = constrained(start, point, std::f64::consts::FRAC_PI_4);
+                    point = constrained(node.point, point);
                 }
                 node.handle(Control::Outgoing, point, !input.modifiers.alt);
             }

@@ -4,8 +4,15 @@ use eframe::egui::{Color32, ColorImage};
 use etch_core::{document::Layer, gradient::Gradient, scene::Scene};
 use std::{collections::HashMap, sync::Arc};
 
+/// Для обычной фотографии уже есть прямой вывод текстуры без триангуляции.
+pub(super) fn photo_stack(layer: &Layer) -> bool {
+    layer.fill_image.is_some()
+        || (!layer.additional_fills.is_empty() && layer.fill_images().next().is_some())
+}
+
 pub fn textured(layer: &Layer) -> bool {
-    layer.fills().any(|(_, _, g)| !g.is_none())
+    !matches!(layer.kind, etch_core::document::Kind::Text { .. })
+        && (photo_stack(layer) || layer.fills().any(|(_, _, g)| !g.is_none()))
 }
 
 pub fn solid(layer: &Layer, opacity: f32) -> Color32 {
@@ -64,6 +71,13 @@ impl Paint {
             }
         }
     }
+}
+
+/// Подготавливает точки и прозрачность один раз на фрагмент, как при заполнении векторного контура.
+pub fn sampler<'a>(paint: (&str, f32, &'a Gradient)) -> impl Fn([f32; 2]) -> Color32 + use<'a> {
+    let gradient = paint.2;
+    let field = Paint::new(paint);
+    move |point| field.sample(gradient, point)
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -158,8 +172,18 @@ impl Textures {
         let count = scenes
             .iter()
             .flat_map(|scene| &scene.items)
-            .filter(|item| textured(&item.layer))
-            .count();
+            .map(|item| {
+                (if photo_stack(&item.layer) {
+                    item.layer.fills().filter(|(_, _, g)| !g.is_none()).count()
+                } else {
+                    usize::from(textured(&item.layer))
+                }) + item
+                    .layer
+                    .visible_strokes()
+                    .filter(|line| !line.gradient.is_none())
+                    .count()
+            })
+            .sum::<usize>();
         let size = (16_777_216_usize / count.max(1)).isqrt().clamp(8, 256);
         Self {
             cache: HashMap::new(),
@@ -168,21 +192,28 @@ impl Textures {
     }
 
     pub(super) fn get(&mut self, layer: &Layer) -> Option<Arc<Picture>> {
-        let key = if layer.additional_fills.is_empty() {
-            Key::Single(GradientKey::new(
-                &layer.gradient,
-                layer.gradient.ramp()?,
-                1.,
-            ))
-        } else if textured(layer) {
-            Key::Stack(layer.fills().rev().map(Paint::new).collect())
-        } else {
-            return None;
-        };
+        if layer.additional_fills.is_empty() {
+            return self.single(layer, &layer.gradient);
+        }
+        textured(layer).then(|| {
+            self.picture(
+                layer,
+                Key::Stack(layer.fills().rev().map(Paint::new).collect()),
+            )
+        })
+    }
+
+    /// Разные направления обводки и заливки используют одну палитру, координаты задаются вершинами.
+    pub(super) fn single(&mut self, layer: &Layer, gradient: &Gradient) -> Option<Arc<Picture>> {
+        let key = Key::Single(GradientKey::new(gradient, gradient.ramp()?, 1.));
+        Some(self.picture(layer, key))
+    }
+
+    fn picture(&mut self, layer: &Layer, key: Key) -> Arc<Picture> {
         let image = self
             .cache
             .entry(key)
             .or_insert_with_key(|k| Arc::new(Picture::from_pixels(k.image(layer, self.side))));
-        Some(Arc::clone(image))
+        Arc::clone(image)
     }
 }

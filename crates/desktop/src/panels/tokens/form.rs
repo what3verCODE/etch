@@ -4,8 +4,14 @@ use etch_core::tokens::{Change, Library, Theme};
 
 pub(super) enum Entry {
     Token(Input),
-    Set { enabled: bool },
-    Theme { sets: Vec<String>, activate: bool },
+    Set {
+        enabled: bool,
+    },
+    Theme {
+        group: String,
+        sets: Vec<String>,
+        activate: bool,
+    },
 }
 
 pub(super) struct Form {
@@ -65,13 +71,31 @@ impl Form {
             Entry::Set { enabled } => {
                 let label = if library.is_empty() {
                     String::from("Включить в первую тему")
+                } else if library.manual.is_some() {
+                    String::from("Включить в текущий выбор")
                 } else {
                     format!("Включить в тему «{}»", library.active)
                 };
                 ui.checkbox(enabled, label);
             }
-            Entry::Theme { sets, activate } => {
-                if !library.is_empty() && self.previous.as_ref() != Some(&library.active) {
+            Entry::Theme {
+                group,
+                sets,
+                activate,
+            } => {
+                let label = ui.label("Группа");
+                ui.add(
+                    egui::TextEdit::singleline(group)
+                        .hint_text("Без группы")
+                        .desired_width(f32::INFINITY),
+                )
+                .labelled_by(label.id);
+                if !library.is_empty()
+                    && !self
+                        .previous
+                        .as_deref()
+                        .is_some_and(|old| library.is_active(old))
+                {
                     ui.checkbox(activate, "Сделать активной");
                 }
                 choose_sets(ui, library, sets);
@@ -95,7 +119,11 @@ impl Form {
             }
             if ui
                 .add_enabled(enabled, egui::Button::new("Сохранить"))
-                .on_hover_text("Ctrl+Enter")
+                .on_hover_text(crate::style::shortcut(
+                    ui,
+                    egui::Modifiers::COMMAND,
+                    egui::Key::Enter,
+                ))
                 .clicked()
                 || (enabled
                     && ui.input_mut(|input| {
@@ -155,9 +183,14 @@ impl Form {
                 name,
                 enabled: *enabled,
             },
-            Entry::Theme { sets, activate } => Change::Theme {
+            Entry::Theme {
+                group,
+                sets,
+                activate,
+            } => Change::Theme {
                 previous,
                 theme: Theme {
+                    group: group.trim().to_owned(),
                     name,
                     sets: sets.clone(),
                 },

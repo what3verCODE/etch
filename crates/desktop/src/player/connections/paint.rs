@@ -23,27 +23,34 @@ impl Trigger {
             Self::Timer => "Переход после задержки",
         }
     }
+}
 
+impl super::Handle {
     fn draw(self, ui: &Ui, layer: &str, pos: Pos2, action: &Click) {
         let response = ui.interact(
             Rect::from_center_size(pos, vec2(20., 20.)),
             ui.make_persistent_id(("prototype-handle", layer, self)),
             egui::Sense::drag(),
         );
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, self.label()));
-        let symbol = match self {
-            Self::Click if action.is_none() => "+",
-            Self::Click => "→",
-            Self::Enter => "Н",
-            Self::Leave => "У",
-            Self::Press => "З",
-            Self::Over => "В",
-            Self::Timer => "Т",
+        let label = if self.repeat == 0 {
+            self.event.label().to_owned()
+        } else {
+            format!("{} · {}", self.event.label(), self.repeat + 1)
+        };
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+        let symbol = match self.event {
+            Trigger::Click if action.is_none() => "+",
+            Trigger::Click => "→",
+            Trigger::Enter => "Н",
+            Trigger::Leave => "У",
+            Trigger::Press => "З",
+            Trigger::Over => "В",
+            Trigger::Timer => "Т",
         };
         let radius = if response.hovered() { 10. } else { 9. };
         response
             .on_hover_cursor(CursorIcon::Crosshair)
-            .on_hover_text(self.label());
+            .on_hover_text(label);
         ui.painter()
             .circle(pos, radius, ACCENT, Stroke::new(1.5, Color32::WHITE));
         ui.painter().text(
@@ -123,6 +130,8 @@ impl Editor {
                         Click::Back => "Назад",
                         Click::OpenUrl { .. } => "Ссылка",
                         Click::CloseOverlay { .. } => "Закрыть оверлей",
+                        Click::Navigate { target: None, .. }
+                        | Click::OpenOverlay { target: None, .. } => "Цель не выбрана",
                         _ => "Другая доска",
                     };
                     let end = start + vec2(52., 0.);

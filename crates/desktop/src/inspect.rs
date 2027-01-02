@@ -1,9 +1,10 @@
 //! Read-only handoff for both the canvas and the prototype viewer.
 mod css;
+pub use css::write_rule;
 mod measure;
 mod paints;
 pub use measure::{badge, distance_segment, distances, measured_rects, size_badge};
-pub use paints::{fills, outlines};
+pub use paints::{fills, fragment_paints, outlines};
 
 use crate::Editor;
 use eframe::egui::{self, RichText, Ui};
@@ -33,7 +34,13 @@ impl Editor {
         let mut copied = None;
         ui.label(RichText::new(&layer.name).strong());
         ui.colored_label(self.colors.dim, &layer.id);
-        ui.colored_label(self.colors.dim, "Alt + наведение для замеров");
+        ui.colored_label(
+            self.colors.dim,
+            format!(
+                "{} + наведение для замеров",
+                crate::style::keys(ui, egui::Modifiers::ALT)
+            ),
+        );
         let blocks = css::blocks(item, scene);
         if ui.button("Скопировать CSS").clicked() {
             let code = blocks

@@ -4,7 +4,7 @@ mod plan;
 
 use super::search::Scope;
 use crate::{After, Editor, style::slot};
-use eframe::egui::{self, Key, Modifiers, Rect, Ui};
+use eframe::egui::{self, Key, Rect, Ui};
 use etch_core::{document::Page, scene::Scene};
 use plan::Plan;
 
@@ -38,11 +38,6 @@ impl Form {
             editor.flash("Макет или выделение изменились. Проверь замену заново.");
         }
         let id = ui.make_persistent_id("layer-replacement");
-        if ui.memory(|m| m.has_focus(id))
-            && ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::F))
-        {
-            editor.layers.focus_search();
-        }
         let field = ui.place(
             row,
             egui::TextEdit::singleline(&mut self.input)
@@ -61,12 +56,22 @@ impl Form {
             editor.close_layer_search();
             return 0.;
         }
-        if editor.layers.query.is_empty() || editor.layers.rows.is_empty() {
-            return 32.;
+        let scope = editor.layers.scope;
+        editor.search_scope(ui, slot(row, 0., 32., row.width(), 28.));
+        if scope != editor.layers.scope {
+            self.review = None;
         }
-        let area = slot(row, 0., 32., row.width(), 28.);
+        if editor.layers.query.is_empty() || editor.layers.rows.is_empty() {
+            return 64.;
+        }
+        let area = slot(row, 0., 64., row.width(), 28.);
         if let Some(plan) = &self.review {
-            let extra = plan.summary(ui, area, editor.layers.scope);
+            let extra = plan.summary(
+                ui,
+                area,
+                editor.layers.scope,
+                !editor.layers.filters.is_empty(),
+            );
             let area = slot(area, 0., extra, area.width(), 28.);
             if let Some(confirm) = choice(ui, area, ["Применить", "Отмена"])
                 && let Some(plan) = self.review.take()
@@ -78,7 +83,7 @@ impl Form {
                 };
                 editor.edit_at(plan.base, label, plan.operations, After::Stay);
             }
-            return 64. + extra;
+            return 96. + extra;
         }
         if let Some(single) = choice(ui, area, ["Заменить", "Заменить все"]) {
             if single
@@ -94,7 +99,7 @@ impl Form {
                 Err(message) => editor.flash(&message),
             }
         }
-        64.
+        96.
     }
 }
 
@@ -115,9 +120,11 @@ fn choice(ui: &mut Ui, row: Rect, labels: [&str; 2]) -> Option<bool> {
 }
 
 impl Plan {
-    fn summary(&self, ui: &mut Ui, area: Rect, scope: Scope) -> f32 {
+    fn summary(&self, ui: &mut Ui, area: Rect, scope: Scope, filtered: bool) -> f32 {
         let location = if self.selected.is_some() {
             "выбранный слой"
+        } else if filtered {
+            "по фильтру"
         } else {
             "эта страница"
         };

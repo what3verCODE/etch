@@ -1,13 +1,14 @@
 mod comments;
 mod context;
+mod image;
+mod import;
+mod layers;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use etch_core::{
     document::{Document, Page},
-    edit::Operation,
     protocol::{Action, Anchor, Reply, Request, Snapshot, Write},
 };
-use etch_exchange::Region;
+use image::Image;
 use schemars::JsonSchema;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -33,15 +34,6 @@ struct Discussion {
 struct PathTarget {
     document: String,
     layer: String,
-}
-
-#[derive(Deserialize, JsonSchema)]
-struct Image {
-    version: Option<u64>,
-    /// Require the same geometry revision as the context used to pick this area.
-    revision: Option<u64>,
-    #[serde(flatten)]
-    area: Region,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -97,7 +89,7 @@ struct Edit {
     key: String,
     base: u64,
     label: String,
-    operations: Vec<Operation>,
+    operations: Vec<import::EditOperation>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -219,7 +211,17 @@ fn read_tools() -> Vec<Value> {
         ),
         tool::<context::Context>(
             "get_context",
-            "Read a page in paint order, selections and revision. Use depth=1 and summary=true for a compact inventory. Search by query, kind or page bounds within a board or group. Use layer_ids separately to read exact targets in order. Bounds are parent-local, world_bounds are page coordinates. Pass next_offset as offset with the same revision to avoid mixing edits. Default 200, maximum 1000.",
+            "Read a page in paint order, selections and revision. Without page, use the page of within or the first layer ID, otherwise the first page. Use depth=1 and summary=true for a compact inventory. Search by query, kind or page bounds within a board or group. Use layer_ids separately to read exact targets in order. Bounds are parent-local, world_bounds are page coordinates. Pass next_offset as offset with the same revision to avoid mixing edits. Default 200, maximum 1000.",
+            true,
+        ),
+        tool::<layers::Search>(
+            "find_layers",
+            "Find layers across all pages in document tree order. Filters on name or text (query), kind, component ID or image asset combine and respect inherited values. Includes hidden layers. Read get_context with exact layer_ids on one page for geometry. Default 200, maximum 1000. Supply revision with next_offset as offset, or version for a saved snapshot.",
+            true,
+        ),
+        tool::<layers::Inspect>(
+            "get_component",
+            "Trace the layer's immediate sources, containing instances (nearest first) and attribute origins before token resolution. Read-only. Supply revision to guard a read or version for a saved snapshot.",
             true,
         ),
         tool::<PathTarget>(
@@ -229,12 +231,17 @@ fn read_tools() -> Vec<Value> {
         ),
         tool::<Image>(
             "get_image",
-            "Render a page, a layer's area, or explicit page-space bounds at scale (default 1) to PNG. Optionally supply a saved version ID. Up to 16 megapixels.",
+            "Render the canvas (default), an isolated layer with descendants (mode=shape), or its uncropped image (mode=fill). PNG by default. SVG returns text. Supply page in all modes. Shape and fill require layer without bounds. Fill is PNG at original size without bounds. Supply revision to guard a read or version for a saved snapshot. Up to 16 megapixels.",
+            true,
+        ),
+        tool::<layers::Catalog>(
+            "get_components",
+            "List main layers with page IDs, linked library revisions, variants and component IDs. Supply revision to guard a read or version for a saved snapshot. external_libraries contains unresolved Penpot sources and the original instance references at import. Use a component ID in instantiate and swap_component. Edit linked originals in their source.",
             true,
         ),
         tool::<Target>(
-            "get_components",
-            "List main layers, linked library revisions, variants and component IDs. Use a component ID in instantiate and swap_component. Edit linked originals in their source.",
+            "get_colors",
+            "Read named solid colors by ID. Assign fields.fill_color_ref, replace a swatch with set_color or set a literal fill to unlink.",
             true,
         ),
         tool::<Target>(
@@ -244,7 +251,7 @@ fn read_tools() -> Vec<Value> {
         ),
         tool::<Target>(
             "get_tokens",
-            "Read the document's design token library, themes and resolved values. Switch with set_theme or replace the library with set_tokens.",
+            "Read the document's design token library, themes and resolved values. active_themes and active_sets list the current selection. Use set_theme with name to replace only its group, set_active_themes with themes to select at most one per group, or set_active_sets with a sets array for manual selection. An empty array disables all. When names overlap, the last set in library order wins. An empty active name indicates manual selection. Disabled bindings keep their last values. If library.sources is present, use set_token_source with source equal to sources.local or a key in sources.providers. External sets are read-only, theme selection belongs to this document. Use set_tokens to replace local definitions. external_libraries lists unresolved Penpot sources. A binding with token and library keeps its original value until replaced.",
             true,
         ),
         tool::<Target>(
@@ -254,7 +261,7 @@ fn read_tools() -> Vec<Value> {
         ),
         tool::<comments::Comments>(
             "get_comments",
-            "Read threads, replies, links and current positions. Filter by current page, resolved status or message query. Use summary=true with limit and offset for compact results, pass sequence for subsequent pages. A null position means the anchor is gone.",
+            "Read threads, replies, links and current positions. Filter by current page, participation (mine=true), resolved status or message query. Use summary=true with limit and offset for compact results, pass sequence for subsequent pages. A null position means the anchor is gone.",
             true,
         ),
         tool::<Discussion>(
@@ -279,7 +286,7 @@ fn write_tools() -> Vec<Value> {
         ),
         tool::<Edit>(
             "apply_change",
-            "Atomically edit layers and pages at base revision. Use fresh IDs for insert and instantiate. Parent is a board, group or page ID. Layer index is zero-based, back to front. For reorder_page use the final zero-based page index. For duplicate_page pass source id and a fresh new_id. Optional name and index default to a unique name and the slot after the source. Use get_components for variants and get_tokens for themes. Reorder children in a layout, or set item.absolute to move. For images set fields.fit.crop to x, y, width and height in fractions of the original. Set fields.fit to cover to reset. Set fields.constraints_h and fields.constraints_v for placement when a parent resizes. With fields.proportion_lock enabled, set one dimension to keep the current ratio. Use fields.radius for uniform corners or fields.radii in top-left, top-right, bottom-right, bottom-left order. For boards fields.hide_in_viewer changes screen membership and preserves links. Set it to null for automatic membership. For text, fields.ranges replaces all inline styles. Use sorted, non-overlapping {start,end,style} entries with zero-based Unicode scalar offsets [start,end) in the new text, at grapheme boundaries. Use [] to clear or omit ranges to preserve formatting while editing. Reuse a key only for identical retries.",
+            "Atomically edit layers and pages at base revision. Use fresh IDs for insert and instantiate. Parent is a board, group or page ID. Layer index is zero-based, back to front. For reorder_page use the final zero-based page index. For duplicate_page pass source id and a fresh new_id. For duplicate_layers pass page and copies mapping each selected root ID to a fresh ID. Optional dx and dy default to zero. Copies follow their originals and preserve links, guides and flows. Optional name and index default to a unique name and the slot after the source. Use get_components for variants and get_tokens for themes. Reorder children in a layout, or set item.absolute to move. To replace a photo while keeping its layer and crop, set fields.asset to the asset ID of another image layer from find_layers. Use update_component on a changed outer copy to update its local main component. Use import_image to insert a new layer with base64 bytes and optional width or height. Use create_shape_from_svg for editable SVG text without external references and set x and y to position the result. For new bytes on an existing layer include add_image with a fresh id and base64 PNG, JPEG or WebP before set in the same change. Set fields.fit.crop to x, y, width and height in fractions of the original. Set fields.fit to cover to reset. Set fields.constraints_h and fields.constraints_v for placement when a parent resizes. With fields.proportion_lock enabled, set one dimension to keep the current ratio. Use fields.radius for uniform corners or fields.radii in top-left, top-right, bottom-right, bottom-left order. For boards fields.hide_in_viewer changes screen membership and preserves links. Set it to null for automatic membership. For text, fields.ranges replaces all inline styles. Use sorted, non-overlapping {start,end,style} entries with zero-based Unicode scalar offsets [start,end) in the new text, at grapheme boundaries. Use [] to clear or omit ranges to preserve formatting while editing. Reuse a key only for identical retries.",
             false,
         ),
         tool::<Undo>(
@@ -347,21 +354,9 @@ fn parse<T: DeserializeOwned>(args: Value) -> Result<T, String> {
 }
 
 pub(super) fn call(session: &mut super::Session, name: &str, args: Value) -> Result<Value, String> {
-    super::inspect(&mut session.client)?;
+    let identity = super::inspect(&mut session.client)?;
     let value = match name {
-        "get_image" => {
-            let Image {
-                area: region,
-                version,
-                revision,
-            } = parse(args)?;
-            let state = read_at(session, &region.document, version, revision)?;
-            let bytes =
-                region.png_with_scene(&state.document, |page| session.scene(&state, page))?;
-            return Ok(
-                json!({"type":"image","mimeType":"image/png","data":STANDARD.encode(bytes)}),
-            );
-        }
+        "get_image" => return image::read(session, parse(args)?),
         "list_documents" => {
             if !args.as_object().is_some_and(serde_json::Map::is_empty) {
                 return Err("list_documents takes no arguments".into());
@@ -369,35 +364,23 @@ pub(super) fn call(session: &mut super::Session, name: &str, args: Value) -> Res
             json!({"documents":session.client.list()?, "projects":session.client.projects()?})
         }
         "get_context" => context::read(session, &parse(args)?)?,
+        "find_layers" => layers::find(session, &parse(args)?)?,
+        "get_component" => layers::inspect(session, &parse(args)?)?,
         "get_thread" => thread(session, &parse(args)?)?,
         "get_path" => path(session, &parse(args)?)?,
-        "get_components" => {
-            let Target { document } = parse(args)?;
-            let state = session.read(&document)?;
-            let library = etch_core::component::Components::collect(&state.document)?;
-            let entries:Vec<_>=library.mains.iter().map(|(id,main)|{
-                json!({"id":id,"layer":main.id,"name":main.name,"definition":main.component.definition(),
-                "bounds":main.bounds})
-            }).collect();
-            let libraries: Vec<_> = etch_core::library::linked(&state.document)
-                .map(|link| {
-                    json!({
-                        "source":link.source,"revision":link.revision
-                    })
-                })
-                .collect();
-            json!({"revision":state.revision,"components":entries,"libraries":libraries})
-        }
-        "get_comments" => comments::read(session, &parse(args)?)?,
-        "get_history" | "get_tokens" | "get_typographies" => {
+        "get_components" => layers::catalog(session, &parse(args)?)?,
+        "get_comments" => comments::read(session, &parse(args)?, &identity)?,
+        "get_history" | "get_tokens" | "get_typographies" | "get_colors" => {
             let Target { document } = parse(args)?;
             let state = session.read(&document)?;
             if name == "get_history" {
                 json!({"revision":state.revision,"history":state.history,"versions":state.versions})
+            } else if name == "get_colors" {
+                json!({"revision":state.revision,"colors":state.document.colors})
             } else if name == "get_typographies" {
                 json!({"revision":state.revision,"typographies":state.document.typographies})
             } else {
-                json!({"revision":state.revision,"library":state.document.tokens,"resolved":state.document.tokens.resolve()?})
+                json!({"revision":state.revision,"library":state.document.tokens,"active_themes":state.document.tokens.active_themes(),"active_sets":state.document.tokens.active_sets(),"resolved":state.document.tokens.resolve()?,"external_libraries":state.document.external_libraries})
             }
         }
         "get_write_status" => {
@@ -465,7 +448,7 @@ fn write(name: &str, args: Value) -> Result<Write, String> {
                 Action::Edit {
                     base,
                     label,
-                    operations,
+                    operations: import::expand(operations)?,
                 },
             )
         }
@@ -641,7 +624,7 @@ fn read_at(
     };
     if revision.is_some_and(|expected| expected != state.revision) {
         return Err(format!(
-            "expected a different geometry revision, found {}. Restart get_context without revision or offset",
+            "expected a different geometry revision, found {}. Restart the read without revision or offset",
             state.revision
         ));
     }

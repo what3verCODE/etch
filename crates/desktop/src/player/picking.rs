@@ -3,7 +3,7 @@ use super::{Events, Hover, Surface, temporary};
 use crate::viewport::Phase;
 use eframe::egui::Rect;
 use etch_core::{
-    document::{Bounds, Click, Kind, Layer},
+    document::{Bounds, Kind, Layer},
     prototype::Interaction,
     scene::{Camera, Item, Scene},
 };
@@ -19,12 +19,12 @@ pub(super) fn painted(scene: &Scene, item: &Item, phase: Phase, point: (f32, f32
     // A group delegates its events through the children it wraps. An absent
     // fill has no surface, unlike an existing fill on a zero-opacity layer.
     match layer.kind {
-        Kind::SvgDefinitions => false,
+        Kind::SvgDefinitions { .. } => false,
         Kind::Group { .. } if !layer.combination.is_boolean() => false,
-        Kind::Board { .. } if !layer.has_fill() => {
+        Kind::Board { .. } if !layer.hits_fill() => {
             phase == Phase::Whole && layer.has_stroke() && item.contains_board_stroke(scene, point)
         }
-        Kind::Rectangle | Kind::Ellipse if !layer.has_fill() && !layer.has_stroke() => false,
+        Kind::Rectangle | Kind::Ellipse if !layer.hits_fill() && !layer.has_stroke() => false,
         _ => true,
     }
 }
@@ -73,7 +73,9 @@ impl Targets {
         }
         for event in &layer.interactions {
             match event {
-                Interaction::MousePress { .. } => self.button = self.button.max(Some(index)),
+                Interaction::Click { .. } | Interaction::MousePress { .. } => {
+                    self.button = self.button.max(Some(index));
+                }
                 Interaction::MouseOver { .. }
                 | Interaction::MouseEnter { .. }
                 | Interaction::MouseLeave { .. } => self.hover = self.hover.max(Some(index)),
@@ -102,10 +104,14 @@ impl Targets {
         }
         if let Some(index) = self.button {
             let layer = &surface.scene.items[index].layer;
-            events.click = layer.click.clone();
+            if !layer.click.is_none() {
+                events.click.push(layer.click.clone());
+            }
             for interaction in &layer.interactions {
                 if let Interaction::MousePress { action } = interaction {
-                    events.press = action.clone();
+                    events.press.push(action.clone());
+                } else if let Interaction::Click { action } = interaction {
+                    events.click.push(action.clone());
                 }
             }
         }
@@ -113,9 +119,9 @@ impl Targets {
             let item = &surface.scene.items[index];
             let mut hover = Hover {
                 id: item.layer.id.clone(),
-                enter: Click::None,
-                leave: Click::None,
-                over: Click::None,
+                enter: Vec::new(),
+                leave: Vec::new(),
+                over: Vec::new(),
                 region: temporary::Region {
                     page: surface.page,
                     area: surface.area_for(&surface.scene.items[self.pinned.unwrap_or(index)]),
@@ -125,9 +131,9 @@ impl Targets {
             };
             for interaction in &item.layer.interactions {
                 match interaction {
-                    Interaction::MouseEnter { action } => hover.enter = action.clone(),
-                    Interaction::MouseLeave { action } => hover.leave = action.clone(),
-                    Interaction::MouseOver { action } => hover.over = action.clone(),
+                    Interaction::MouseEnter { action } => hover.enter.push(action.clone()),
+                    Interaction::MouseLeave { action } => hover.leave.push(action.clone()),
+                    Interaction::MouseOver { action } => hover.over.push(action.clone()),
                     _ => (),
                 }
             }

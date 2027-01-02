@@ -6,6 +6,44 @@ use etch_core::{
 };
 use std::fmt::{self, Write as _};
 
+/// Область источника определяется пропорциями фигуры до расширения под внешнюю обводку.
+pub(super) fn image_pattern(
+    svg: &mut String,
+    bounds: etch_core::document::Bounds,
+    (index, slot): (usize, usize),
+    line: &Stroke,
+    ink: &etch_core::stroke::Image,
+    photo: &etch_core::media::Raster,
+) -> fmt::Result {
+    let [u, v, sw, sh] = ink.source(photo, bounds);
+    let dest = line.image_bounds(bounds);
+    write!(
+        svg,
+        r##"<defs><pattern id="ink{index}-{slot}" patternUnits="userSpaceOnUse" x="{}" y="{}" width="{}" height="{}" viewBox="{u} {v} {sw} {sh}" preserveAspectRatio="none" data-etch-cover="{}"><use href="#asset-{}"/></pattern></defs>"##,
+        dest.x, dest.y, dest.width, dest.height, ink.keep_aspect_ratio, ink.asset
+    )
+}
+
+/// Все части одного контура, включая наконечники, используют общие координаты краски.
+fn paint<'a>(
+    svg: &mut String,
+    item: &Item,
+    index: usize,
+    slot: usize,
+    style: &'a Stroke,
+) -> Result<std::borrow::Cow<'a, str>, fmt::Error> {
+    if style.image.is_some() {
+        return Ok(std::borrow::Cow::Owned(format!("url(#ink{index}-{slot})")));
+    }
+    fills::paint(
+        svg,
+        item.bounds,
+        format_args!("stroke{index}-{slot}"),
+        &style.color,
+        &style.gradient,
+    )
+}
+
 fn pattern(style: &Stroke) -> String {
     use etch_core::stroke::Cap;
     let lengths = style.pattern.lengths(style.width);
@@ -74,13 +112,14 @@ fn trace(
     svg: &mut String,
     index: usize,
     style: &Stroke,
+    color: &str,
     side: Alignment,
     opacity: f32,
 ) -> fmt::Result {
     write!(
         svg,
         r##"<use href="#contour{index}" fill="none" stroke="{}" stroke-opacity="{opacity}" stroke-linejoin="round"{}"##,
-        style.color,
+        color,
         pattern(style)
     )?;
     let width = match side {
@@ -97,7 +136,13 @@ fn trace(
     write!(svg, r#" stroke-width="{width}"/>"#)
 }
 
-pub(super) fn path(svg: &mut String, item: &Item, index: usize, path: &Vector) -> fmt::Result {
+pub(super) fn path(
+    svg: &mut String,
+    item: &Item,
+    index: usize,
+    path: &Vector,
+    artwork: &mut super::Artwork<'_>,
+) -> fmt::Result {
     let layer = &item.layer;
     let rule = if path.even_odd() {
         "evenodd"
@@ -106,14 +151,15 @@ pub(super) fn path(svg: &mut String, item: &Item, index: usize, path: &Vector) -
     };
     let positioned = path.placed(layer.path_bounds(item.bounds));
     let path_data = positioned.to_svg();
-    fills::stack(svg, item, index, |out| {
+    fills::stack(svg, item, index, artwork, |out| {
         write!(
             out,
             r#"<path id="contour{index}" fill-rule="{rule}" clip-rule="{rule}" d="{path_data}"/>"#
         )
     })?;
     sides(svg, item, index, |style| style.path_alignment(path))?;
-    for style in layer.visible_strokes().rev() {
+    for (slot, style) in layer.visible_strokes().rev().enumerate() {
+        let color = paint(svg, item, index, slot, style)?;
         let marks = style.markers(&positioned);
         // Composite a translucent line and its tips together, once per stroke.
         if !marks.is_empty() {
@@ -128,6 +174,7 @@ pub(super) fn path(svg: &mut String, item: &Item, index: usize, path: &Vector) -
             svg,
             index,
             style,
+            &color,
             style.path_alignment(path),
             if marks.is_empty() { style.opacity } else { 1. },
         )?;
@@ -135,7 +182,7 @@ pub(super) fn path(svg: &mut String, item: &Item, index: usize, path: &Vector) -
             write!(
                 svg,
                 r#"<path fill="{}" fill-opacity="1" stroke="none" d="{}"/></g>"#,
-                style.color,
+                color,
                 marks.to_svg()
             )?;
         }
@@ -147,7 +194,7 @@ pub(super) fn contour(item: &Item, index: usize) -> String {
     if item
         .layer
         .visible_strokes()
-        .any(|s| s.clip_primitive(item.bounds))
+        .any(|s| !s.glyphs && s.clip_primitive(item.bounds))
     {
         format!(r#" id="contour{index}""#)
     } else {
@@ -155,21 +202,101 @@ pub(super) fn contour(item: &Item, index: usize) -> String {
     }
 }
 
+/// Разметка одинакова для цвета и контура. Локальные заливки фрагментов не перекрывают линию.
+pub(super) fn glyph_masks(
+    svg: &mut String,
+    item: &Item,
+    index: usize,
+    artwork: &mut super::Artwork<'_>,
+) -> fmt::Result {
+    let b = item.layer.paint_bounds(item.bounds);
+    write!(svg, r#"<defs><g id="letters{index}">"#)?;
+    super::append_text(svg, item, None, artwork)?;
+    svg.push_str("</g>");
+    for (side, name, ink) in [
+        (Alignment::Inner, "in", "white"),
+        (Alignment::Outer, "out", "black"),
+    ] {
+        if !item
+            .layer
+            .visible_strokes()
+            .any(|s| s.glyphs && s.alignment == side)
+        {
+            continue;
+        }
+        let area = format!(
+            r#"x="{}" y="{}" width="{}" height="{}""#,
+            b.x, b.y, b.width, b.height
+        );
+        write!(
+            svg,
+            r#"<mask id="letters-{name}{index}" mask-type="luminance" maskUnits="userSpaceOnUse" {area}>"#
+        )?;
+        if side == Alignment::Outer {
+            write!(svg, r#"<rect {area} fill="white" fill-opacity="1"/>"#)?;
+        }
+        write!(
+            svg,
+            r##"<use href="#letters{index}" fill="{ink}" fill-opacity="1" stroke="none"/></mask>"##
+        )?;
+    }
+    svg.push_str("</defs>");
+    Ok(())
+}
+
+fn glyph_trace(svg: &mut String, index: usize, style: &Stroke, color: &str) -> fmt::Result {
+    let width = if style.alignment == Alignment::Center {
+        style.width
+    } else {
+        2. * style.width
+    };
+    write!(
+        svg,
+        r##"<use href="#letters{index}" fill="none" stroke="{color}" stroke-width="{width}" stroke-opacity="{}" stroke-linejoin="round"{}"##,
+        style.opacity,
+        pattern(style)
+    )?;
+    match style.alignment {
+        Alignment::Inner => write!(svg, r#" mask="url(#letters-in{index})"/>"#),
+        Alignment::Outer => write!(svg, r#" mask="url(#letters-out{index})"/>"#),
+        Alignment::Center => write!(svg, "/>"),
+    }
+}
+
 pub(super) fn outline(svg: &mut String, item: &Item, index: usize) -> fmt::Result {
     sides(svg, item, index, |style| {
-        if style.clip_primitive(item.bounds) {
+        if !style.glyphs && style.clip_primitive(item.bounds) {
             style.alignment
         } else {
             Alignment::Center
         }
     })?;
-    for style in item.layer.visible_strokes().rev() {
-        if style.clip_primitive(item.bounds) {
-            trace(svg, index, style, style.alignment, style.opacity)?;
+    for (slot, style) in item.layer.visible_strokes().rev().enumerate() {
+        let color = paint(svg, item, index, slot, style)?;
+        if style.glyphs {
+            glyph_trace(svg, index, style, &color)?;
+        } else if let Some(band) = style.band(&item.layer, item.bounds) {
+            let [top, right, bottom, left] = style.widths();
+            // При разной толщине автоматический шаг каждой стороны зависит от её ширины.
+            let runs = if style.pattern == etch_core::document::Pattern::Solid {
+                String::new()
+            } else {
+                let pattern = serde_json::to_string(&style.pattern).map_err(|_| fmt::Error)?;
+                format!(r#" data-etch-pattern="{}""#, super::xml(&pattern))
+            };
+            write!(
+                svg,
+                r#"<path data-etch-sides="{top} {right} {bottom} {left}"{runs} fill="{color}" fill-opacity="{}" fill-rule="evenodd" stroke="none" d="{}"{}/>"#,
+                style.opacity,
+                band.to_svg(),
+                pattern(style)
+            )?;
+        } else if style.clip_primitive(item.bounds) {
+            trace(svg, index, style, &color, style.alignment, style.opacity)?;
         } else {
             let attributes = format!(
                 r#" fill="none" stroke="{}" stroke-opacity="{}" stroke-width="{}"{}"#,
-                style.color,
+                color,
                 style.opacity,
                 style.width,
                 pattern(style)
@@ -205,7 +332,14 @@ impl<'a> Container<'a> {
         opacity: f32,
     ) -> Result<Self, String> {
         let mut last = &item.layer;
-        while let Some(child) = last.children().last() {
+        // В раскладке порядок рисования учитывает направление потока и Z-index.
+        while let Some(child) = if last.layout.is_free() {
+            last.children().last()
+        } else {
+            last.children()
+                .iter()
+                .max_by_key(|child| scene.index_of(&child.id))
+        } {
             last = child;
         }
         let last = scene
@@ -299,6 +433,71 @@ mod tests {
     }
 
     #[test]
+    fn a_per_side_inner_stroke_insets_only_the_raster_fill_by_one_output_pixel() {
+        let bounds = Bounds::new(0., 0., 80., 40.);
+        let mut layer = Layer::new("card", "Card", Kind::Rectangle, bounds, "#FF0000");
+        layer.stroke = ink(5., Alignment::Inner, "#000000");
+        layer.stroke.opacity = 0.5;
+        layer.stroke.set_widths([5., 12., 16., 3.]);
+        let mut page = Page::new("one", "Frame");
+        page.layers.push(Arc::new(layer));
+        let doc = Document::new("d", "File", vec![page]);
+        let temp = tempfile::tempdir().expect("directory");
+        for (i, scale) in [0.75, 1., 1.25, 1.3, 2.].into_iter().enumerate() {
+            let path = temp.path().join(format!("{i}.png"));
+            let export = Export {
+                page: "one",
+                layers: &["card".to_owned()],
+                size: Size::Scale(scale),
+            };
+            export.save(&doc, &path, None).expect("selection");
+            let pixels = tiny_skia::Pixmap::load_png(&path).expect("PNG");
+            let width = pixels.width();
+            let height = pixels.height();
+            let middle = width / 2;
+            let center = height / 2;
+            for (x, y) in [
+                (0, center),
+                (width - 1, center),
+                (middle, 0),
+                (middle, height - 1),
+            ] {
+                let edge = pixels.pixel(x, y).expect("edge");
+                assert!(
+                    (127..=128).contains(&edge.alpha()),
+                    "{scale} {x} {y} {edge:?}"
+                );
+                assert_eq!(edge.red(), 0);
+            }
+            let inside = pixels.pixel(middle, 1).expect("ink over fill");
+            assert_eq!(inside.alpha(), 255);
+            assert!((127..=128).contains(&inside.red()));
+            let region = super::super::Region {
+                document: "d".into(),
+                page: "one".into(),
+                layer: None,
+                bounds: Some(bounds),
+                scale: Some(scale),
+            };
+            let png = region.png(&doc).expect("region");
+            let projected = region
+                .png_with_scene(&doc, |p| Ok(Arc::new(etch_core::scene::Scene::new(p))))
+                .expect("cached region");
+            assert!(png == projected);
+            let area = tiny_skia::Pixmap::decode_png(&png).expect("canvas");
+            assert_eq!(area.pixel(middle, 0), area.pixel(0, center));
+            assert_ne!(area.pixel(middle, 0), area.pixel(middle, 1));
+            let svg = export.svg(&doc).expect("SVG");
+            let full = tiny_skia::Pixmap::decode_png(
+                &super::super::output::png(&svg).expect("svg pixels"),
+            )
+            .expect("image");
+            assert_eq!(full.pixel(middle, 0), full.pixel(middle, 1));
+            assert_eq!(full.pixel(middle, 0), Some(inside));
+        }
+    }
+
+    #[test]
     fn stacked_strokes_follow_both_sides_of_a_hole_with_and_without_stacked_fills() {
         for stacked in [false, true] {
             let frame = Bounds::new(0., 0., 100., 60.);
@@ -372,6 +571,35 @@ mod tests {
             assert!(png.pixels().iter().any(|p| p.blue() > 240), "{svg}");
             assert!(svg.contains(r#"stroke-dasharray="0 10""#), "{svg}");
         }
+    }
+
+    /// Рамка и прозрачность охватывают верхний элемент даже при обратном порядке отрисовки.
+    #[test]
+    fn a_flex_board_applies_its_stroke_and_opacity_after_the_top_item() {
+        let local = Bounds::new(0., 0., 40., 24.);
+        let child = |id: &str, fill: &str| {
+            let mut layer = Layer::new(id, id, Kind::Rectangle, local, fill);
+            layer.item.absolute = true;
+            Arc::new(layer)
+        };
+        let mut board = Layer::new(
+            "panel",
+            "Panel",
+            Kind::Board {
+                children: vec![child("blue", "#0000FF"), child("red", "#FF0000")],
+            },
+            local,
+            "#000000",
+        );
+        board.layout = serde_json::from_str(r#"{"type":"flex"}"#).expect("flex");
+        board.stroke = ink(3., Alignment::Inner, "#00FF00");
+        board.opacity = 0.5;
+        let (_, png) = sample(board);
+        let edge = png.pixel(1, 12).expect("stroke");
+        assert_eq!(edge.green(), edge.alpha());
+        let center = png.pixel(10, 12).expect("top layer");
+        assert_eq!(center.blue(), center.alpha());
+        assert!((127..=128).contains(&center.alpha()));
     }
 
     #[test]
@@ -520,10 +748,10 @@ mod tests {
             let frame = matches!(kind, Kind::Board { .. });
             let (wide, narrow) = overflow(kind);
             let expected = wide.pixel(68, 18).expect("outside container");
-            assert!(
-                expected.red().abs_diff(128) <= 1
-                    && expected.green().abs_diff(128) <= 1
-                    && expected.blue() == 255
+            // В WebAssembly Penpot половинная непрозрачность даёт 128/255, фону остаётся 127/255.
+            assert_eq!(
+                [expected.red(), expected.green(), expected.blue()],
+                [127, 127, 255]
             );
             assert_eq!(narrow.pixel(4, 4), Some(expected));
             let corner = wide.pixel(1, 1).expect("border");
@@ -531,7 +759,7 @@ mod tests {
             assert_eq!(
                 rgb,
                 if frame {
-                    [128, 255, 128]
+                    [127, 255, 127]
                 } else {
                     [255, 255, 255]
                 }
@@ -539,6 +767,113 @@ mod tests {
             let other = wide.pixel(32, 12).expect("unrelated sibling");
             assert_eq!([other.red(), other.green(), other.blue()], [17, 34, 51]);
         }
+    }
+
+    #[test]
+    fn glyph_strokes_obey_both_sides_of_letters_without_painting_the_text_box() {
+        let kind = serde_json::from_value(
+            serde_json::json!({"type":"text","text":"О","size":68,"weight":700}),
+        )
+        .expect("glyph");
+        let mut layer = Layer::new(
+            "text",
+            "Letter",
+            kind,
+            Bounds::new(0., 0., 142., 100.),
+            "#FF0000",
+        );
+        let (_, fill) = sample(layer.clone());
+        layer.fill_opacity = 0.;
+        let mut painted = Vec::new();
+        for alignment in [Alignment::Inner, Alignment::Center, Alignment::Outer] {
+            layer.stroke = Stroke {
+                glyphs: true,
+                ..ink(3., alignment, "#0000FF")
+            };
+            let (svg, png) = sample(layer.clone());
+            assert_eq!(png.pixel(141, 50).expect("edge").alpha(), 0);
+            let mut inside = 0;
+            let mut outside = 0;
+            for (p, letter) in png.pixels().iter().zip(fill.pixels()) {
+                if p.blue() < 192 {
+                    continue;
+                }
+                if letter.alpha() > 192 {
+                    inside += 1;
+                }
+                if letter.alpha() < 64 {
+                    outside += 1;
+                }
+            }
+            painted.push((inside, outside));
+            assert!(inside + outside > 40, "{alignment:?} {svg}");
+        }
+        assert!(painted[0].0 > 40 && painted[0].1 == 0, "{painted:?}");
+        assert!(painted[1].0 > 10 && painted[1].1 > 10, "{painted:?}");
+        assert!(painted[2].0 == 0 && painted[2].1 > 40, "{painted:?}");
+    }
+
+    #[test]
+    fn image_strokes_crop_or_stretch_once_per_line_and_reopen_from_svg() {
+        use etch_core::media::Raster;
+        let pixels = (0..256).map(|i| {
+            if i % 32 < 8 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            }
+        });
+        let raster = Arc::new(Raster::from_rgba([32, 8], pixels).expect("raster"));
+        let mut plate = Layer::new(
+            "plate",
+            "Plate",
+            Kind::Rectangle,
+            Bounds::new(70., 42., 100., 100.),
+            "#FFFFFF",
+        );
+        plate.fill_opacity = 0.;
+        let line = |width, keep_aspect_ratio, opacity| Stroke {
+            image: Some(Box::new(etch_core::stroke::Image {
+                asset: "ink".into(),
+                keep_aspect_ratio,
+            })),
+            opacity,
+            ..ink(width, Alignment::Inner, "#001100")
+        };
+        plate.stroke = line(6., false, 1.);
+        plate.additional_strokes = vec![line(16., true, 0.5)];
+        let mut page = Page::new("one", "Frame");
+        page.layers.push(Arc::new(plate));
+        let mut doc = Document::new("d", "File", vec![page]);
+        doc.images.insert("ink".into(), raster.clone());
+        let request = Export {
+            page: "one",
+            layers: &["plate".into()],
+            size: Size::Scale(1.),
+        };
+        let svg = request.svg(&doc).expect("selection");
+        assert_eq!(svg.matches("data:image/").count(), 1);
+        let png = tiny_skia::Pixmap::decode_png(&super::super::output::png(&svg).expect("png"))
+            .expect("image");
+        let p = |x, y| png.pixel(x, y).expect("pixel");
+        assert_eq!(p(12, 2).red(), 255, "{svg}");
+        assert_eq!(p(82, 2).blue(), 255);
+        assert_eq!(p(12, 11).red(), 0);
+        assert!((126..=129).contains(&p(12, 11).blue()));
+        assert_eq!(p(50, 50).alpha(), 0);
+        let restored = crate::svg::read(svg.as_bytes(), "textured").expect("import");
+        assert!(
+            restored.report.issues.is_empty(),
+            "{:?}",
+            restored.report.issues
+        );
+        let shape = &restored.document.pages[0].layers[0].children()[0];
+        let upper = shape.stroke.image.as_ref().expect("upper");
+        let lower = shape.additional_strokes[0].image.as_ref().expect("lower");
+        assert!(!upper.keep_aspect_ratio);
+        assert!(lower.keep_aspect_ratio);
+        assert_eq!(upper.asset, lower.asset);
+        assert_eq!(restored.document.images[&upper.asset], raster);
     }
 
     #[test]

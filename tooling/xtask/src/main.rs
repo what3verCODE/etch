@@ -23,6 +23,7 @@ fn mutants() -> Result<(), Box<dyn Error>> {
         "etch" => "src/",
         "etch-core" => "crates/core/src/",
         "etch-desktop" => "crates/desktop/src/",
+        "etch-exchange" => "crates/exchange/src/",
         "etch-server" => "crates/server/src/",
         _ => return Err("PACKAGE must name an Etch package".into()),
     };

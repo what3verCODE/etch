@@ -9,6 +9,7 @@ use std::{
 pub(super) struct Entry {
     pub(super) id: String,
     pub(super) title: String,
+    pub(super) folder: String,
     search: String,
 }
 
@@ -16,6 +17,7 @@ impl Entry {
     fn new(id: &str, title: String, extra: &str) -> Self {
         Self {
             id: id.into(),
+            folder: String::new(),
             search: format!("{title}\n{extra}").to_lowercase(),
             title,
         }
@@ -51,7 +53,7 @@ fn token_value(token: &Value) -> String {
 }
 
 fn palette(scene: &Scene) -> Vec<String> {
-    use crate::inspect::{fills, outlines};
+    use crate::inspect::{fills, fragment_paints, outlines};
     use etch_core::document::rgb;
     let mut colors = BTreeSet::new();
     for item in &scene.items {
@@ -59,7 +61,10 @@ fn palette(scene: &Scene) -> Vec<String> {
             continue;
         }
         let layer = &item.layer;
-        for (color, _, gradient) in fills(layer) {
+        let lines = outlines(layer)
+            .filter(|stroke| stroke.image.is_none())
+            .map(|stroke| (stroke.color.as_str(), stroke.opacity, &stroke.gradient));
+        for (color, _, gradient) in fills(layer).chain(fragment_paints(layer)).chain(lines) {
             colors.extend(rgb(color));
             if let Some(ramp) = gradient.ramp() {
                 colors.extend(
@@ -70,7 +75,6 @@ fn palette(scene: &Scene) -> Vec<String> {
                 );
             }
         }
-        colors.extend(outlines(layer).filter_map(|stroke| rgb(&stroke.color)));
     }
     colors
         .into_iter()
@@ -113,6 +117,9 @@ impl Index {
                     definition.library.as_deref(),
                 );
                 let mut item = Entry::new(id, title, &definition.path);
+                qualified(definition.path.clone(), definition.library.as_deref())
+                    .trim_end_matches(" / ")
+                    .clone_into(&mut item.folder);
                 for name in definition.properties.keys() {
                     item.search.push('\n');
                     item.search.push_str(&name.to_lowercase());

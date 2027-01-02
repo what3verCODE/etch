@@ -1,7 +1,7 @@
 //! Only visual and layout preferences may leave a layer through this clipboard format.
-use super::{Pending, Prepared, Read, Stage};
+use super::{Prepared, Read};
 use crate::{Editor, worker::View};
-use eframe::egui::{self, Context, ViewportCommand};
+use eframe::egui::{self, Context};
 use etch_core::{
     component::Attribute,
     constraints::{Horizontal, Vertical},
@@ -27,7 +27,14 @@ struct Style {
     bindings: Bindings,
     opacity: f32,
     effects: Effects,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    fill_color_ref: String,
     fill: Option<Fill>,
+    #[serde(
+        default,
+        skip_serializing_if = "etch_core::gradient::FillHit::is_visible"
+    )]
+    fill_hit: etch_core::gradient::FillHit,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     additional_fills: Vec<Fill>,
     stroke: Option<Stroke>,
@@ -60,14 +67,17 @@ struct Text {
 }
 
 impl Text {
+    /// Для нового текста используются выравнивание и направление первого абзаца, оформление берётся с первого фрагмента.
     fn capture(layer: &Layer, fill: &mut Option<Fill>) -> Option<Self> {
         let Kind::Text { options, .. } = &layer.kind else {
             return None;
         };
         let first = first_run(layer);
+        let paragraph = options.paragraphs.at(0);
         let style = layer.text_style()?.with(first);
         if let Some(fill) = fill {
             style.fill.clone_into(&mut fill.color);
+            fill.gradient.clone_from(style.gradient);
             fill.opacity = style.fill_opacity;
         }
         let link = match first {
@@ -86,7 +96,8 @@ impl Text {
             line_height: style.line_height,
             options: TextOptions {
                 style: link,
-                align: options.align,
+                align: paragraph.align.unwrap_or(options.align),
+                direction: paragraph.direction.unwrap_or(options.direction),
                 vertical_align: options.vertical_align,
                 italic: style.italic,
                 case: style.case,
@@ -139,7 +150,7 @@ fn first_run(layer: &Layer) -> Option<&InlineStyle> {
 
 const fn overridden(slot: Slot, style: &InlineStyle) -> bool {
     match slot {
-        Slot::Fill => style.fill.is_some(),
+        Slot::Fill => style.fill.is_some() || !style.gradient.is_none(),
         Slot::FontSize => style.size.is_some(),
         Slot::FontWeight => style.weight.is_some(),
         Slot::FontFamily => style.family.is_some(),
@@ -156,7 +167,7 @@ const fn applies(fields: &Properties, slot: Slot) -> bool {
         Attribute::Stroke => fields.stroke.is_some(),
         Attribute::Radius => fields.radius.is_some(),
         Attribute::Typography => fields.text_options.is_some(),
-        Attribute::Layout => fields.layout.is_some(),
+        Attribute::LayoutPadding | Attribute::LayoutGap => fields.layout.is_some(),
         Attribute::Opacity => fields.opacity.is_some(),
         _ => false,
     }
@@ -165,9 +176,9 @@ const fn applies(fields: &Properties, slot: Slot) -> bool {
 fn clear_inline_fill(fields: &mut Properties, layer: &Layer) -> Result<(), String> {
     if fields.fill.is_some()
         && let Kind::Text { text, ranges, .. } = &layer.kind
-        && ranges
-            .iter()
-            .any(|r| r.style.fill.is_some() || r.style.fill_opacity.is_some())
+        && ranges.iter().any(|r| {
+            r.style.fill.is_some() || r.style.fill_opacity.is_some() || !r.style.gradient.is_none()
+        })
     {
         fields.ranges = Some(format_range(
             text,
@@ -175,6 +186,7 @@ fn clear_inline_fill(fields: &mut Properties, layer: &Layer) -> Result<(), Strin
             0..text.chars().count(),
             |style| {
                 style.fill = None;
+                style.gradient = etch_core::gradient::Gradient::None;
                 style.fill_opacity = None;
             },
         )?);
@@ -184,29 +196,25 @@ fn clear_inline_fill(fields: &mut Properties, layer: &Layer) -> Result<(), Strin
 
 const fn has_shape(layer: &Layer) -> bool {
     layer.combination.is_boolean()
-        || !matches!(layer.kind, Kind::Group { .. } | Kind::SvgDefinitions)
+        || !matches!(layer.kind, Kind::Group { .. } | Kind::SvgDefinitions { .. })
 }
 
 const fn has_stroke(layer: &Layer) -> bool {
-    has_shape(layer) && !matches!(layer.kind, Kind::Text { .. })
-}
-
-const fn has_fill(layer: &Layer) -> bool {
-    has_shape(layer) && !matches!(layer.kind, Kind::Image { .. })
+    has_shape(layer) && layer.supports_additional_strokes()
 }
 
 impl Style {
     fn capture(view: &View, layer: &Layer, managed: bool) -> Result<String, String> {
-        if matches!(layer.kind, Kind::SvgDefinitions) {
+        if matches!(layer.kind, Kind::SvgDefinitions { .. }) {
             return Err("У этого слоя нет оформления".into());
         }
-        let mut fill = has_fill(layer).then(|| layer.primary_fill());
+        let mut fill = has_shape(layer).then(|| layer.primary_fill());
         let mut bindings = layer.bindings.clone();
         bindings.retain(|slot, _| {
             let applicable = match Attribute::for_slot(*slot) {
                 Attribute::Opacity => true,
-                Attribute::Layout => !layer.layout.is_free(),
-                Attribute::Fill => has_fill(layer),
+                Attribute::LayoutPadding | Attribute::LayoutGap => !layer.layout.is_free(),
+                Attribute::Fill => has_shape(layer),
                 Attribute::Stroke => has_stroke(layer),
                 Attribute::Radius => layer.supports_corners(),
                 Attribute::Typography => matches!(layer.kind, Kind::Text { .. }),
@@ -228,6 +236,8 @@ impl Style {
             document: view.state.document.id.clone(),
             opacity: layer.opacity,
             effects: layer.effects.clone(),
+            fill_color_ref: layer.fill_color_ref.clone(),
+            fill_hit: layer.fill_hit,
             text: Text::capture(layer, &mut fill),
             additional_fills: if fill.is_some() {
                 layer.additional_fills.clone()
@@ -310,19 +320,34 @@ impl Style {
             });
         }
         if let Some(fill) = &self.fill
-            && has_fill(layer)
+            && has_shape(layer)
+            && (fill.image.is_none() || layer.supports_additional_fills())
             && fill.gradient.valid_for(&layer.kind)
         {
             fields.fill = Some(fill.color.clone());
             fields.fill_opacity = Some(fill.opacity);
+            fields.fill_hit = Some(self.fill_hit);
             fields.gradient = Some(fill.gradient.clone());
             if layer.supports_additional_fills() {
+                // Вставка заменяет весь стек, включая верхний снимок и его кадр.
+                if fill.image.is_some() || layer.primary_image().is_some() {
+                    fields.fill_image = Some(etch_core::media::ImageChange(fill.image.clone()));
+                }
                 fields.additional_fills = Some(self.additional_fills.clone());
             }
         }
         if has_stroke(layer) && self.stroke.is_some() {
-            fields.stroke.clone_from(&self.stroke);
-            fields.additional_strokes = Some(self.additional_strokes.clone());
+            let adapt = |mut line: Stroke| {
+                line.glyphs = matches!(layer.kind, Kind::Text { .. })
+                    && (line.has_width() || line.glyphs || !self.additional_strokes.is_empty());
+                if !layer.supports_stroke_sides() {
+                    line.sides = None;
+                }
+                line
+            };
+            fields.stroke = self.stroke.clone().map(adapt);
+            fields.additional_strokes =
+                Some(self.additional_strokes.iter().cloned().map(adapt).collect());
         }
         if let Some(corners) = &self.corners
             && layer.supports_corners()
@@ -344,6 +369,19 @@ impl Style {
         let mut next = raw.bindings.clone();
         next.retain(|slot, _| !applies(fields, *slot));
         let mut detached = false;
+        if !self.fill_color_ref.is_empty() && fields.fill.is_some() {
+            if self.document == view.state.document.id
+                && view
+                    .state
+                    .document
+                    .colors
+                    .contains_key(&self.fill_color_ref)
+            {
+                fields.fill_color_ref = Some(self.fill_color_ref.clone());
+            } else {
+                detached = true;
+            }
+        }
         if !self.bindings.is_empty() {
             let mut probe = layer.clone();
             if let Some(layout) = &fields.layout {
@@ -372,11 +410,31 @@ impl Style {
         let mut operations = Vec::with_capacity(selection.len());
         let mut detached = false;
         let same = self.document == view.state.document.id;
+        if !same
+            && self
+                .fill
+                .iter()
+                .chain(&self.additional_fills)
+                .any(|fill| fill.image.is_some())
+        {
+            return Err("Для переноса фотографии в другой документ скопируй слой целиком".into());
+        }
+        if !same
+            && self
+                .stroke
+                .iter()
+                .chain(&self.additional_strokes)
+                .any(|line| line.image.is_some())
+        {
+            return Err(
+                "Для переноса изображения обводки в другой документ скопируй слой целиком".into(),
+            );
+        }
         for id in selection {
             let item = view.scenes[page]
                 .get(id)
                 .ok_or("Выделенный слой не найден")?;
-            if item.locked || matches!(item.layer.kind, Kind::SvgDefinitions) {
+            if item.locked || matches!(item.layer.kind, Kind::SvgDefinitions { .. }) {
                 return Err("В выделении есть недоступный для правки слой".into());
             }
             let mut fields = self.fields(&item.layer);
@@ -397,18 +455,16 @@ impl Style {
 }
 
 impl Editor {
-    pub(crate) fn properties_menu(&mut self, ui: &mut egui::Ui, scene: &Scene) {
-        if self.canvas.selection.is_empty() || !self.actor.can_inspect() {
-            return;
-        }
+    pub(super) fn properties_menu(&mut self, ui: &mut egui::Ui, scene: &Scene) {
+        let keys = crate::style::keys(ui, egui::Modifiers::COMMAND.plus(egui::Modifiers::ALT));
         let source = self.canvas.selection.len() == 1
             && self
                 .selected(scene)
-                .is_some_and(|item| !matches!(item.layer.kind, Kind::SvgDefinitions));
+                .is_some_and(|item| !matches!(item.layer.kind, Kind::SvgDefinitions { .. }));
         if ui
             .add_enabled(
                 source,
-                egui::Button::new("Копировать свойства    Ctrl+Alt+C"),
+                egui::Button::new(format!("Копировать свойства    {keys}+C")),
             )
             .on_hover_text("Оформление одного слоя. Для текста берётся первый фрагмент.")
             .clicked()
@@ -419,13 +475,13 @@ impl Editor {
         if self.can_paste_properties() {
             let editable = self.canvas.selection.iter().all(|id| {
                 scene.get(id).is_some_and(|item| {
-                    !item.locked && !matches!(item.layer.kind, Kind::SvgDefinitions)
+                    !item.locked && !matches!(item.layer.kind, Kind::SvgDefinitions { .. })
                 })
             });
             if ui
                 .add_enabled(
                     editable,
-                    egui::Button::new("Вставить свойства    Ctrl+Alt+V"),
+                    egui::Button::new(format!("Вставить свойства    {keys}+V")),
                 )
                 .on_hover_text("Применить совместимые свойства к выделенным слоям")
                 .clicked()
@@ -434,7 +490,6 @@ impl Editor {
                 ui.close();
             }
         }
-        ui.separator();
     }
 
     pub(crate) fn copy_properties(&mut self, ctx: &Context) {
@@ -465,23 +520,9 @@ impl Editor {
     }
 
     pub(crate) fn request_properties(&mut self, ctx: &Context) {
-        if !self.can_paste_properties() {
-            return;
+        if self.can_paste_properties() {
+            self.request_clipboard(ctx, Read::Properties);
         }
-        if self.clipboard.is_some() {
-            self.flash("Буфер обмена ещё занят");
-            return;
-        }
-        self.error = None;
-        self.clipboard = Some(Pending::new(
-            self,
-            Stage::Read {
-                request: Read::Properties,
-                until: ctx.input(|input| input.time + 2.0),
-            },
-        ));
-        ctx.send_viewport_cmd(ViewportCommand::RequestPaste);
-        ctx.request_repaint();
     }
 
     pub(super) fn paste_properties(&mut self, ctx: &Context, text: String) {

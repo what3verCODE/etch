@@ -981,6 +981,8 @@ fn discussion_edits_distinguish_same_named_guests_and_follow_role_changes_and_re
     );
     let thread = author.write(post).expect("note").thread.expect("id");
     let mut copy = guest.read("studio").expect("state");
+    let reviewer = guest.identity().expect("namesake");
+    assert!(!copy.threads[0].includes_author(reviewer.role, reviewer.member.as_ref()));
     let correction = change(
         "correct",
         Action::EditComment {
@@ -993,6 +995,8 @@ fn discussion_edits_distinguish_same_named_guests_and_follow_role_changes_and_re
     assert!(matches!(guest.write(correction.clone()), Err(e) if e.contains("forbidden")));
     host.team(&["role", &id, "viewer"]);
     assert!(author.write(correction.clone()).is_err());
+    let reader = author.identity().expect("new role");
+    assert!(copy.threads[0].includes_author(reader.role, reader.member.as_ref()));
     host.team(&["role", &id, "designer"]);
     let receipt = author
         .write(correction.clone())

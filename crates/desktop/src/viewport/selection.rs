@@ -8,7 +8,7 @@ use eframe::egui::{Color32, CursorIcon, Painter, Pos2, Rect, Shape, Stroke, Stro
 use etch_core::{document::Bounds, scene::Scene, transform::Transform};
 
 impl Editor {
-    fn selection_frame(&self, scene: &Scene) -> Option<Frame> {
+    pub(super) fn selection_frame(&self, scene: &Scene) -> Option<Frame> {
         if self.rail != Rail::Design
             || self.canvas.tool != Tool::Move
             || self.canvas.path.is_some()
@@ -63,10 +63,13 @@ impl Editor {
         if let Some(drag) = self.canvas.transform_drag() {
             return drag.handle.cursor(drag.frame.transform);
         }
-        self.handle_at(scene, area, pos)
-            .map_or(CursorIcon::Default, |(frame, handle)| {
-                handle.cursor(frame.transform)
-            })
+        if let Some(Gesture::Spacing(drag)) = &self.canvas.gesture {
+            return drag.target.cursor();
+        }
+        if let Some((frame, handle)) = self.handle_at(scene, area, pos) {
+            return handle.cursor(frame.transform);
+        }
+        self.spacing_cursor(scene, area, pos)
     }
 
     pub(super) fn begin_transform(&mut self, scene: &Scene, area: Rect, pos: Pos2) -> bool {
@@ -80,7 +83,7 @@ impl Editor {
             pos,
             frame,
             handle,
-            self.view.state.revision,
+            &self.view.state,
         ) {
             Ok(drag) => self.canvas.gesture = Some(Gesture::Transform(Box::new(drag))),
             Err(error) => self.flash(error),
@@ -91,6 +94,7 @@ impl Editor {
     pub(super) fn transform_interrupted(&mut self, ui: &Ui) -> bool {
         let (base, active) = match &self.canvas.gesture {
             Some(Gesture::Transform(drag)) => (drag.base, self.rail == Rail::Design),
+            Some(Gesture::Spacing(drag)) => (drag.base, self.rail == Rail::Design),
             Some(Gesture::Move { base, .. }) => (*base, true),
             _ => return false,
         };

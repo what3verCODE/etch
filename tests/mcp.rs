@@ -105,6 +105,43 @@ impl Drop for Peer {
 }
 
 #[test]
+fn the_agent_can_toggle_a_transparent_hotspot_without_changing_the_image() {
+    let dir = tempfile::tempdir().expect("profile");
+    let mut agent = Peer::start(dir.path(), "agent");
+    agent.initialize();
+    let target = json!({"document":"studio","page":"sample","layer_ids":["a"]});
+    let image = json!({"document":"studio","page":"sample","layer":"board"});
+    agent.ok(
+        "apply_change",
+        json!({"document":"studio","base":0,"key":"clear","label":"Убрать заливку",
+        "operations":[{"op":"set","id":"a","fields":{"fill_opacity":0}}]}),
+    );
+    let before = agent.call("get_image", image.clone());
+    assert_eq!(
+        agent.ok("get_context", target.clone())["layers"][0]["fill_hit"],
+        "visible"
+    );
+    agent.ok(
+        "apply_change",
+        json!({"document":"studio","base":1,"key":"hit","label":"Прозрачная область",
+        "operations":[{"op":"set","id":"a","fields":{"fill_hit":"transparent"}}]}),
+    );
+    assert_eq!(agent.call("get_image", image), before);
+    assert_eq!(
+        agent.ok("get_context", target.clone())["layers"][0]["fill_hit"],
+        "transparent"
+    );
+    agent.ok(
+        "undo_change",
+        json!({"document":"studio","base":2,"revision":2,"key":"undo-hit"}),
+    );
+    assert_eq!(
+        agent.ok("get_context", target)["layers"][0]["fill_hit"],
+        "visible"
+    );
+}
+
+#[test]
 fn the_agent_can_hide_an_outline_without_disturbing_lower_lines_or_the_layer_opacity() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let dir = tempfile::tempdir().expect("profile");
@@ -164,6 +201,101 @@ fn the_agent_can_hide_an_outline_without_disturbing_lower_lines_or_the_layer_opa
     );
     assert_eq!(viewer.call("get_image", image), both);
     assert_eq!(viewer.ok("get_context", target)["layers"], first["layers"]);
+}
+
+/// Снимок холста и экспорт слоя должны расходиться только в явно заданном режиме.
+#[test]
+fn isolated_layer_exports_keep_alpha_and_read_the_requested_version() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let dir = tempfile::tempdir().expect("profile");
+    let mut agent = Peer::start(dir.path(), "agent");
+    let mut viewer = Peer::start(dir.path(), "viewer");
+    agent.initialize();
+    viewer.initialize();
+    let catalog = viewer.rpc("tools/list", json!({}));
+    let tool = catalog["tools"]
+        .as_array()
+        .expect("catalog")
+        .iter()
+        .find(|t| t["name"] == "get_image")
+        .expect("image");
+    let schema = &tool["inputSchema"]["properties"];
+    assert!(schema["mode"].is_object() && schema["format"].is_object());
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+
+    agent.ok(
+        "apply_change",
+        json!({"document":"studio","key":"opacity","base":0,"label":"Opacity","operations":[
+            {"op":"set","id":"a","fields":{"fill":"#FF0000","opacity":0.5,"radius":0}}
+        ]}),
+    );
+    let saved = agent.ok(
+        "save_version",
+        json!({"document":"studio","key":"save","base":1,"name":"Alpha"}),
+    );
+    let canvas = json!({"document":"studio","page":"sample","layer":"a","revision":1});
+    let mut isolated = canvas.clone();
+    isolated["mode"] = json!("shape");
+    let image = viewer.call("get_image", isolated.clone());
+    let load = |response: &Value| {
+        assert_eq!(
+            response["content"][0]["mimeType"], "image/png",
+            "{response}"
+        );
+        let bytes = STANDARD
+            .decode(response["content"][0]["data"].as_str().expect("image"))
+            .expect("png");
+        resvg::tiny_skia::Pixmap::decode_png(&bytes).expect("bitmap")
+    };
+    let source = load(&viewer.call("get_image", canvas));
+    let cutout = load(&image);
+    let center =
+        |p: &resvg::tiny_skia::Pixmap| p.pixel(p.width() / 2, p.height() / 2).expect("center");
+    assert_eq!(center(&source).alpha(), 255);
+    assert_eq!(center(&cutout).alpha(), 128);
+    let mut scaled = isolated.clone();
+    scaled["scale"] = json!(2);
+    assert_eq!(
+        load(&viewer.call("get_image", scaled.clone())).width(),
+        2 * cutout.width()
+    );
+    scaled["format"] = json!("svg");
+    let svg = viewer.call("get_image", scaled.clone());
+    let content = &svg["content"][0];
+    assert_eq!(content["type"], "text");
+    let xml = content["text"].as_str().expect("source");
+    assert!(xml.starts_with("<svg") && xml.contains("#FF0000") && xml.contains("opacity=\"0.5\""));
+    scaled["mode"] = json!("canvas");
+    let full = viewer.call("get_image", scaled);
+    let background = full["content"][0]["text"].as_str().expect("canvas SVG");
+    assert!(background.starts_with("<svg") && background.contains("#FF0000"));
+    assert_ne!(background, xml);
+
+    for (field, value) in [
+        ("mode", json!("unknown")),
+        ("format", json!("pdf")),
+        ("layer", json!(null)),
+        ("layer", json!("absent")),
+        ("bounds", json!({"x":0,"y":0,"width":20,"height":10})),
+        ("scale", json!(0)),
+        ("page", json!("missing")),
+        ("filePath", json!("ignored.png")),
+    ] {
+        let mut invalid = isolated.clone();
+        invalid[field] = value;
+        assert_eq!(
+            viewer.call("get_image", invalid)["isError"],
+            true,
+            "{field}"
+        );
+    }
+    agent.ok(
+        "undo_change",
+        json!({"document":"studio","key":"opaque","base":1,"revision":1}),
+    );
+    assert_eq!(viewer.call("get_image", isolated.clone())["isError"], true);
+    isolated["version"] = saved["sequence"].clone();
+    assert_eq!(viewer.call("get_image", isolated), image);
 }
 
 #[test]
@@ -231,6 +363,81 @@ fn the_agent_can_change_a_lower_paint_without_losing_the_top_or_the_original_ima
         viewer.ok("get_context", target)["layers"],
         original["layers"]
     );
+}
+
+/// Один пакет меняет ровно 256 значений. Единичная отмена из другого окна возвращает все пиксели.
+#[test]
+fn one_cross_client_undo_recovers_all_swatches_after_an_atomic_opacity_change() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let dir = tempfile::tempdir().expect("profile");
+    let mut agent = Peer::start(dir.path(), "agent");
+    let mut designer = Peer::start(dir.path(), "designer");
+    agent.initialize();
+    designer.initialize();
+    let ids = (0..256).map(|i| format!("swatch{i}")).collect::<Vec<_>>();
+    let children = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            json!({
+                "id":id,"name":"Образец","kind":{"type":"rectangle"},"fill":"#B1B2B5",
+                "bounds":{"x":85+i%16*25,"y":84+i/16*20,"width":20,"height":16}
+            })
+        })
+        .collect::<Vec<_>>();
+    let setup = json!({"document":"studio","base":0,"key":"grid","label":"Палитра","operations":[
+        {"op":"insert","parent":"sample","layer":{"id":"palette","name":"Палитра",
+        "kind":{"type":"board","children":children},"bounds":{"x":162,"y":212,"width":640,"height":480},"fill":"#FFFFFF"}}
+    ]});
+    designer.ok("apply_change", setup);
+    let image = json!({"document":"studio","page":"sample","mode":"shape","layer":"palette"});
+    let inspect = |reader: &mut Peer, opacity: f64| {
+        let context = reader.ok(
+            "get_context",
+            json!({"document":"studio","page":"sample","layer_ids":ids,"limit":256}),
+        );
+        let layers = context["layers"].as_array().expect("swatches");
+        assert_eq!(layers.len(), 256);
+        assert!(layers.iter().zip(&ids).all(|(layer, id)| layer["id"] == *id
+            && (layer["opacity"].as_f64().expect("opacity") - opacity).abs() < 0.000_001));
+        let result = reader.call("get_image", image.clone());
+        STANDARD
+            .decode(result["content"][0]["data"].as_str().expect("image"))
+            .expect("PNG")
+    };
+    let original = inspect(&mut agent, 1.);
+    let changes = ids
+        .iter()
+        .map(|id| json!({"op":"set","id":id,"fields":{"opacity":0.83}}))
+        .collect::<Vec<_>>();
+    let edit = json!({"document":"studio","base":1,"key":"fade","label":"Прозрачность","operations":changes});
+    let mut invalid = edit.clone();
+    invalid["operations"][255]["id"] = json!("missing");
+    assert_eq!(agent.call("apply_change", invalid)["isError"], true);
+    assert_eq!(inspect(&mut designer, 1.), original);
+    let receipt = agent.ok("apply_change", edit.clone());
+    assert_eq!(receipt["revision"], 2);
+    assert_eq!(agent.ok("apply_change", edit), receipt);
+    let faded = inspect(&mut designer, 0.83);
+    let pixels = resvg::tiny_skia::Pixmap::decode_png(&faded).expect("image");
+    for i in 0..256 {
+        let color = pixels
+            .pixel(90 + i % 16 * 25, 90 + i / 16 * 20)
+            .expect("sample");
+        assert_eq!(
+            [color.red(), color.green(), color.blue(), color.alpha()],
+            [190, 191, 193, 255]
+        );
+    }
+    for revision in 2..=4 {
+        designer.ok("undo_change",json!({"document":"studio","key":format!("undo-{revision}"),"base":revision,"revision":revision}));
+        if revision == 3 {
+            assert_eq!(inspect(&mut agent, 0.83), faded);
+        } else {
+            assert_eq!(inspect(&mut agent, 1.), original);
+        }
+    }
 }
 
 #[test]
@@ -487,6 +694,324 @@ fn applying_constraints_over_mcp_updates_the_scene_and_the_same_undo_restores_th
     assert_eq!(peer.ok("get_context", subject)["layers"], after["layers"]);
 }
 
+/// Снимок справочника остаётся независимым от правок потребителя и ограничений на запись.
+#[test]
+fn an_imported_token_source_switches_once_and_only_in_the_authorized_document() {
+    let mut document = etch_core::document::Document::starter();
+    let local = document.tokens.as_ref().clone();
+    let mut provider = local.clone();
+    provider.active = "Коралл".into();
+    document.tokens = std::sync::Arc::new(
+        local
+            .with_sources(
+                "owner",
+                vec![("lib".into(), "Палитра".into(), provider)],
+                std::collections::BTreeSet::new(),
+                None,
+            )
+            .expect("sources"),
+    );
+    let dir = tempfile::tempdir().expect("profile");
+    std::sync::Arc::make_mut(&mut document.external_libraries).insert(
+        "missing".into(),
+        etch_core::library::ExternalLibrary {
+            name: Some("Other".into()),
+            slug: Some("other".into()),
+            used_by: ["owner".into()].into(),
+            ..etch_core::library::ExternalLibrary::default()
+        },
+    );
+    let file = dir.path().join("sources.etch");
+    etch_exchange::portable::save(&document, &file).expect("save");
+    let mut peer = Peer::start(dir.path(), "agent");
+    let mut viewer = Peer::start(dir.path(), "viewer");
+    peer.initialize();
+    viewer.initialize();
+    let output = Command::new(env!("CARGO_BIN_EXE_etch"))
+        .arg("--profile")
+        .arg(dir.path())
+        .arg("import")
+        .arg(&file)
+        .arg("--apply")
+        .env_remove("ETCH_DATABASE_URL")
+        .output()
+        .expect("import");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt: Value = serde_json::from_str(
+        String::from_utf8(output.stdout)
+            .expect("utf8")
+            .lines()
+            .last()
+            .expect("receipt"),
+    )
+    .expect("json");
+    let doc = &receipt["document"];
+    let tokens = json!({"document":doc});
+    let subject = json!({"document":doc,"page":"posters","layer_ids":["buy"]});
+    let local = viewer.ok("get_tokens", tokens.clone());
+    assert_eq!(local["library"]["sources"]["local"], "owner");
+    assert_eq!(local["external_libraries"]["missing"]["name"], "Other");
+    assert_eq!(
+        viewer.ok("get_components", tokens.clone())["external_libraries"],
+        local["external_libraries"]
+    );
+    assert_eq!(
+        local["library"]["sources"]["providers"]["lib"]["name"],
+        "Палитра"
+    );
+    let select = json!({"document":doc,"key":"provider","base":0,"label":"Palette","operations":[{"op":"set_token_source","source":"lib"}]});
+    assert_eq!(viewer.call("apply_change", select.clone())["isError"], true);
+    let ok = peer.ok("apply_change", select.clone());
+    assert_eq!(peer.ok("apply_change", select), ok);
+    assert_eq!(
+        viewer.ok("get_context", subject.clone())["layers"][0]["fill"],
+        "#FFB689"
+    );
+    let bad = json!({"document":doc,"key":"write","base":1,"label":"Replace","operations":[{"op":"set_tokens","library":local["library"]}]});
+    assert_eq!(peer.call("apply_change", bad)["isError"], true);
+    let next = viewer.ok("get_tokens", tokens.clone());
+    assert_eq!(next["library"]["sources"]["external"]["id"], "lib");
+    assert_eq!(next["revision"], 1);
+    peer.ok(
+        "undo_change",
+        json!({"document":doc,"key":"return","base":1,"revision":1}),
+    );
+    assert_eq!(
+        viewer.ok("get_context", subject)["layers"][0]["fill"],
+        "#DEFA70"
+    );
+    assert_eq!(viewer.ok("get_tokens", tokens)["library"], local["library"]);
+}
+
+/// Общий набор активируется один раз. Порядок тем в запросе не меняет порядок применения.
+#[test]
+fn an_agent_selects_one_theme_per_group_in_an_atomic_reversible_request() {
+    let dir = tempfile::tempdir().expect("profile");
+    let mut peer = Peer::start(dir.path(), "agent");
+    let mut viewer = Peer::start(dir.path(), "viewer");
+    peer.initialize();
+    viewer.initialize();
+    let target = json!({"document":"studio"});
+    let subject = json!({"document":"studio","page":"posters","layer_ids":["buy"]});
+    let mut library = viewer.ok("get_tokens", target.clone())["library"].take();
+    library["sets"].as_array_mut().expect("sets").push(json!({
+        "name":"layout","tokens":{"gap":{"type":"number","value":12}}
+    }));
+    library["themes"]
+        .as_array_mut()
+        .expect("themes")
+        .push(json!({
+            "name":"Compact","group":"Size","sets":["layout","Коралл"]
+        }));
+    let select = json!({"document":"studio","key":"both","base":0,"label":"Groups","operations":[
+        {"op":"set_tokens","library":library},
+        {"op":"set_active_themes","themes":["Compact","Коралл"]}
+    ]});
+    assert_eq!(viewer.call("apply_change", select.clone())["isError"], true);
+    let ok = peer.ok("apply_change", select.clone());
+    assert_eq!(peer.ok("apply_change", select), ok);
+    let combined = viewer.ok("get_tokens", target.clone());
+    assert_eq!(combined["revision"], 1);
+    assert_eq!(combined["active_themes"], json!(["Коралл", "Compact"]));
+    assert_eq!(combined["active_sets"], json!(["Коралл", "layout"]));
+    assert_eq!(combined["resolved"]["gap"]["value"], 12.0);
+    assert_eq!(
+        viewer.ok("get_context", subject.clone())["layers"][0]["fill"],
+        "#FFB689"
+    );
+    for (i, names) in [
+        json!(["Ультрафиолет", "Коралл"]),
+        json!(["Compact", "Compact"]),
+        json!(["Unknown"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let invalid = json!({"document":"studio","key":format!("conflict-{i}"),"base":1,"label":"Conflict","operations":[
+            {"op":"set_theme","name":"Ультрафиолет"},{"op":"set_active_themes","themes":names}
+        ]});
+        assert_eq!(peer.call("apply_change", invalid)["isError"], true);
+        assert_eq!(viewer.ok("get_tokens", target.clone()), combined);
+    }
+    peer.ok(
+        "apply_change",
+        json!({"document":"studio","key":"off","base":1,"label":"Off","operations":[
+            {"op":"set_active_themes","themes":[]}
+        ]}),
+    );
+    let disabled = viewer.ok("get_tokens", target.clone());
+    assert_eq!(disabled["active_themes"], json!([]));
+    assert_eq!(disabled["active_sets"], json!([]));
+    assert_eq!(
+        viewer.ok("get_context", subject)["layers"][0]["fill"],
+        "#FFB689"
+    );
+    peer.ok(
+        "undo_change",
+        json!({"document":"studio","key":"undo","base":2,"revision":2}),
+    );
+    assert_eq!(
+        viewer.ok("get_tokens", target)["library"],
+        combined["library"]
+    );
+}
+
+/// Выключение последнего набора не меняет видимый результат и не редактирует палитры.
+#[test]
+fn manual_token_set_selection_keeps_the_last_value_and_is_undoable() {
+    let dir = tempfile::tempdir().expect("profile");
+    let mut peer = Peer::start(dir.path(), "agent");
+    let mut viewer = Peer::start(dir.path(), "viewer");
+    peer.initialize();
+    viewer.initialize();
+    let subject = json!({"document":"studio","page":"posters","layer_ids":["buy"]});
+    let tokens = json!({"document":"studio"});
+    let initial = viewer.ok("get_tokens", tokens.clone());
+    peer.ok(
+        "apply_change",
+        json!({"document":"studio","key":"night","base":0,"label":"Theme","operations":[
+            {"op":"set_theme","name":"Коралл"}
+        ]}),
+    );
+    let before = viewer.ok("get_context", subject.clone());
+    assert_eq!(before["layers"][0]["fill"], "#FFB689");
+    let disable = json!({"document":"studio","key":"disable","base":1,"label":"Disable","operations":[{"op":"set_active_sets","sets":[]}]});
+    assert_eq!(
+        viewer.call("apply_change", disable.clone())["isError"],
+        true
+    );
+    let ok = peer.ok("apply_change", disable.clone());
+    assert_eq!(peer.ok("apply_change", disable), ok);
+    let inactive = viewer.ok("get_tokens", tokens.clone());
+    assert_eq!(inactive["library"]["themes"], initial["library"]["themes"]);
+    assert_eq!(inactive["library"]["active"], "");
+    assert_eq!(inactive["library"]["manual"], json!([]));
+    assert_eq!(inactive["resolved"], json!({}));
+    assert_eq!(
+        viewer.ok("get_context", subject.clone())["layers"],
+        before["layers"]
+    );
+    for (i, selection) in [json!(["absent"]), json!(["Коралл", "Коралл"])]
+        .into_iter()
+        .enumerate()
+    {
+        let bad = json!({"document":"studio","key":format!("bad-{i}"),"base":2,"label":"Invalid sets","operations":[{"op":"set_active_sets","sets":selection}]});
+        assert_eq!(peer.call("apply_change", bad)["isError"], true);
+    }
+    peer.ok(
+        "apply_change",
+        json!({"document":"studio","key":"order","base":2,"label":"Manual order","operations":[
+            {"op":"set_active_sets","sets":["Коралл","Ультрафиолет"]}
+        ]}),
+    );
+    assert_eq!(
+        viewer.ok("get_context", subject.clone())["layers"][0]["fill"],
+        "#FFB689"
+    );
+    assert_eq!(
+        viewer.ok("get_tokens", tokens.clone())["library"]["manual"],
+        json!(["Ультрафиолет", "Коралл"])
+    );
+    peer.ok(
+        "undo_change",
+        json!({"document":"studio","key":"undo","base":3,"revision":3}),
+    );
+    assert_eq!(
+        viewer.ok("get_tokens", tokens.clone())["library"],
+        inactive["library"]
+    );
+    assert_eq!(
+        viewer.ok("get_context", subject.clone())["layers"],
+        before["layers"]
+    );
+    peer.ok(
+        "apply_change",
+        json!({"document":"studio","key":"restore","base":4,"label":"Restore","operations":[
+            {"op":"set_theme","name":"Ультрафиолет"}
+        ]}),
+    );
+    assert_eq!(
+        viewer.ok("get_tokens", tokens)["library"],
+        initial["library"]
+    );
+    assert_eq!(
+        viewer.ok("get_context", subject)["layers"][0]["fill"],
+        "#DEFA70"
+    );
+}
+
+/// Дубликат появляется у наблюдателя целиком и возвращается с теми же ID после повтора.
+#[test]
+fn duplicate_layers_preserves_links_and_replays_the_same_children_once() {
+    let dir = tempfile::tempdir().expect("profile");
+    let mut peer = Peer::start(dir.path(), "agent");
+    let mut viewer = Peer::start(dir.path(), "viewer");
+    peer.initialize();
+    viewer.initialize();
+    let scope = json!({"document":"studio","page":"posters"});
+    let before = viewer.ok("get_context", scope.clone());
+    let change = json!({"document":"studio","key":"duplicate","base":0,"label":"Duplicate both boards","operations":[
+        {"op":"duplicate_layers","page":"posters","copies":{"listing":"tickets","event":"poster"},"dx":102,"dy":-8},
+        {"op":"set","id":"tickets","fields":{"name":"Tickets"}}
+    ]});
+    assert_eq!(viewer.call("apply_change", change.clone())["isError"], true);
+    let ok = peer.ok("apply_change", change.clone());
+    assert_eq!(peer.ok("apply_change", change), ok);
+    let after = viewer.ok("get_context", scope.clone());
+    let rows = after["layers"].as_array().expect("layers");
+    let boards: Vec<_> = rows
+        .iter()
+        .filter(|l| l["parent"] == "posters")
+        .map(|l| l["id"].as_str().expect("ID"))
+        .collect();
+    assert_eq!(boards, ["listing", "tickets", "event", "poster"]);
+    let tickets = rows.iter().find(|l| l["id"] == "tickets").expect("tickets");
+    assert_eq!(tickets["name"], "Tickets");
+    assert_eq!(
+        tickets["bounds"]["x"],
+        before["layers"][0]["bounds"]["x"].as_f64().expect("x") + 102.
+    );
+    assert_eq!(
+        tickets["bounds"]["y"],
+        before["layers"][0]["bounds"]["y"].as_f64().expect("y") - 8.
+    );
+    let cover = rows
+        .iter()
+        .find(|l| l["parent"] == "tickets" && l["click"]["target"] == "poster")
+        .expect("internal link");
+    assert_ne!(cover["id"], "cover");
+    assert!(
+        rows.iter()
+            .any(|l| l["id"] == "cover" && l["click"]["target"] == "event")
+    );
+    assert_eq!(
+        peer.call(
+            "apply_change",
+            json!({"document":"studio","key":"stale","base":0,"label":"Stale","operations":[
+                {"op":"duplicate_layers","page":"posters","copies":{"event":"stale"}}
+            ]})
+        )["isError"],
+        true
+    );
+    peer.ok(
+        "undo_change",
+        json!({"document":"studio","key":"undo-dup","base":1,"revision":1}),
+    );
+    assert_eq!(
+        viewer.ok("get_context", scope.clone())["layers"],
+        before["layers"]
+    );
+    peer.ok(
+        "undo_change",
+        json!({"document":"studio","key":"redo-dup","base":2,"revision":2}),
+    );
+    assert_eq!(viewer.ok("get_context", scope)["layers"], after["layers"]);
+}
+
 #[test]
 fn page_copy_and_order_replay_once_with_stable_layer_ids_and_original_threads() {
     let dir = tempfile::tempdir().expect("profile");
@@ -500,7 +1025,7 @@ fn page_copy_and_order_replay_once_with_stable_layer_ids_and_original_threads() 
         .find(|tool| tool["name"] == "apply_change")
         .expect("edit");
     let schema = edit["inputSchema"].to_string();
-    for operation in ["duplicate_page", "reorder_page"] {
+    for operation in ["duplicate_page", "reorder_page", "duplicate_layers"] {
         assert!(schema.contains(operation), "{operation}");
     }
     let original = json!({"document":"studio","page":"sample"});
@@ -597,11 +1122,681 @@ fn a_crop_roundtrips_over_mcp_and_undo_restores_the_original_preview() {
     let state = agent.ok("get_context", target);
     assert_eq!(state["layers"][0]["kind"]["fit"]["crop"]["x"], 0.5);
     assert_eq!(pixel(&mut agent).blue(), 255);
+    let fill =
+        json!({"document":"studio","page":"sample","layer":"photo","mode":"fill","revision":2});
+    let raw = agent.call("get_image", fill.clone());
+    assert_eq!(raw["content"][0]["mimeType"], "image/png");
+    assert_eq!(raw["content"][0]["data"], image);
+    for (field, invalid) in [
+        ("scale", json!(2)),
+        ("format", json!("svg")),
+        ("page", json!("missing")),
+        ("layer", json!("board")),
+        ("revision", json!(1)),
+    ] {
+        let mut args = fill.clone();
+        args[field] = invalid;
+        assert_eq!(agent.call("get_image", args)["isError"], true, "{field}");
+    }
     agent.ok(
         "undo_change",
         json!({"document":"studio","key":"reset","base":2,"revision":2}),
     );
     assert_eq!(pixel(&mut agent), before);
+}
+
+/// У готовой карточки есть вложенная кнопка, а у её подписи два уровня ссылок.
+fn card_document(agent: &mut Peer) {
+    agent.ok("apply_change",json!({"document":"studio","key":"cards","base":0,"label":"Cards","operations":[
+        {"op":"insert","parent":"posters","layer":{"id":"primary","name":"Кнопка","kind":{"type":"board","children":[
+            {"id":"caption","name":"Подпись","kind":{"type":"text","text":"Старый","size":14},"fill":"#F9FAFB","bounds":{"x":12,"y":8,"width":72,"height":24}}
+        ]},"component":{"type":"main","id":"button"},"bounds":{"x":100,"y":420,"width":96,"height":40},"fill":"#111122"}},
+        {"op":"insert","parent":"sample","layer":{"id":"shell","name":"Карточка","kind":{"type":"board","children":[]},
+            "component":{"type":"main","id":"card"},"bounds":{"x":200,"y":300,"width":240,"height":90},"fill":"#FEFEFE"}},
+        {"op":"insert","parent":"sample","layer":{"id":"empty","name":"Пустой","kind":{"type":"board","children":[]},
+            "component":{"type":"main","id":"other"},"bounds":{"x":220,"y":420,"width":36,"height":36},"fill":"#FEFEFE"}},
+        {"op":"instantiate","component":"button","id":"slot","parent":"shell","x":10,"y":12},
+        {"op":"instantiate","component":"card","id":"instance","parent":"posters","x":24,"y":32},
+        {"op":"set","id":"caption","fields":{"text":"Обновлено"}},
+        {"op":"set","id":"primary","fields":{"name":"Продолжить"}}
+    ]}));
+}
+
+/// Нет необходимости строить геометрию каждой страницы при поиске названия или унаследованного текста.
+#[test]
+fn finding_layers_across_pages_uses_inherited_values_and_guards_paging() {
+    let dir = tempfile::tempdir().expect("profile");
+    let mut agent = Peer::start(dir.path(), "agent");
+    agent.initialize();
+    card_document(&mut agent);
+    let mut args = json!({"document":"studio","query":"обновЛЕНо","kind":"text","limit":1});
+    let head = agent.ok("find_layers", args.clone());
+    assert_eq!(head["total"], 3);
+    assert_eq!(head["revision"], 1);
+    assert_eq!(head["next_offset"], 1);
+    assert_eq!(head["layers"][0]["id"], "caption");
+    assert_eq!(head["layers"][0]["page"], "posters");
+    args["revision"] = head["revision"].clone();
+    args["offset"] = head["next_offset"].clone();
+    args["limit"] = json!(2);
+    let tail = agent.ok("find_layers", args.clone());
+    assert_eq!(tail["layers"][1]["parent"], "slot");
+    assert_eq!(tail["layers"][1]["page"], "sample");
+    assert!(tail["next_offset"].is_null());
+    let buttons = agent.ok(
+        "find_layers",
+        json!({"document":"studio","component":"button","query":"продолж"}),
+    );
+    assert_eq!(buttons["total"], 3);
+    assert_eq!(buttons["layers"][1]["parent"], "instance");
+    assert_eq!(buttons["layers"][1]["name"], "Продолжить");
+    assert_eq!(buttons["layers"][1]["component_id"], "button");
+    let list = json!({"document":"studio","revision":1});
+    let catalog = agent.ok("get_components", list.clone());
+    assert_eq!(catalog["components"][0]["page"], "posters");
+    assert_eq!(catalog["components"][1]["page"], "sample");
+    let id = tail["layers"][0]["id"].clone();
+    agent.ok(
+        "apply_change",
+        json!({"document":"studio","key":"local","base":1,"label":"Local","operations":[
+            {"op":"set","id":id,"fields":{"text":"Местная правка"}}
+        ]}),
+    );
+    assert_eq!(agent.call("find_layers", args)["isError"], true);
+    assert_eq!(agent.call("get_components", list)["isError"], true);
+    assert_eq!(
+        agent.ok(
+            "find_layers",
+            json!({"document":"studio","query":"обновлено"})
+        )["total"],
+        2
+    );
+    assert_eq!(
+        agent.ok(
+            "find_layers",
+            json!({"document":"studio","query":"местная"})
+        )["layers"][0]["id"],
+        id
+    );
+    assert_eq!(
+        agent.call("find_layers", json!({"document":"studio","query":" "}))["isError"],
+        true
+    );
+    assert_eq!(
+        agent.call("find_layers", json!({"document":"studio","limit":0}))["isError"],
+        true
+    );
+}
+
+/// Проверяем цепочку, переход к исходнику и локальную правку подписи.
+#[test]
+fn inspecting_a_nested_component_shows_its_text_owner_before_and_after_a_local_edit() {
+    let dir = tempfile::tempdir().expect("profile");
+    let mut agent = Peer::start(dir.path(), "agent");
+    let mut viewer = Peer::start(dir.path(), "viewer");
+    agent.initialize();
+    viewer.initialize();
+    card_document(&mut agent);
+    let member = viewer.ok(
+        "get_context",
+        json!({"document":"studio","within":"instance","kind":"text"}),
+    );
+    let label = &member["layers"][0]["id"];
+    let button = &member["layers"][0]["parent"];
+    let inspect = json!({"document":"studio","layer":label});
+    let original = viewer.ok("get_component", inspect.clone());
+    assert_eq!(original["sources"].as_array().expect("sources").len(), 2);
+    assert_eq!(original["sources"][0]["page"], "sample");
+    assert_eq!(original["sources"][1]["id"], "caption");
+    assert_eq!(original["origins"]["text"], "caption");
+    assert_eq!(original["instances"][0]["id"], button.clone());
+    assert_eq!(original["instances"][0]["component_id"], "button");
+    assert_eq!(original["instances"][1]["id"], "instance");
+    let stale = json!({"document":"studio","layer":button,"revision":1});
+    assert_eq!(
+        viewer.ok("get_component", stale.clone())["component_id"],
+        "button"
+    );
+    agent.ok(
+        "apply_change",
+        json!({"document":"studio","key":"local","base":1,"label":"Local","operations":[
+            {"op":"set","id":label,"fields":{"text":"Купить"}}
+        ]}),
+    );
+    assert_eq!(viewer.call("get_component", stale)["isError"], true);
+    let current = viewer.ok("get_component", inspect);
+    assert_eq!(&current["origins"]["text"], label);
+    assert_eq!(current["origins"]["typography"], "caption");
+    assert_eq!(current["revision"], 2);
+}
+
+/// У верхнего отступа и промежутка в панели разные владельцы до передачи в оригинал.
+#[test]
+fn inspecting_a_nested_wrapper_shows_independent_gap_padding_and_direction_owners() {
+    let dir = tempfile::tempdir().expect("profile");
+    let mut agent = Peer::start(dir.path(), "agent");
+    let mut designer = Peer::start(dir.path(), "designer");
+    agent.initialize();
+    designer.initialize();
+    card_document(&mut agent);
+    let inspect = json!({"document":"studio","layer":"instance"});
+    designer.ok("apply_change",json!({"document":"studio","key":"padding","base":1,"label":"Padding","operations":[
+        {"op":"set","id":"shell","fields":{"layout":{"type":"flex","direction":"column","settings":{"gap":{"row":12}}}}},
+        {"op":"set","id":"instance","fields":{"layout":{"type":"flex","direction":"column","settings":{"gap":{"row":12},"padding":{"top":8}}}}},
+        {"op":"set","id":"shell","fields":{"layout":{"type":"flex","direction":"column_reverse","wrap":true,"settings":{"gap":{"row":24}}}}}
+    ]}));
+    let before = agent.ok("get_component", inspect.clone());
+    let origins = &before["origins"];
+    assert_eq!(origins["layout"], "instance");
+    assert_eq!(origins["layout_padding"], "instance");
+    assert_eq!(origins["layout_gap"], "shell");
+    assert_eq!(origins["layout_flex_direction"], "shell");
+    assert_eq!(origins["layout_wrap"], "shell");
+    assert!(origins.get("layout_grid_columns").is_none());
+    assert!(origins.get("layout_justify_items").is_none());
+    agent.ok(
+        "apply_change",
+        json!({"document":"studio","key":"promote","base":2,"label":"Update","operations":[
+            {"op":"update_component","id":"instance"}
+        ]}),
+    );
+    let promoted = designer.ok("get_component", inspect.clone());
+    for property in [
+        "layout",
+        "layout_padding",
+        "layout_gap",
+        "layout_flex_direction",
+        "layout_wrap",
+    ] {
+        assert_eq!(promoted["origins"][property], "shell");
+    }
+    agent.ok(
+        "undo_change",
+        json!({"document":"studio","key":"revert","base":3,"revision":3}),
+    );
+    assert_eq!(
+        designer.ok("get_component", inspect)["origins"],
+        before["origins"]
+    );
+}
+
+/// Проверяем владельцев ширины и локального отступа до передачи правки в карточку и после отмены.
+#[test]
+fn inspecting_a_nested_item_keeps_the_margin_and_max_width_owners_separate_when_published() {
+    let dir = tempfile::tempdir().expect("profile");
+    let mut agent = Peer::start(dir.path(), "agent");
+    let mut designer = Peer::start(dir.path(), "designer");
+    agent.initialize();
+    designer.initialize();
+    card_document(&mut agent);
+    let response = designer.ok(
+        "get_context",
+        json!({"document":"studio","within":"instance","kind":"text"}),
+    );
+    let button = response["layers"][0]["parent"].as_str().expect("button");
+    let inspect = json!({"document":"studio","layer":button});
+    designer.ok("apply_change",json!({"document":"studio","key":"local","base":1,"label":"Margin","operations":[
+        {"op":"set","id":"slot","fields":{"item":{"width":"fill","max_width":148,"margin":{"left":4}}}},
+        {"op":"set","id":button,"fields":{"item":{"width":"fill","max_width":148,"margin":{"left":8}}}},
+        {"op":"set","id":"slot","fields":{"item":{"width":"fill","max_width":96,"margin":{"left":12},"z_index":7}}}
+    ]}));
+    let before = agent.ok("get_component", inspect.clone());
+    let origins = &before["origins"];
+    assert_eq!(origins["item"], button);
+    assert_eq!(origins["item_margin"], button);
+    assert_eq!(origins["item_width"], "slot");
+    assert_eq!(origins["item_max_width"], "slot");
+    assert_eq!(origins["item_z_index"], "slot");
+    assert_eq!(origins["item_height"], "primary");
+    agent.ok(
+        "apply_change",
+        json!({"document":"studio","key":"promote","base":2,"label":"Update","operations":[
+            {"op":"update_component","id":"instance"}
+        ]}),
+    );
+    let promoted = designer.ok("get_component", inspect.clone());
+    for property in [
+        "item",
+        "item_margin",
+        "item_width",
+        "item_max_width",
+        "item_z_index",
+    ] {
+        assert_eq!(promoted["origins"][property], "slot");
+    }
+    assert_eq!(promoted["origins"]["item_height"], "primary");
+    agent.ok(
+        "undo_change",
+        json!({"document":"studio","key":"revert","base":3,"revision":3}),
+    );
+    assert_eq!(
+        designer.ok("get_component", inspect)["origins"],
+        before["origins"]
+    );
+}
+
+/// При изменении основного компонента локальные свойства переходят к его вложенному слою.
+#[test]
+fn the_agent_can_update_the_main_component_from_a_copy_and_undo_the_update() {
+    let dir = tempfile::tempdir().expect("profile");
+    let mut agent = Peer::start(dir.path(), "agent");
+    let mut designer = Peer::start(dir.path(), "designer");
+    agent.initialize();
+    designer.initialize();
+    card_document(&mut agent);
+    let response = designer.ok(
+        "get_context",
+        json!({"document":"studio","within":"instance","kind":"text"}),
+    );
+    let label = response["layers"][0]["id"].as_str().expect("label");
+    designer.ok(
+        "apply_change",
+        json!({"document":"studio","key":"local","base":1,"label":"Caption","operations":[
+            {"op":"set","id":label,"fields":{"text":"Купить","size":23}}
+        ]}),
+    );
+    let inspect = json!({"document":"studio","layer":label});
+    let before = agent.ok("get_component", inspect.clone());
+    let target = &before["sources"][0]["id"];
+    assert_eq!(before["origins"]["text"], label);
+    agent.ok(
+        "apply_change",
+        json!({"document":"studio","key":"promote","base":2,"label":"Update","operations":[
+            {"op":"update_component","id":"instance"}
+        ]}),
+    );
+    let after = designer.ok("get_component", inspect.clone());
+    assert_eq!(&after["origins"]["text"], target);
+    assert_eq!(&after["origins"]["typography"], target);
+    agent.ok(
+        "undo_change",
+        json!({"document":"studio","key":"revert","base":3,"revision":3}),
+    );
+    assert_eq!(
+        designer.ok("get_component", inspect)["origins"],
+        before["origins"]
+    );
+}
+
+/// Создаёт два ресурса разной ширины для проверки адресации по ID.
+fn photo(width: u32) -> String {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use resvg::tiny_skia::Pixmap;
+    STANDARD.encode(
+        Pixmap::new(width, 10)
+            .expect("photo")
+            .encode_png()
+            .expect("png"),
+    )
+}
+
+/// Те же четыре пары размеров, что принимает importImage в Penpot.
+#[test]
+fn importing_a_photo_uses_original_dimensions_or_the_requested_side_and_undoes_in_one_step() {
+    let dir = tempfile::tempdir().expect("profile");
+    let mut agent = Peer::start(dir.path(), "agent");
+    let mut reader = Peer::start(dir.path(), "viewer");
+    agent.initialize();
+    reader.initialize();
+    let specs = [
+        ("original", json!({}), 20., 10.),
+        ("wide", json!({"width":85}), 85., 42.5),
+        ("tall", json!({"height":35}), 70., 35.),
+        ("exact", json!({"width":130,"height":108}), 130., 108.),
+    ];
+    let image = photo(20);
+    let mut ops = Vec::new();
+    for (id, size, _, _) in &specs {
+        let mut op = json!({"op":"import_image","name":"Photo","id":id,"parent":"board","image":image,"x":12,"y":26});
+        for (k, v) in size.as_object().expect("dimensions") {
+            op[k] = v.clone();
+        }
+        ops.push(op);
+    }
+    let input =
+        json!({"document":"studio","base":0,"key":"sizes","label":"Pictures","operations":ops});
+    assert_eq!(reader.call("apply_change", input.clone())["isError"], true);
+    let receipt = agent.ok("apply_change", input.clone());
+    assert_eq!(agent.ok("apply_change", input), receipt);
+    assert_eq!(receipt["revision"], 1);
+    for (id, _, width, height) in specs {
+        let layer = reader.ok("get_context", json!({"document":"studio","layer_ids":[id]}));
+        assert_eq!(
+            layer["layers"][0]["bounds"],
+            json!({"x":12.,"y":26.,"width":width,"height":height})
+        );
+        assert_eq!(layer["layers"][0]["kind"]["fit"], "stretch");
+        assert_eq!(
+            reader.call(
+                "get_image",
+                json!({"document":"studio","mode":"fill","page":"sample","layer":id})
+            )["content"][0]["data"],
+            image
+        );
+    }
+    agent.ok(
+        "undo_change",
+        json!({"document":"studio","base":1,"key":"undo-images","revision":1}),
+    );
+    assert_eq!(
+        reader.ok("find_layers", json!({"document":"studio","kind":"image"}))["total"],
+        0
+    );
+}
+
+/// Сверено с createShapeFromSvg в Penpot 2.19.6 без последующего изменения координат.
+#[test]
+fn importing_svg_keeps_the_center_at_the_parent_origin_until_the_designer_moves_it() {
+    let dir = tempfile::tempdir().expect("profile");
+    let mut agent = Peer::start(dir.path(), "agent");
+    agent.initialize();
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="32"><path d="M4 16L18 26L44 4" stroke="#146aef" stroke-width="4" fill="none"/></svg>"##;
+    agent.ok(
+        "apply_change",
+        json!({"document":"studio","key":"import","base":0,"label":"Add icon","operations":[
+            {"op":"create_shape_from_svg","parent":"sample","id":"tick","name":"Done","svg":svg}
+        ]}),
+    );
+    let state = agent.ok(
+        "get_context",
+        json!({"document":"studio","layer_ids":["tick"]}),
+    );
+    assert_eq!(
+        state["layers"][0]["bounds"],
+        json!({"x":-24.,"y":-16.,"width":48.,"height":32.})
+    );
+}
+
+/// Вставленный SVG остаётся редактируемым после перезапуска, в том числе при повторе запроса.
+#[test]
+fn importing_svg_from_a_message_preserves_the_path_and_the_embedded_image_across_a_retry() {
+    let dir = tempfile::tempdir().expect("profile");
+    let image = photo(20);
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="32"><g><path d="M4 16L18 26L44 4" stroke="#146aef" stroke-width="4" fill="none"/><image href="data:image/png;base64,{image}" width="20" height="10"/></g></svg>"##
+    );
+    let change = json!({"document":"studio","key":"vector","base":0,"label":"Add icon","operations":[
+        {"op":"create_shape_from_svg","parent":"board","id":"tick","name":"Done","svg":svg},
+        {"op":"set","id":"tick","fields":{"x":14,"y":23}}
+    ]});
+    let receipt = {
+        let mut agent = Peer::start(dir.path(), "agent");
+        agent.initialize();
+        agent.ok("apply_change", change.clone())
+    };
+    let mut agent = Peer::start(dir.path(), "agent");
+    agent.initialize();
+    assert_eq!(agent.ok("apply_change", change), receipt);
+    let state = agent.ok(
+        "get_context",
+        json!({"document":"studio","layer_ids":["tick"]}),
+    );
+    assert_eq!(
+        state["layers"][0]["bounds"],
+        json!({"x":14.,"y":23.,"width":48.,"height":32.})
+    );
+    let child = |agent: &mut Peer, kind: &str| {
+        let page = agent.ok(
+            "get_context",
+            json!({"document":"studio","within":"tick","kind":kind}),
+        );
+        page["layers"][0]["id"].clone()
+    };
+    let picture = child(&mut agent, "image");
+    let source = json!({"document":"studio","page":"sample","layer":picture,"mode":"fill"});
+    assert_eq!(
+        agent.call("get_image", source.clone())["content"][0]["data"],
+        image
+    );
+    let path = child(&mut agent, "path");
+    let read = json!({"document":"studio","layer":path});
+    let nodes = agent.ok("get_path", read.clone());
+    assert_eq!(nodes["contours"][0]["nodes"][1]["point"], json!([14., 22.]));
+    agent.ok(
+        "apply_change",
+        json!({"document":"studio","key":"point","base":1,"label":"Adjust icon","operations":[
+            {"op":"edit_path","id":path,"action":{"type":"move","nodes":[[0,1]],"delta":[2,-3]}}
+        ]}),
+    );
+    assert_eq!(
+        agent.ok("get_path", read.clone())["contours"][0]["nodes"][1]["point"],
+        json!([16., 19.])
+    );
+    agent.ok(
+        "undo_change",
+        json!({"document":"studio","base":2,"revision":2,"key":"undo-point"}),
+    );
+    assert_eq!(agent.ok("get_path", read)["contours"], nodes["contours"]);
+    agent.ok(
+        "undo_change",
+        json!({"document":"studio","base":3,"revision":1,"key":"undo-svg"}),
+    );
+    assert_eq!(agent.call("get_image", source.clone())["isError"], true);
+    agent.ok(
+        "undo_change",
+        json!({"document":"studio","base":4,"revision":4,"key":"redo-svg"}),
+    );
+    assert_eq!(child(&mut agent, "path"), path);
+    assert_eq!(agent.call("get_image", source)["content"][0]["data"], image);
+}
+
+/// Нельзя потерять часть значка или перезаписать слой при ошибке импорта.
+#[test]
+fn malformed_or_lossy_imports_reject_the_whole_change() {
+    let dir = tempfile::tempdir().expect("profile");
+    let mut agent = Peer::start(dir.path(), "agent");
+    agent.initialize();
+    let before = agent.ok(
+        "get_context",
+        json!({"document":"studio","layer_ids":["a"]}),
+    );
+    for source in [
+        json!({"op":"import_image","parent":"board","name":"Logo","id":"bad","image":photo(18),"width":0}),
+        json!({"op":"import_image","parent":"board","name":"Logo","id":"bad","image":photo(18),"height":-1}),
+        json!({"op":"import_image","parent":"board","name":"Logo","id":"bad","image":"broken"}),
+        json!({"op":"create_shape_from_svg","parent":"board","id":"bad","name":"Icon","svg":"<svg>"}),
+        json!({"op":"create_shape_from_svg","parent":"board","id":"bad","name":"Icon","svg":r#"<svg width="48" height="32"><rect width="8" height="8"/><image href="file:///not-an-image" width="20" height="10"/></svg>"#}),
+    ] {
+        let rejected = agent.call(
+            "apply_change",
+            json!({"document":"studio","key":"denied","base":0,"label":"Try","operations":[
+                {"op":"set","id":"a","fields":{"name":"Changed"}},source
+            ]}),
+        );
+        assert_eq!(rejected["isError"], true);
+        assert_eq!(
+            agent.ok(
+                "get_context",
+                json!({"document":"studio","layer_ids":["a"]})
+            ),
+            before
+        );
+    }
+}
+
+/// Унаследованная верхняя фотография доступна в режиме fill. Обе находятся по источнику.
+#[test]
+fn the_agent_finds_both_photos_and_can_remove_only_the_top_one_in_a_copy() {
+    let dir = tempfile::tempdir().expect("profile");
+    let mut agent = Peer::start(dir.path(), "agent");
+    agent.initialize();
+    agent.ok("apply_change",json!({"document":"studio","key":"photos","base":0,"label":"Pictures","operations":[
+        {"op":"add_image","id":"photo-front","image":photo(12)},
+        {"op":"add_image","id":"photo-back","image":photo(18)},
+        {"op":"insert","parent":"posters","layer":{"id":"photos","name":"Card","kind":{"type":"board","children":[
+            {"id":"pane","name":"Pane","kind":{"type":"rectangle"},"bounds":{"x":2,"y":2,"width":72,"height":96},"fill":"#FFFFFF"}
+        ]},"component":{"type":"main","id":"card-photos"},"bounds":{"x":16,"y":30,"width":76,"height":100},"fill":"#ECECEC"}},
+        {"op":"instantiate","component":"card-photos","id":"photo-copy","parent":"sample","x":10,"y":12},
+        {"op":"set","id":"pane","fields":{"fill_image":{"asset":"photo-front","fit":"cover"},"fill_opacity":0.35,
+            "additional_fills":[{"color":"#000000","image":{"asset":"photo-back","fit":"stretch"}}]}}
+    ]}));
+    let second = json!({"document":"studio","asset":"photo-back"});
+    let links = agent.ok("find_layers", second.clone());
+    assert_eq!(links["total"], 2);
+    let id = &links["layers"][1]["id"];
+    assert_eq!(links["layers"][1]["kind"]["type"], "image");
+    assert_eq!(links["layers"][1]["asset"], "photo-back");
+    let first = json!({"document":"studio","kind":"image","asset":"photo-front"});
+    assert_eq!(agent.ok("find_layers", first.clone())["total"], 2);
+    let fill = json!({"document":"studio","page":"sample","layer":id,"mode":"fill"});
+    assert_eq!(
+        agent.call("get_image", fill.clone())["content"][0]["data"],
+        photo(12)
+    );
+    let local = json!({"document":"studio","key":"local","base":1,"label":"Tint","operations":[
+        {"op":"set","id":id,"fields":{"fill_image":null,"fill":"#146AEF"}}
+    ]});
+    agent.ok("apply_change", local.clone());
+    drop(agent);
+    let mut agent = Peer::start(dir.path(), "agent");
+    agent.initialize();
+    assert_eq!(agent.ok("apply_change", local)["revision"], 2);
+    assert_eq!(agent.ok("find_layers", first.clone())["total"], 1);
+    let links = agent.ok("find_layers", second);
+    assert_eq!(links["total"], 2);
+    assert_eq!(links["layers"][1]["kind"]["type"], "rectangle");
+    let target = json!({"document":"studio","layer_ids":[id]});
+    let state = agent.ok("get_context", target);
+    let pane = &state["layers"][0];
+    assert_eq!(pane["fill"], "#146AEF");
+    assert_eq!(pane["additional_fills"][0]["image"]["asset"], "photo-back");
+    assert_eq!(
+        agent.call("get_image", fill.clone())["content"][0]["data"],
+        photo(18)
+    );
+    assert_eq!(
+        &agent.ok("get_component", json!({"document":"studio","layer":id}))["origins"]["image"],
+        id
+    );
+    agent.ok(
+        "undo_change",
+        json!({"document":"studio","key":"undo","base":2,"revision":2}),
+    );
+    assert_eq!(agent.ok("find_layers", first)["total"], 2);
+    assert_eq!(
+        agent.call("get_image", fill)["content"][0]["data"],
+        photo(12)
+    );
+}
+
+/// После смены ресурса в оригинале поиск находит новый файл и на страницах экземпляров.
+#[test]
+fn finding_image_uses_respects_inherited_and_local_replacements() {
+    let dir = tempfile::tempdir().expect("profile");
+    let mut viewer = Peer::start(dir.path(), "agent");
+    viewer.initialize();
+    viewer.ok("apply_change",json!({"document":"studio","key":"photos","base":0,"label":"Symbols","operations":[
+        {"op":"add_image","id":"a1","image":photo(12)},
+        {"op":"add_image","id":"a2","image":photo(18)},
+        {"op":"insert","parent":"posters","layer":{"id":"logo-master","name":"Logo","kind":{"type":"board","children":[
+            {"id":"photo","name":"Photo","kind":{"type":"image","asset":"a1"},"bounds":{"x":2,"y":2,"width":28,"height":28},"fill":"#FFFFFF"}
+        ]},"component":{"type":"main","id":"symbol"},"bounds":{"x":16,"y":30,"width":32,"height":32},"fill":"#111122"}},
+        {"op":"instantiate","component":"symbol","id":"slot","parent":"sample","x":10,"y":12},
+        {"op":"set","id":"photo","fields":{"asset":"a2"}}
+    ]}));
+    let used = json!({"document":"studio","asset":"a2"});
+    let links = viewer.ok("find_layers", used.clone());
+    assert_eq!(links["total"], 2);
+    assert_eq!(links["layers"][0]["id"], "photo");
+    assert_eq!(links["layers"][0]["asset"], "a2");
+    assert_eq!(links["layers"][0]["kind"]["type"], "image");
+    assert_eq!(
+        viewer.ok(
+            "get_component",
+            json!({"document":"studio","layer":links["layers"][1]["id"]})
+        )["origins"]["image"],
+        "photo"
+    );
+
+    let instance = &links["layers"][1]["id"];
+    assert_eq!(links["layers"][1]["page"], "sample");
+    viewer.ok(
+        "apply_change",
+        json!({"document":"studio","key":"local","base":1,"label":"Local","operations":[
+            {"op":"set","id":instance,"fields":{"asset":"a1"}}
+        ]}),
+    );
+    assert_eq!(viewer.ok("find_layers", used)["total"], 1);
+    let local = viewer.ok("find_layers", json!({"document":"studio","asset":"a1"}));
+    assert_eq!(&local["layers"][0]["id"], instance);
+    assert_eq!(local["layers"][0]["parent"], "slot");
+}
+
+/// Источник заливки другого слоя можно проверить до замены, а затем вернуть прежний снимок.
+#[test]
+fn the_agent_can_preview_another_layers_image_and_replace_a_single_cropped_layer() {
+    let dir = tempfile::tempdir().expect("profile");
+    let mut agent = Peer::start(dir.path(), "agent");
+    let mut viewer = Peer::start(dir.path(), "viewer");
+    agent.initialize();
+    viewer.initialize();
+    let first = photo(12);
+    let second = photo(18);
+    let fit = json!({"crop":{"x":0.25,"y":0.125,"width":0.625,"height":0.5}});
+    agent.ok("apply_change", json!({"document":"studio","key":"photos","base":0,"label":"Photos","operations":[
+        {"op":"add_image","id":"a1","image":first},
+        {"op":"add_image","id":"a2","image":second},
+        {"op":"insert","parent":"board","layer":{"id":"photo","name":"Photo","kind":{"type":"image","asset":"a1","fit":fit},
+        "bounds":{"x":10,"y":20,"width":80,"height":40},"fill":"#FFFFFF"}},
+        {"op":"insert","parent":"board","layer":{"id":"reference","name":"Reference","kind":{"type":"image","asset":"a2"},
+        "bounds":{"x":100,"y":20,"width":18,"height":10},"fill":"#FFFFFF"}}
+    ]}));
+    let matches = viewer.ok(
+        "find_layers",
+        json!({"document":"studio","kind":"image","query":"Reference","revision":1}),
+    );
+    let other = &matches["layers"][0];
+    assert_eq!(other["asset"], "a2");
+    let preview =
+        json!({"document":"studio","mode":"fill","page":"sample","layer":other["id"],"revision":1});
+    assert_eq!(
+        viewer.call("get_image", preview.clone())["content"][0]["data"],
+        second
+    );
+    for (field, invalid) in [
+        ("page", json!("missing")),
+        ("layer", json!("board")),
+        ("bounds", json!({"x":0,"y":0,"width":1,"height":1})),
+        ("scale", json!(2)),
+        ("format", json!("svg")),
+    ] {
+        let mut args = preview.clone();
+        args[field] = invalid;
+        assert_eq!(viewer.call("get_image", args)["isError"], true, "{field}");
+    }
+    let replace = json!({"document":"studio","key":"replace","base":1,"label":"Replace photo","operations":[
+        {"op":"set","id":"photo","fields":{"asset":other["asset"]}}
+    ]});
+    assert_eq!(agent.ok("apply_change", replace)["revision"], 2);
+    assert_eq!(viewer.call("get_image", preview)["isError"], true);
+    let target = json!({"document":"studio","layer_ids":["photo"]});
+    let state = viewer.ok("get_context", target.clone());
+    assert_eq!(
+        state["layers"][0]["kind"],
+        json!({"type":"image","asset":"a2","fit":fit})
+    );
+    let source = json!({"document":"studio","page":"sample","mode":"fill","layer":"photo"});
+    assert_eq!(
+        viewer.call("get_image", source.clone())["content"][0]["data"],
+        second
+    );
+    agent.ok(
+        "undo_change",
+        json!({"document":"studio","key":"undo-photo","base":2,"revision":2}),
+    );
+    assert_eq!(
+        viewer.call("get_image", source)["content"][0]["data"],
+        first
+    );
+    assert_eq!(
+        viewer.ok("get_context", target)["layers"][0]["kind"]["fit"],
+        fit
+    );
+    let reference = json!({"document":"studio","page":"sample","mode":"fill","layer":"reference"});
+    assert_eq!(
+        viewer.call("get_image", reference)["content"][0]["data"],
+        second
+    );
 }
 
 #[test]
@@ -754,6 +1949,61 @@ fn desktop_observer_notices_an_agent_commit_and_a_duplicate_does_not_advance_the
     assert!(
         matches!(desktop.request(Request::Watch{observed:initial}),Ok(Reply::Cursor(value)) if value==current)
     );
+}
+
+#[test]
+fn the_agent_can_bind_two_stroke_sides_switch_the_theme_and_undo_without_a_window() {
+    let dir = tempfile::tempdir().expect("profile");
+    let mut agent = Peer::start(dir.path(), "agent");
+    let mut viewer = Peer::start(dir.path(), "viewer");
+    agent.initialize();
+    viewer.initialize();
+    let target = json!({"document":"studio","page":"sample","layer_ids":["a"]});
+    let image = json!({"document":"studio","page":"sample","layer":"a"});
+    let mut library = agent.ok("get_tokens", json!({"document":"studio"}))["library"].take();
+    for (index, line, other) in [(0, 3, 8), (1, 13, 9)] {
+        library["sets"][index]["tokens"]["line"] = json!({"type":"number","value":line});
+        library["sets"][index]["tokens"]["other"] = json!({"type":"number","value":other});
+    }
+    let request = json!({"document":"studio","base":0,"key":"side-tokens","label":"Обводка","operations":[
+        {"op":"set_tokens","library":library},
+        {"op":"set","id":"a","fields":{"stroke":{"width":5,"alignment":"inner",
+            "sides":{"right":3,"bottom":8,"left":3}},
+            "bindings":{"stroke_width_right":"line","stroke_width_bottom":"other"}}}
+    ]});
+    assert_eq!(
+        viewer.call("apply_change", request.clone())["isError"],
+        true
+    );
+    let receipt = agent.ok("apply_change", request.clone());
+    assert_eq!(agent.ok("apply_change", request), receipt);
+    let first = viewer.ok("get_context", target.clone());
+    let before = viewer.call("get_image", image.clone());
+    assert_eq!(
+        first["layers"][0]["stroke"]["sides"],
+        json!({"right":3.0,"bottom":8.0,"left":3.0})
+    );
+    let switch = json!({"document":"studio","base":1,"key":"switch-sides","label":"Тема",
+        "operations":[{"op":"set_theme","name":"Коралл"}]});
+    agent.ok("apply_change", switch);
+    let next = viewer.ok("get_context", target.clone());
+    assert_eq!(
+        next["layers"][0]["stroke"]["sides"],
+        json!({"right":13.0,"bottom":9.0,"left":3.0})
+    );
+    assert_ne!(before, viewer.call("get_image", image.clone()));
+    let bad = json!({"document":"studio","base":2,"key":"bad-side","label":"Ошибка","operations":[
+        {"op":"set_theme","name":"Ультрафиолет"},
+        {"op":"set","id":"logo","fields":{"bindings":{"stroke_width_left":"line"}}}
+    ]});
+    assert_eq!(agent.call("apply_change", bad)["isError"], true);
+    assert_eq!(viewer.ok("get_context", target.clone()), next);
+    agent.ok(
+        "undo_change",
+        json!({"document":"studio","key":"undo-theme","revision":2,"base":2}),
+    );
+    assert_eq!(viewer.ok("get_context", target)["layers"], first["layers"]);
+    assert_eq!(viewer.call("get_image", image), before);
 }
 
 #[test]
@@ -1442,6 +2692,73 @@ fn same_page_images_follow_a_remote_edit_a_version_preview_and_a_switch_of_docum
     assert_eq!(viewer.call("get_image", missing)["isError"], true);
 }
 
+/// Незавершённое действие доступно для последующей настройки без фиктивного ID.
+#[test]
+fn unassigned_actions_survive_cross_client_undo_and_reject_dangling_targets() {
+    let dir = tempfile::tempdir().expect("profile");
+    let mut agent = Peer::start(dir.path(), "agent");
+    let mut viewer = Peer::start(dir.path(), "viewer");
+    let mut designer = Peer::start(dir.path(), "designer");
+    agent.initialize();
+    viewer.initialize();
+    designer.initialize();
+    let target = json!({"document":"studio","layer_ids":["a"]});
+    let mut change = json!({"document":"studio","base":0,"key":"draft","label":"Черновик","operations":[{
+        "op":"set","id":"a","fields":{
+            "click":{"action":"open_overlay","target":null,"toggle":true,"placement":{"type":"bottom_right"}},
+            "interactions":[{"event":"after_delay","delay_ms":600,"action":{"action":"navigate","preserve_scroll":true}}]
+        }
+    }]});
+    assert_eq!(viewer.call("apply_change", change.clone())["isError"], true);
+    let receipt = agent.ok("apply_change", change.clone());
+    assert_eq!(agent.ok("apply_change", change.clone()), receipt);
+    let saved = viewer.ok("get_context", target.clone());
+    let layer = &saved["layers"][0];
+    assert_eq!(layer["click"]["action"], "open_overlay");
+    assert_eq!(layer["click"]["toggle"], true);
+    assert_eq!(layer["click"]["placement"]["type"], "bottom_right");
+    assert!(layer["click"].get("target").is_none());
+    assert_eq!(
+        layer["interactions"],
+        change["operations"][0]["fields"]["interactions"]
+    );
+    change["base"] = json!(1);
+    for (index, invalid) in [
+        json!({"page":"sample"}),
+        json!({"target":""}),
+        json!({"target":"gone"}),
+        json!({"target":"a"}),
+        json!({"target":"event","page":"sample"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut bad = change.clone();
+        bad["key"] = json!(format!("bad-{index}"));
+        let fields = &mut bad["operations"][0]["fields"];
+        fields["name"] = json!("Недействительно");
+        for (k, v) in invalid.as_object().expect("target") {
+            fields["interactions"][0]["action"][k] = v.clone();
+        }
+        assert_eq!(agent.call("apply_change", bad)["isError"], true);
+        assert_eq!(viewer.ok("get_context", target.clone()), saved);
+    }
+    change["key"] = json!("complete");
+    change["operations"][0]["fields"]["interactions"][0]["action"]["target"] = json!("board");
+    agent.ok("apply_change", change);
+    let linked = viewer.ok("get_context", target.clone());
+    assert_eq!(
+        linked["layers"][0]["interactions"][0]["action"]["target"],
+        "board"
+    );
+    for revision in 2..5 {
+        designer.ok("undo_change",json!({"document":"studio","key":format!("undo-{revision}"),"base":revision,"revision":revision}));
+        let read = viewer.ok("get_context", target.clone());
+        let expected = if revision == 3 { &linked } else { &saved };
+        assert_eq!(read["layers"], expected["layers"]);
+    }
+}
+
 #[test]
 fn prototype_urls_preserve_fragments_and_reject_non_web_actions_in_the_whole_transaction() {
     let dir = tempfile::tempdir().expect("profile");
@@ -1466,6 +2783,67 @@ fn prototype_urls_preserve_fragments_and_reject_non_web_actions_in_the_whole_tra
         json!({"document":"studio","key":"back","base":1,"revision":1}),
     );
     assert_eq!(peer.ok("get_context", target)["layers"], original["layers"]);
+}
+
+/// Участие учитывает ответы и локального автора, фильтры применяются до разбиения на страницы.
+#[test]
+fn comment_participation_includes_replies_and_filters_before_pagination() {
+    let dir = tempfile::tempdir().expect("profile");
+    let mut guest = Peer::start(dir.path(), "commenter");
+    let mut agent = Peer::start(dir.path(), "agent");
+    let mut viewer = Peer::start(dir.path(), "viewer");
+    guest.initialize();
+    agent.initialize();
+    viewer.initialize();
+    let add = |author: &mut Peer, key: &str, page: &str| {
+        author.ok(
+            "add_comment",
+            json!({"document":"studio","key":key,
+            "anchor":{"type":"point","page":page,"x":33,"y":44},"text":"Проверь цену"}),
+        )["thread"]
+            .clone()
+    };
+    let other = add(&mut guest, "first", "sample");
+    let replied = add(&mut guest, "second", "sample");
+    let mine = add(&mut agent, "third", "sample");
+    add(&mut agent, "fourth", "posters");
+    let first = json!({"document":"studio","mine":true,"summary":true,"limit":1,"page":"sample","query":"ЦЕНУ"});
+    let initial = agent.ok("get_comments", first.clone());
+    assert_eq!(initial["total"], 1);
+    assert_eq!(initial["threads"][0]["id"], mine);
+    assert_eq!(viewer.ok("get_comments", first.clone())["total"], 0);
+    agent.ok(
+        "reply_to_thread",
+        json!({"document":"studio","key":"reply","thread":replied,"text":"Проверил"}),
+    );
+    let now = agent.ok("get_comments", first.clone());
+    assert_eq!(now["total"], 2);
+    assert_eq!(now["threads"][0]["id"], replied);
+    assert_eq!(now["threads"][0]["message_count"], 2);
+    assert!(now["threads"][0].get("messages").is_none());
+    assert_eq!(now["next_offset"], 1);
+    let mut next = first.clone();
+    next["offset"] = now["next_offset"].clone();
+    next["sequence"] = now["sequence"].clone();
+    let last = agent.ok("get_comments", next.clone());
+    assert_eq!(last["threads"][0]["id"], mine);
+    assert!(last["next_offset"].is_null());
+    agent.ok(
+        "resolve_thread",
+        json!({"document":"studio","key":"closed","thread":replied,"resolved":true}),
+    );
+    assert_eq!(agent.call("get_comments", next)["isError"], true);
+    let mut open = first;
+    open["resolved"] = json!(false);
+    assert_eq!(agent.ok("get_comments", open.clone())["total"], 1);
+    assert_eq!(
+        guest.ok("get_comments", open.clone())["threads"][0]["id"],
+        other
+    );
+    open["mine"] = json!(false);
+    assert_eq!(viewer.ok("get_comments", open.clone())["total"], 2);
+    open["mine"] = json!("true");
+    assert_eq!(viewer.call("get_comments", open)["isError"], true);
 }
 
 #[test]
@@ -1608,11 +2986,13 @@ fn endpoint_markers_and_temporary_interactions_are_editable_in_one_agent_transac
         }},
         {"op":"set","id":"print-a","fields":{"interactions":[
             {"event":"mouse_press","action":{"action":"open_overlay","target":"event"}},
-            {"event":"mouse_over","action":{"action":"close_overlay","target":"event"}}
+            {"event":"mouse_over","action":{"action":"close_overlay","target":"event"}},
+            {"event":"mouse_press","action":{"action":"back"}}
         ]}}
     ]});
     let mut bad = change.clone();
-    bad["operations"][1]["fields"]["interactions"][1]["event"] = json!("mouse_press");
+    bad["operations"][1]["fields"]["interactions"][2]["action"] =
+        json!({"action":"navigate","target":"missing"});
     assert_eq!(agent.call("apply_change", bad)["isError"], true);
     assert_eq!(pixels(&mut observer), original);
     let receipt = agent.ok("apply_change", change.clone());
@@ -1630,6 +3010,10 @@ fn endpoint_markers_and_temporary_interactions_are_editable_in_one_agent_transac
     assert_eq!(
         context["layers"][1]["interactions"][1]["event"],
         "mouse_over"
+    );
+    assert_eq!(
+        context["layers"][1]["interactions"][2]["action"]["action"],
+        "back"
     );
     let mut stroke = change["operations"][0]["layer"]["stroke"].take();
     stroke["cap_end"] = json!("butt");
@@ -1864,5 +3248,74 @@ fn export_presets_round_trip_without_changing_canvas_pixels_or_losing_undo() {
     assert_eq!(
         reader.ok("get_context", context)["layers"],
         before["layers"]
+    );
+}
+
+#[test]
+fn the_agent_can_change_three_sides_and_undo_without_accepting_invalid_paints() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let dir = tempfile::tempdir().expect("profile");
+    let mut agent = Peer::start(dir.path(), "agent");
+    let mut viewer = Peer::start(dir.path(), "viewer");
+    agent.initialize();
+    viewer.initialize();
+    let target = json!({"document":"studio","page":"sample","layer_ids":["a"]});
+    let image = json!({"document":"studio","page":"sample","layer":"a"});
+    let original = viewer.ok("get_context", target.clone());
+    let before = viewer.call("get_image", image.clone());
+    let stroke = json!({"color":"#202024","width":0,"sides":{"right":3,"bottom":6,"left":3},
+        "alignment":"inner","gradient":{"type":"linear","start":[0,0],"end":[1,0],
+        "stops":[{"offset":0,"color":"#0033FF"},{"offset":1,"color":"#FF9900"}]}});
+    let fields = json!({"fill":"#FFFFFF","radius":0,"stroke":stroke});
+    let request = |key: &str, values: &Value| {
+        json!({"document":"studio","base":0,"key":key,"label":"Градиент по сторонам",
+               "operations":[{"op":"set","id":"a","fields":values}]})
+    };
+    for (key, name, invalid) in [
+        ("width", "sides", json!({"right":3,"bottom":-6,"left":3})),
+        (
+            "both",
+            "image",
+            json!({"asset":"photo","keep_aspect_ratio":true}),
+        ),
+        ("glyph", "glyphs", json!(true)),
+    ] {
+        let mut bad = fields.clone();
+        bad["stroke"][name] = invalid;
+        assert_eq!(
+            agent.call("apply_change", request(key, &bad))["isError"],
+            true
+        );
+    }
+    assert_eq!(viewer.ok("get_context", target.clone()), original);
+    agent.ok("apply_change", request("sides", &fields));
+    let context = viewer.ok("get_context", target.clone());
+    let line = &context["layers"][0]["stroke"];
+    assert_eq!(line["width"], 0.);
+    assert_eq!(line["sides"]["bottom"], 6.);
+    assert_eq!(line["gradient"]["stops"][1]["color"], "#FF9900");
+    let response = viewer.call("get_image", image.clone());
+    let bytes = STANDARD
+        .decode(response["content"][0]["data"].as_str().expect("image"))
+        .expect("PNG");
+    let bitmap = resvg::tiny_skia::Pixmap::decode_png(&bytes).expect("bitmap");
+    let sample = |x, y| bitmap.pixel(x, y).expect("visible pixel");
+    let mid_x = bitmap.width() / 2;
+    let mid_y = bitmap.height() / 2;
+    let white = sample(mid_x, mid_y);
+    assert_eq!(white.red(), 255);
+    assert_eq!(sample(mid_x, 1), white);
+    assert_eq!(sample(mid_x, bitmap.height() - 7), white);
+    assert_ne!(sample(mid_x, bitmap.height() - 6), white);
+    assert!(sample(1, mid_y).blue() > 240);
+    assert!(sample(bitmap.width() - 2, mid_y).red() > 240);
+    agent.ok(
+        "undo_change",
+        json!({"document":"studio","base":1,"revision":1,"key":"undo-sides"}),
+    );
+    assert_eq!(viewer.call("get_image", image), before);
+    assert_eq!(
+        viewer.ok("get_context", target)["layers"],
+        original["layers"]
     );
 }

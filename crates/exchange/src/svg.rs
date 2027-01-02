@@ -4,10 +4,12 @@ mod filter;
 mod geometry;
 mod gradient;
 mod images;
+mod insert;
 mod paint;
 mod strokes;
 mod style;
 mod text;
+pub(crate) use paint::{opacity, rgb};
 use style::{Cascade, Style};
 
 use etch_core::document::{Bounds, Document, Kind, Layer, Page, new_id};
@@ -1068,6 +1070,7 @@ mod tests {
         layer.opacity = 0.75;
         layer.additional_fills = vec![
             Fill {
+                image: None,
                 color: "#000000".into(),
                 opacity: 0.5,
                 gradient: serde_json::from_value(json!({
@@ -1077,6 +1080,7 @@ mod tests {
                 .expect("linear ramp"),
             },
             Fill {
+                image: None,
                 color: "#0000FF".into(),
                 opacity: 1.,
                 gradient: Gradient::None,
@@ -1135,6 +1139,175 @@ mod tests {
         );
     }
 
+    /// При передаче аватара в SVG обе фотографии остаются заливками одного редактируемого эллипса.
+    #[test]
+    fn reopening_a_cropped_avatar_keeps_its_photos_in_order_with_their_own_frames() {
+        use etch_core::gradient::{Fill, Gradient};
+        use etch_core::media::{Fit, Image, Raster};
+        let front = Fit::window(Bounds::new(-0.25, 0., 1.25, 1.), true).expect("frame");
+        let back = Fit::window(Bounds::new(-0.5, 0., 1.5, 1.), false).expect("crop");
+        let mut layer = Layer::new(
+            "avatar",
+            "Аватар",
+            Kind::Ellipse,
+            Bounds::new(72., 64., 60., 96.),
+            "#FFFFFF",
+        );
+        layer.fill_image = Some(Image::copy_of(("face", front)));
+        layer.fill_opacity = 0.35;
+        layer.additional_fills.push(Fill {
+            image: Some(Image::copy_of(("wall", back))),
+            color: "#FFFFFF".to_owned(),
+            opacity: 0.75,
+            gradient: Gradient::None,
+        });
+        let mut page = Page::new("one", "Страница");
+        page.layers.push(Arc::new(layer));
+        let mut doc = Document::new("doc", "Фото", vec![page]);
+        for (id, pixel) in [("face", [255, 0, 0, 255]), ("wall", [0, 0, 255, 255])] {
+            let raster =
+                Raster::from_rgba([2, 1], [pixel, [0, 255, 0, 255]].into_iter()).expect("raster");
+            doc.images.insert(id.into(), Arc::new(raster));
+        }
+        let area = crate::Region {
+            document: doc.id.clone(),
+            page: "one".into(),
+            layer: Some("avatar".into()),
+            bounds: None,
+            scale: None,
+        };
+        let svg = area.svg(&doc).expect("export");
+        let preview = parse(&svg);
+        assert!(
+            preview.report.issues.is_empty(),
+            "{:?}",
+            preview.report.issues
+        );
+        assert_eq!(preview.report.images, 2);
+        let scene =
+            Scene::for_document(&preview.document, &preview.document.pages[0]).expect("scene");
+        assert_eq!(preview.report.layers, scene.items.len());
+        let shape = &scene
+            .items
+            .iter()
+            .find(|item| matches!(item.layer.kind, Kind::Ellipse))
+            .expect("ellipse")
+            .layer;
+        let photos = shape.fill_images().collect::<Vec<_>>();
+        let [(first, crop), (second, tail)] = photos.as_slice() else {
+            panic!("two editable photographs")
+        };
+        assert_eq!(
+            preview.document.images[*first].encoded(),
+            doc.images["face"].encoded()
+        );
+        assert_eq!(
+            preview.document.images[*second].encoded(),
+            doc.images["wall"].encoded()
+        );
+        assert_eq!((*crop, *tail), (front, back));
+        assert_eq!(
+            (shape.fill_opacity, shape.additional_fills[0].opacity),
+            (0.35, 0.75)
+        );
+        let after = crate::Region {
+            document: preview.document.id.clone(),
+            page: preview.report.page,
+            layer: Some(preview.report.root),
+            bounds: None,
+            scale: None,
+        };
+        // Импорт создаёт доску в начале координат. Сравниваем сглаживание в исходной позиции.
+        let mut imported = preview.document;
+        let board = Arc::make_mut(&mut imported.pages[0].layers[0]);
+        board.bounds.x = doc.pages[0].layers[0].bounds.x;
+        board.bounds.y = doc.pages[0].layers[0].bounds.y;
+        assert!(area.png(&doc).expect("before") == after.png(&imported).expect("after"));
+    }
+
+    /// Из одного файла собираем аватар с обрезкой и логотип, целиком вписанный рядом.
+    #[test]
+    fn one_embedded_photo_reopens_with_independent_cover_and_contain_sizing() {
+        use etch_core::media::{Fit, Image, Raster};
+        let raster = Raster::from_rgba([2, 1], [[255, 0, 0, 255], [0, 255, 0, 255]].into_iter())
+            .expect("raster");
+        let mut page = Page::new("one", "Страница");
+        let mut avatar = Layer::new(
+            "avatar",
+            "Фото",
+            Kind::Ellipse,
+            Bounds::new(25., 40., 80., 80.),
+            "#FF4400",
+        );
+        avatar.fill_image = Some(Image::copy_of(("face", Fit::Cover)));
+        avatar.fill_opacity = 0.6;
+        page.layers.push(Arc::new(avatar));
+        let logo = Layer::new(
+            "logo",
+            "Знак",
+            Kind::Image {
+                asset: "face".into(),
+                fit: Fit::Contain,
+            },
+            Bounds::new(120., 40., 80., 80.),
+            "#FFFFFF",
+        );
+        page.layers.push(Arc::new(logo));
+        let mut doc = Document::new("doc", "Фото", vec![page]);
+        doc.images.insert("face".into(), Arc::new(raster));
+        let request = crate::Export {
+            page: "one",
+            layers: &["avatar".into(), "logo".into()],
+            size: crate::Size::Scale(1.),
+        };
+        let svg = request.svg(&doc).expect("export");
+        let preview = parse(&svg);
+        assert!(
+            preview.report.issues.is_empty(),
+            "{:?}",
+            preview.report.issues
+        );
+        assert_eq!(preview.report.images, 1);
+        let scene =
+            Scene::for_document(&preview.document, &preview.document.pages[0]).expect("scene");
+        assert_eq!(preview.report.layers, scene.items.len());
+        let photos = scene
+            .items
+            .iter()
+            .filter_map(|item| {
+                item.layer
+                    .primary_image()
+                    .map(|(asset, fit)| (asset, fit, item.layer.fill_opacity))
+            })
+            .collect::<Vec<_>>();
+        let [(first, crop, opacity), (next, fit, _)] = photos.as_slice() else {
+            panic!("two shapes")
+        };
+        assert_eq!(first, next);
+        assert_eq!((*crop, *fit, *opacity), (Fit::Cover, Fit::Contain, 0.6));
+
+        // У сдвинутого в стороннем редакторе снимка поведение Cover уже не соответствует рисунку.
+        let edited = svg.replacen("translate(-15 40)", "translate(-10 40)", 1);
+        assert_ne!(svg, edited);
+        let changed = parse(&edited);
+        assert!(
+            changed
+                .report
+                .issues
+                .iter()
+                .any(|issue| issue.reason.contains("маск"))
+        );
+        let scene =
+            Scene::for_document(&changed.document, &changed.document.pages[0]).expect("edited");
+        assert!(
+            scene
+                .items
+                .iter()
+                .any(|item| item.layer.combination.is_mask())
+        );
+        assert_eq!(scene.items.len(), changed.report.layers);
+    }
+
     #[test]
     fn nested_stacked_fills_do_not_discard_the_inner_back_paint() {
         let preview = parse(
@@ -1168,6 +1341,259 @@ mod tests {
                 .iter()
                 .any(|issue| issue.reason.contains("маск"))
         );
+    }
+
+    #[test]
+    fn patterned_sides_preserve_automatic_runs_paint_and_editability() {
+        use etch_core::document::Pattern;
+        for pattern in [
+            Pattern::Dashed {
+                dash: None,
+                gap: None,
+            },
+            Pattern::Dashed {
+                dash: Some(7.),
+                gap: None,
+            },
+            Pattern::Dashed {
+                dash: None,
+                gap: Some(4.),
+            },
+            Pattern::Dashed {
+                dash: Some(7.),
+                gap: Some(4.),
+            },
+            Pattern::Dotted,
+            Pattern::Mixed,
+        ] {
+            let mut plate = Layer::new(
+                "plate",
+                "Plate",
+                Kind::Rectangle,
+                Bounds::new(0., 0., 170., 85.),
+                "#FFFFFF",
+            );
+            plate.fill_opacity = 0.;
+            plate.stroke.set_widths([5., 12., 16., 3.]);
+            plate.stroke.pattern = pattern;
+            plate.stroke.opacity = 0.5;
+            plate.stroke.alignment = etch_core::document::Alignment::Inner;
+            let mut page = Page::new("one", "Frame");
+            page.layers.push(Arc::new(plate.clone()));
+            let doc = Document::new("d", "File", vec![page]);
+            let request = crate::Export {
+                page: "one",
+                layers: &["plate".into()],
+                size: crate::Size::Scale(1.),
+            };
+            let dir = tempfile::tempdir().expect("directory");
+            let path = dir.path().join("sides.png");
+            request.save(&doc, &path, None).expect("png");
+            let pixels = resvg::tiny_skia::Pixmap::load_png(&path).expect("pixels");
+            let row = (0..170)
+                .map(|x| pixels.pixel(x, 3).expect("pixel").alpha())
+                .collect::<Vec<_>>();
+            assert!(row.contains(&0), "{pattern:?}");
+            assert!(row.iter().all(|alpha| *alpha <= 129));
+            assert!(row.iter().any(|alpha| *alpha >= 126));
+            let svg = request.svg(&doc).expect("svg");
+            let restored = parse(&svg);
+            assert!(
+                restored.report.issues.is_empty(),
+                "{pattern:?} {:?}",
+                restored.report.issues
+            );
+            let shape = &restored.document.pages[0].layers[0].children()[0];
+            assert_eq!(shape.stroke, plate.stroke);
+            let edited = parse(&svg.replace(
+                "data-etch-sides=\"5 12 16 3\"",
+                "data-etch-sides=\"5 7 19 3\"",
+            ));
+            assert!(!edited.report.issues.is_empty());
+        }
+    }
+
+    #[test]
+    fn asymmetric_outlines_match_png_and_reopen_only_when_the_path_matches() {
+        for radii in [None, Some([17., 0., 12., 6.])] {
+            let frame = Bounds::new(73., 29., 100., 60.);
+            let mut plate = Layer::new("plate", "Plate", Kind::Rectangle, frame, "#FFFFFF");
+            plate.radii = radii;
+            plate.fill_opacity = 0.;
+            plate.stroke=serde_json::from_value(serde_json::json!({
+                "width":0,"color":"#0000FF","alignment":"outer","sides":{"right":3,"bottom":8,"left":12},
+                "opacity":0.5, "pattern":{"type":"mixed"}
+            })).expect("stroke");
+            let mut page = Page::new("one", "Frame");
+            page.layers.push(Arc::new(plate.clone()));
+            let doc = Document::new("d", "File", vec![page]);
+            doc.validate().expect("document");
+            let request = crate::Export {
+                page: "one",
+                layers: &["plate".into()],
+                size: crate::Size::Scale(1.),
+            };
+            let dir = tempfile::tempdir().expect("directory");
+            let target = dir.path().join("edges.png");
+            request.save(&doc, &target, None).expect("png");
+            let raster = resvg::tiny_skia::Pixmap::load_png(target).expect("raster");
+            assert_eq!((raster.width(), raster.height()), (115, 68));
+            for (x, y) in [(0, 30), (11, 30), (114, 30), (56, 67)] {
+                let px = raster.pixel(x, y).expect("border");
+                assert!(
+                    (126..=129).contains(&px.alpha()) && px.blue() == px.alpha(),
+                    "{x} {y} {px:?}"
+                );
+            }
+            for (x, y) in [(12, 30), (111, 30), (50, 59), (50, 0), (46, 67)] {
+                assert_eq!(raster.pixel(x, y).expect("clear").alpha(), 0);
+            }
+            if radii.is_some() {
+                assert_eq!(raster.pixel(0, 0).expect("round corner").alpha(), 0);
+            }
+            let svg = request.svg(&doc).expect("svg");
+            let restored = parse(&svg);
+            assert!(
+                restored.report.issues.is_empty(),
+                "{:?} {svg}",
+                restored.report.issues
+            );
+            let shape = &restored.document.pages[0].layers[0].children()[0];
+            assert_eq!(shape.stroke, plate.stroke);
+            assert_eq!(shape.radii, plate.radii);
+            let edited = parse(&svg.replace(
+                "data-etch-sides=\"0 3 8 12\"",
+                "data-etch-sides=\"0 3 8 30\"",
+            ));
+            assert!(
+                edited
+                    .report
+                    .issues
+                    .iter()
+                    .any(|issue| issue.reason.contains("отдельными фигурами"))
+            );
+        }
+    }
+
+    #[test]
+    fn gradient_strokes_survive_svg_and_render_on_the_correct_edge() {
+        let ramp = |kind, start, end| {
+            serde_json::json!({
+                "type":kind,"start":start,"end":end,
+                "stops":[{"offset":0,"color":"#FF0000"},{"offset":1,"color":"#0000FF"}]
+            })
+        };
+        let plate: Layer = serde_json::from_value(serde_json::json!({
+            "id":"plate","name":"Plate","kind":{"type":"rectangle"},
+            "bounds":{"x":73,"y":29,"width":100,"height":60},
+            "fill":"#FFFFFF","fill_opacity":0,
+            "stroke":{"width":4,"color":"#FF0000","alignment":"inner",
+                "gradient":ramp("linear",[0.,0.5],[1.,0.5])},
+            "additional_strokes":[{"width":9,"color":"#FF0000","alignment":"inner",
+                "gradient":ramp("radial",[0.5,0.5],[1.,0.5]),"opacity":0.5}]
+        }))
+        .expect("plate");
+        let mut page = Page::new("one", "Frame");
+        page.layers.push(Arc::new(plate.clone()));
+        let doc = Document::new("d", "File", vec![page]);
+        doc.validate().expect("document");
+        let request = crate::Export {
+            page: "one",
+            layers: &["plate".into()],
+            size: crate::Size::Scale(1.),
+        };
+        let dir = tempfile::tempdir().expect("directory");
+        let target = dir.path().join("gradient.png");
+        request.save(&doc, &target, None).expect("png");
+        let pdf = dir.path().join("gradient.pdf");
+        request.save(&doc, &pdf, None).expect("pdf");
+        let vector = std::fs::read(pdf).expect("pdf data");
+        assert!(vector.windows(9).any(|w| w == b"/ShadingT"));
+        let raster = resvg::tiny_skia::Pixmap::load_png(target).expect("raster");
+        assert!(raster.pixel(6, 2).expect("left").red() > 220);
+        assert!(raster.pixel(94, 2).expect("right").blue() > 220);
+        let bottom = raster.pixel(50, 6).expect("radial");
+        assert!(
+            (126..=129).contains(&bottom.alpha()) && bottom.blue() > 90,
+            "{bottom:?}"
+        );
+        assert_eq!(raster.pixel(50, 30).expect("center").alpha(), 0);
+        let svg = request.svg(&doc).expect("selection");
+        let restored = parse(&svg);
+        assert!(
+            restored.report.issues.is_empty(),
+            "{:?} for {svg}",
+            restored.report.issues
+        );
+        let shape = &restored.document.pages[0].layers[0].children()[0];
+        assert_eq!(shape.stroke, plate.stroke, "{svg}");
+        assert_eq!(shape.additional_strokes, plate.additional_strokes);
+    }
+
+    #[test]
+    fn span_gradients_override_text_ink_without_changing_grapheme_boundaries() {
+        let input = parse(
+            r##"<svg width="200" height="80">
+        <defs>
+            <linearGradient id="warm"><stop stop-color="#f00"/><stop offset="1" stop-color="#800"/></linearGradient>
+            <linearGradient id="cold" gradientUnits="userSpaceOnUse" x1="20" x2="140"><stop stop-color="#00f"/><stop offset="1" stop-color="#008"/></linearGradient>
+        </defs>
+        <text x="20" y="46" textLength="120" fill="url(#warm)">А<tspan fill="url(#cold)" fill-opacity=".5">БВ</tspan><tspan fill="green">Г</tspan><tspan font-weight="700">Д</tspan></text>
+        </svg>"##,
+        );
+        assert!(input.report.issues.is_empty(), "{:?}", input.report.issues);
+        let text = &input.document.pages[0].layers[0].children()[0];
+        let Kind::Text { ranges, .. } = &text.kind else {
+            panic!("text")
+        };
+        let base = text.text_style().expect("text");
+        let [first, solid, last] = ranges.as_slice() else {
+            panic!("{ranges:?}")
+        };
+        assert_eq!((first.start, first.end), (1, 3));
+        let color = base.with(Some(&first.style));
+        let ramp = color.gradient.ramp().expect("span");
+        assert_eq!(ramp.stops[0].color, "#0000FF");
+        assert!((ramp.end[0] - 1.).abs() < 0.0001);
+        assert_eq!(color.fill_opacity.to_bits(), 0.5_f32.to_bits());
+        assert!(base.with(Some(&solid.style)).gradient.is_none());
+        assert_eq!(base.with(Some(&last.style)).gradient, base.gradient);
+        assert_eq!(
+            base.gradient.ramp().expect("base").stops[0].color,
+            "#FF0000"
+        );
+    }
+
+    #[test]
+    fn gradient_strokes_on_text_are_attached_to_the_glyphs() {
+        let input = parse(
+            r##"<svg width="100" height="80">
+        <defs><linearGradient id="ink"><stop stop-color="#f00"/><stop offset="1" stop-color="#00f"/></linearGradient></defs>
+        <text x="10" y="46" textLength="40" stroke="url(#ink) green" stroke-width="2">Д</text>
+        </svg>"##,
+        );
+        assert!(input.report.issues.is_empty(), "{:?}", input.report.issues);
+        let text = &input.document.pages[0].layers[0].children()[0];
+        assert!(text.stroke.glyphs);
+        assert_eq!(text.stroke.color, "#FF0000");
+        assert!(text.stroke.gradient.ramp().is_some());
+        assert_eq!(text.stroke.width.to_bits(), 2_f32.to_bits());
+    }
+
+    #[test]
+    fn gradient_strokes_use_the_declared_svg_fallback_only_for_broken_links() {
+        let svg = r##"<svg width="100" height="80">
+        <defs><linearGradient id="ink"><stop stop-color="#f00"/><stop offset="1" stop-color="#00f"/></linearGradient></defs>
+        <rect width="100" height="40" stroke="url(#ink) green" stroke-width="2"/>
+        <ellipse cx="50" cy="60" rx="50" ry="20" stroke="url(#missing) green" stroke-width="3"/>
+        </svg>"##;
+        let input = parse(svg);
+        assert_eq!(input.report.issues.len(), 1, "{:?}", input.report.issues);
+        let layers = input.document.pages[0].layers[0].children();
+        let top = serde_json::to_value(&layers[0].stroke).expect("stroke");
+        assert_eq!(top["gradient"]["type"], "linear");
+        assert_eq!(layers[1].stroke.color, "#008000");
+        assert_eq!(layers[1].stroke.width.to_bits(), 3_f32.to_bits());
     }
 
     #[test]

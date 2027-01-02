@@ -36,6 +36,7 @@ pub struct Layers {
     query: String,
     search: Search,
     scope: search::Scope,
+    filters: Vec<search::LayerType>,
     replacement: Option<replace::Form>,
     index: search::Index,
     jump_top: bool,
@@ -91,7 +92,7 @@ impl Layers {
                 parent = item.parent;
             }
         }
-        updated && self.query.is_empty()
+        updated && !self.filtering()
     }
 
     fn reveal_offset(
@@ -152,21 +153,31 @@ impl Editor {
             egui::Stroke::new(1.5, colors.highlight),
         );
         let button = slot(title, title.width() - 44., 9., 28., 28.);
-        if Icon::Search
-            .button(
-                ui,
-                button,
-                "Поиск слоёв  Ctrl+F",
-                self.layers.search != Search::Closed,
-                colors,
+        let (icon, label) = if self.layers.search == Search::Closed {
+            (
+                Icon::Search,
+                format!(
+                    "Поиск слоёв  {}",
+                    crate::style::shortcut(ui, egui::Modifiers::COMMAND, egui::Key::F)
+                ),
             )
-            .clicked()
-            && !self.close_layer_search()
-        {
+        } else {
+            (Icon::Close, "Закрыть поиск".into())
+        };
+        if icon.button(ui, button, &label, false, colors).clicked() && !self.close_layer_search() {
             self.layers.focus_search();
         }
         let name = slot(title, 18., 8., title.width() - 70., 30.);
         if self.layers.search == Search::Closed {
+            if self.isolation.is_some() {
+                if ui
+                    .put(name, egui::Button::new("Выйти из изоляции  F"))
+                    .clicked()
+                {
+                    self.toggle_isolation(scene);
+                }
+                return 0.;
+            }
             ui.painter().with_clip_rect(name).text(
                 name.left_center(),
                 Align2::LEFT_CENTER,
@@ -254,36 +265,68 @@ impl Editor {
     }
 
     pub(crate) fn update_rows(&mut self) {
-        let scene = &self.view.scenes[self.page];
+        let active = self.active_scene();
+        let scene = &active;
         self.layers.rows.clear();
-        if !self.layers.query.is_empty() {
+        if self.layers.filtering() {
             self.layers.index.filter(
                 scene,
                 self.layers.scope,
                 &self.layers.query,
                 &mut self.layers.rows,
             );
+            let filters = &self.layers.filters;
+            if !filters.is_empty() {
+                self.layers.rows.retain(|&i| {
+                    filters
+                        .iter()
+                        .any(|kind| kind.matches(&scene.items[i].layer, &self.view.components))
+                });
+            }
+            if self.isolation.is_some() {
+                self.layers
+                    .rows
+                    .retain(|&i| scene.index_of(&scene.items[i].layer.id).is_some());
+            }
             return;
         }
-        // Preorder in the scene is paint order. The panel lists the frontmost sibling first.
-        let mut stack: Vec<_> = self.view.state.document.pages[self.page]
-            .layers
-            .iter()
-            .filter_map(|layer| scene.index_of(&layer.id))
-            .collect();
-        while let Some(index) = stack.pop() {
-            let item = &scene.items[index];
-            self.layers.rows.push(index);
-            if !item.layer.children().is_empty() && self.layers.expanded.contains(&item.layer.id) {
-                for layer in item.layer.children() {
-                    if let Some(child) = scene.index_of(&layer.id) {
-                        stack.push(child);
-                    }
+        let stack: Vec<_> = if let Some(mode) = &self.isolation {
+            mode.roots
+                .iter()
+                .filter_map(|id| scene.index_of(id))
+                .collect()
+        } else {
+            self.view.state.document.pages[self.page]
+                .layers
+                .iter()
+                .filter_map(|layer| scene.index_of(&layer.id))
+                .collect()
+        };
+        branch_rows(scene, stack, &self.layers.expanded, &mut self.layers.rows);
+    }
+}
+
+/// Обходит ветви от переднего плана к заднему для дерева редактора и осмотра.
+pub fn branch_rows(
+    scene: &Scene,
+    mut stack: Vec<usize>,
+    expanded: &HashSet<String>,
+    rows: &mut Vec<usize>,
+) {
+    while let Some(index) = stack.pop() {
+        let item = &scene.items[index];
+        rows.push(index);
+        if !item.layer.children().is_empty() && expanded.contains(&item.layer.id) {
+            for layer in item.layer.children() {
+                if let Some(child) = scene.index_of(&layer.id) {
+                    stack.push(child);
                 }
             }
         }
     }
+}
 
+impl Editor {
     fn tree_row(&mut self, ui: &mut Ui, rect: Rect, item: &Item, scene: &Scene, page: &Page) {
         let layer = &item.layer;
         let colors = self.colors;
@@ -306,7 +349,7 @@ impl Editor {
         let icon = match layer.kind {
             Kind::Board { .. } => Icon::Board,
             Kind::Group { .. } => Icon::Layers,
-            Kind::Path { .. } | Kind::SvgDefinitions => Icon::Path,
+            Kind::Path { .. } | Kind::SvgDefinitions { .. } => Icon::Path,
             Kind::Rectangle => Icon::Rect,
             Kind::Ellipse => Icon::Circle,
             Kind::Image { .. } => Icon::Image,
@@ -317,7 +360,7 @@ impl Editor {
         } else {
             colors.dim
         };
-        if self.layers.query.is_empty() && !layer.children().is_empty() {
+        if !self.layers.filtering() && !layer.children().is_empty() {
             let toggle = if self.layers.expanded.contains(&layer.id) {
                 Icon::Down
             } else {

@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 
-fn prepare(
+pub(super) fn prepare(
     layers: &mut [Arc<Layer>],
     components: &Components,
     screens: &mut HashMap<String, String>,
@@ -17,9 +17,7 @@ fn prepare(
     for layer in layers {
         // A component instance can inherit a newer prototype than its saved local values.
         *layer = components.inherit(layer)?;
-        if matches!(layer.kind, Kind::Board { .. }) {
-            screens.insert(layer.id.clone(), new_id());
-        }
+        screens.insert(layer.id.clone(), new_id());
         if let Kind::Board { children } | Kind::Group { children } = &mut Arc::make_mut(layer).kind
         {
             prepare(children, components, screens)?;
@@ -29,7 +27,7 @@ fn prepare(
 }
 
 impl Document {
-    fn editable_page(&self, id: &str) -> Result<usize, String> {
+    pub(super) fn editable_page(&self, id: &str) -> Result<usize, String> {
         let index = self.page_index(id)?;
         if self.pages[index].library.is_some() {
             return Err("linked library pages are read-only until unlinked".into());
@@ -245,10 +243,10 @@ mod tests {
         let cover = &page.layers[0].children()[index];
         assert_eq!(cover.bindings, source.layers[0].children()[index].bindings);
         assert!(
-            matches!(&cover.click,crate::prototype::Click::Navigate {target,page:None,preserve_scroll:true,animation:Some(animation)} if target==&event.id && animation.duration_ms==370)
+            matches!(&cover.click,crate::prototype::Click::Navigate {target:Some(target),page:None,preserve_scroll:true,animation:Some(animation)} if target==&event.id && animation.duration_ms==370)
         );
         assert!(
-            matches!(cover.interactions[0].action(),crate::prototype::Click::OpenOverlay{target,toggle:true,..} if target==&event.id)
+            matches!(cover.interactions[0].action(),crate::prototype::Click::OpenOverlay{target:Some(target),toggle:true,..} if target==&event.id)
         );
         assert_eq!(
             cover.interactions[1].action().target(),

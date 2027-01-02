@@ -139,6 +139,7 @@ pub struct Browser {
     query: String,
     scope: Scope,
     index: Option<Index>,
+    pub(crate) update: Option<super::LibraryUpdate>,
 }
 
 impl Browser {
@@ -223,6 +224,17 @@ impl Browser {
     }
 
     pub(super) fn show(&mut self, editor: &mut Editor, ui: &mut Ui, documents: &[Summary]) -> bool {
+        if let Some(update) = &self.update {
+            if update.current(editor, documents) {
+                let (apply, cancel) = update.show(editor, ui);
+                if apply || cancel {
+                    self.update = None;
+                }
+                return apply;
+            }
+            self.update = None;
+            editor.flash("Версия изменилась. Проверь обновления ещё раз");
+        }
         let reset = self.filter(ui, editor, documents);
         let Some(index) = &self.index else {
             return false;

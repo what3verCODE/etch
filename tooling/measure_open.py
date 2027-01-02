@@ -1,4 +1,4 @@
-"""Measure an existing local SQLite profile with the release binary and psutil."""
+"""Измеряет открытие локального документа в release через psutil."""
 
 import argparse
 import json
@@ -16,9 +16,8 @@ BINARY = Path(__file__).resolve().parents[1] / "target" / "release" / (
 )
 
 
-def launch(profile, args, stdin):
-    env = os.environ.copy()
-    env.pop("ETCH_DATABASE_URL", None)
+def launch(profile, args, stdin, env):
+    """Запускает окно или клиент MCP с явно выбранной базой данных."""
     return subprocess.Popen(
         [BINARY, "--profile", profile, *args], env=env, stdin=stdin,
         stdout=subprocess.PIPE,
@@ -36,8 +35,9 @@ def mib(value):
     return round(value / 2**20, 2)
 
 
-def sample(profile, args, service=None):
-    child = launch(profile, ["--measure-open", *args], subprocess.DEVNULL)
+def sample(profile, args, env, service=None):
+    """Измеряет одно открытие с отдельным или уже работающим сервисом."""
+    child = launch(profile, ["--measure-open", *args], subprocess.DEVNULL, env)
     process = psutil.Process(child.pid)
     window_peak = service_peak = 0
     deadline = time.monotonic() + 90
@@ -66,17 +66,24 @@ def sample(profile, args, service=None):
     return service, fields
 
 
-def series(profile, args):
+def series(profile, args, *, postgres=False):
+    """Сравнивает холодный запуск с пятью запусками после прогрева."""
+    env = os.environ.copy()
+    if postgres:
+        if not env.get("ETCH_DATABASE_URL"):
+            raise ValueError("--postgres requires ETCH_DATABASE_URL")
+    else:
+        env.pop("ETCH_DATABASE_URL", None)
     if (profile / "service.json").exists() or (profile / "connection.json").exists():
         raise ValueError("use a stopped local profile")
-    if not (profile / "etch.sqlite3").is_file():
+    if not postgres and not (profile / "etch.sqlite3").is_file():
         raise ValueError("use a profile with an existing benchmark or imported document")
-    service, cold = sample(profile, args)
+    service, cold = sample(profile, args, env)
     print(json.dumps({"run": "cold", **cold}), flush=True)
     service.wait(timeout=20)
 
     # Keep one service running across all windows, then check it exits with MCP.
-    agent = launch(profile, ["mcp"], subprocess.PIPE)
+    agent = launch(profile, ["mcp"], subprocess.PIPE, env)
     try:
         rpc = {
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -95,7 +102,7 @@ def series(profile, args):
         if not service:
             raise RuntimeError("MCP did not start a dedicated local service")
         for run in range(6):
-            _, stats = sample(profile, args, service)
+            _, stats = sample(profile, args, env, service)
             print(json.dumps({"run": run, **stats}), flush=True)
     finally:
         agent.stdin.close()
@@ -114,10 +121,15 @@ if __name__ == "__main__":
     target.add_argument("--benchmark", action="store_true")
     target.add_argument("--thread")
     target.add_argument("--document")
-    parser.add_argument("--page")
+    location = parser.add_mutually_exclusive_group()
+    location.add_argument("--page")
+    location.add_argument("--layer")
+    parser.add_argument("--postgres", action="store_true", help="использовать ETCH_DATABASE_URL")
     config = parser.parse_args()
-    if config.page and not config.document:
-        parser.error("--page requires --document")
+    if (config.page or config.layer) and not config.document:
+        parser.error("--page and --layer require --document")
+    if config.postgres and not os.getenv("ETCH_DATABASE_URL"):
+        parser.error("--postgres requires ETCH_DATABASE_URL")
     if config.benchmark:
         options = ["--document", "benchmark"]
     elif config.thread:
@@ -126,4 +138,6 @@ if __name__ == "__main__":
         options = ["--document", config.document]
         if config.page:
             options += ["--page", config.page]
-    series(config.profile.resolve(), options)
+        elif config.layer:
+            options += ["--layer", config.layer]
+    series(config.profile.resolve(), options, postgres=config.postgres)

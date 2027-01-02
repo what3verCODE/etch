@@ -42,6 +42,9 @@ impl Change {
     /// # Errors
     /// Rejects ambiguous names and unresolved references.
     pub fn operations(self, document: &Document) -> Result<Vec<Operation>, String> {
+        if document.tokens.is_external() {
+            return Err("Для редактирования выбери локальные токены".into());
+        }
         let mut library = document.tokens.as_ref().clone();
         let mut operations = Vec::new();
         let mut rename = None;
@@ -62,6 +65,16 @@ impl Change {
                     .position(|set| set.name == name)
                     .ok_or("Набор не найден")?;
                 library.sets.remove(index);
+                if let Some(manual) = &mut library.manual {
+                    manual.retain(|set| set != &name);
+                    // После удаления последнего набора выбираем первую оставшуюся пустую тему.
+                    if library.sets.is_empty() {
+                        library.manual = None;
+                        if let Some(first) = library.themes.first() {
+                            library.active.clone_from(&first.name);
+                        }
+                    }
+                }
                 for theme in &mut library.themes {
                     theme.sets.retain(|set| set != &name);
                 }
@@ -103,6 +116,9 @@ impl Change {
         }
         if removing {
             library.check_remaining_references(&document.tokens)?;
+            library
+                .retained
+                .retain(|name, _| library.sets.iter().any(|set| set.tokens.contains_key(name)));
         }
         library.check_layers(document, rename.as_ref())?;
         operations.push(Operation::SetTokens {
@@ -192,6 +208,15 @@ impl Library {
             .position(|theme| theme.name == name)
             .ok_or("Тема не найдена")?;
         self.themes.remove(index);
+        if self.is_active(name) && !self.additional_active.is_empty() {
+            let selected = self
+                .active_themes()
+                .into_iter()
+                .filter(|&other| other != name)
+                .map(str::to_owned)
+                .collect();
+            return self.select_themes(selected);
+        }
         if self.active == name {
             if let Some(first) = self.themes.first() {
                 self.active.clone_from(&first.name);
@@ -215,9 +240,12 @@ impl Library {
         fn collect<'a>(layers: &'a [Arc<Layer>], used: &mut Uses<'a>) {
             for layer in layers {
                 for (&slot, binding) in &layer.bindings {
+                    if matches!(binding, Binding::Unavailable { .. }) {
+                        continue;
+                    }
                     if let crate::component::Component::Instance { overrides, .. } =
                         &layer.component
-                        && !overrides.contains(&crate::component::Attribute::for_slot(slot))
+                        && !crate::component::Attribute::for_slot(slot).marked(overrides)
                     {
                         continue;
                     }
@@ -231,6 +259,18 @@ impl Library {
         for page in &doc.pages {
             collect(&page.layers, &mut used);
         }
+        // Привязка только ко внешнему справочнику остаётся выключенной во всех локальных темах.
+        // Включаем в проверку и старые имена, чтобы удаление локального токена не прошло незаметно.
+        if self.sources.is_some() {
+            let local: BTreeSet<_> = doc
+                .tokens
+                .sets
+                .iter()
+                .chain(&self.sets)
+                .flat_map(|set| set.tokens.keys().map(String::as_str))
+                .collect();
+            used.retain(|(_, name), _| local.contains(*name));
+        }
         // The binding rules depend on the slot, so a single scratch layer per
         // slot is enough even when thousands of layers share the same tokens.
         let mut probes = BTreeMap::new();
@@ -241,7 +281,7 @@ impl Library {
                     .iter()
                     .find(|old| old.name == theme.name)
                     .map(|old| {
-                        old.resolve(
+                        doc.tokens.with_theme(old).resolve(
                             &doc.tokens
                                 .sets
                                 .iter()
@@ -259,7 +299,12 @@ impl Library {
                 if values.bind(probe, slot, binding).is_ok() {
                     continue;
                 }
-                if theme.name != self.active
+                // Уже выключенная привязка не мешает редактировать другие наборы.
+                if (theme.name != self.active || !values.0.contains_key(binding.name()))
+                    && self
+                        .sets
+                        .iter()
+                        .any(|set| set.tokens.contains_key(binding.name()))
                     && let Some(before) = previous.as_ref().map_err(Clone::clone)?
                     && before.bind(probe, slot, old).is_err()
                 {
@@ -296,15 +341,13 @@ impl Library {
             .ok_or("Набор не найден")?;
         set.name.clone_from(&name);
         for theme in &mut self.themes {
-            if let Some(position) = theme.sets.iter().position(|set| set == old) {
-                if theme.name == self.active && !enabled {
-                    theme.sets.remove(position);
-                } else {
-                    theme.sets[position].clone_from(&name);
-                }
-            } else if theme.name == self.active && enabled {
-                theme.sets.push(name.clone());
-            }
+            let switch = (theme.name == self.active).then_some(enabled);
+            rename_set(&mut theme.sets, old, &name, switch);
+        }
+        if let Some(manual) = &mut self.manual {
+            rename_set(manual, old, &name, Some(enabled));
+            let selected = std::mem::take(manual);
+            self.manual = Some(self.manual_order(&selected)?);
         }
         Ok(())
     }
@@ -320,9 +363,10 @@ impl Library {
         {
             return Err(format!("Тема «{}» уже существует", theme.name));
         }
-        if activate || self.themes.is_empty() || previous == Some(self.active.as_str()) {
-            self.active.clone_from(&theme.name);
-        }
+        let select = activate
+            || (self.themes.is_empty() && self.manual.is_none())
+            || previous.is_some_and(|name| self.is_active(name));
+        let name = theme.name.clone();
         if let Some(old) = previous {
             let selected = self
                 .themes
@@ -332,6 +376,9 @@ impl Library {
             *selected = theme;
         } else {
             self.themes.push(theme);
+        }
+        if select {
+            self.select_theme(&name)?;
         }
         Ok(())
     }
@@ -355,6 +402,9 @@ impl Library {
             if old != name {
                 if let Some(other) = self.sets.iter().find(|item| item.tokens.contains_key(name)) {
                     return Err(format!("В наборе «{}» уже есть токен «{name}»", other.name));
+                }
+                if let Some(retained) = self.retained.remove(old) {
+                    self.retained.insert(name.to_owned(), retained);
                 }
                 for item in &mut self.sets {
                     if let Some(entry) = item.tokens.remove(old) {
@@ -380,20 +430,24 @@ impl Library {
         if self.sets.iter().any(|set| set.name == name) {
             return Err(format!("Набор «{name}» уже существует"));
         }
-        if self.themes.is_empty() {
+        if self.themes.is_empty() && self.manual.is_none() {
             self.active = String::from("Основная");
             self.themes.push(Theme {
+                group: String::new(),
                 name: self.active.clone(),
                 sets: Vec::new(),
             });
         }
-        if enabled
-            && let Some(theme) = self
+        if enabled {
+            if let Some(manual) = &mut self.manual {
+                manual.push(name.clone());
+            } else if let Some(theme) = self
                 .themes
                 .iter_mut()
                 .find(|theme| theme.name == self.active)
-        {
-            theme.sets.push(name.clone());
+            {
+                theme.sets.push(name.clone());
+            }
         }
         self.sets.push(TokenSet {
             name,
@@ -403,8 +457,21 @@ impl Library {
     }
 }
 
+/// При переименовании сохраняет приоритет набора. Меняет состав только текущего выбора.
+fn rename_set(sets: &mut Vec<String>, old: &str, name: &str, enabled: Option<bool>) {
+    if let Some(position) = sets.iter().position(|set| set == old) {
+        if enabled == Some(false) {
+            sets.remove(position);
+        } else {
+            name.clone_into(&mut sets[position]);
+        }
+    } else if enabled == Some(true) {
+        sets.push(name.to_owned());
+    }
+}
+
 impl Token {
-    const fn targets(&self) -> [Option<&str>; 5] {
+    pub(super) const fn targets(&self) -> [Option<&str>; 5] {
         const fn reference<T>(term: &Term<T>) -> Option<&str> {
             if let Term::Ref { target } = term {
                 Some(target.as_str())
@@ -465,7 +532,11 @@ fn rename_bindings(
 ) -> Result<(), String> {
     for layer in layers {
         let locked = locked || layer.locked;
-        if layer.bindings.values().any(|binding| binding.name() == old) {
+        if layer
+            .bindings
+            .values()
+            .any(|binding| !matches!(binding, Binding::Unavailable { .. }) && binding.name() == old)
+        {
             if locked {
                 return Err(format!(
                     "Сначала разблокируй слой «{}» и его родителей",
@@ -479,7 +550,11 @@ fn rename_bindings(
             for binding in bindings.values_mut() {
                 let (Binding::Token(token)
                 | Binding::SavedPaint { token, .. }
-                | Binding::SavedFamily { token, .. }) = binding;
+                | Binding::SavedFamily { token, .. }) = binding
+                else {
+                    // Одноимённый токен другой библиотеки не участвует в локальном переименовании.
+                    continue;
+                };
                 if token == old {
                     name.clone_into(token);
                 }
@@ -519,6 +594,133 @@ mod tests {
         }
     }
 
+    /// Изменения отключённого токена и переименования сохраняют выбор и вид документа.
+    #[test]
+    fn manual_sets_follow_renames_and_keep_inactive_values_until_reenabled() {
+        let doc = Document::starter()
+            .apply(&[
+                Operation::SetTheme {
+                    name: "Коралл".into(),
+                },
+                Operation::SetActiveSets { sets: vec![] },
+            ])
+            .expect("manual")
+            .document;
+        let change = |doc: &Document, change: Change| {
+            doc.apply(&change.operations(doc).expect("operations"))
+                .expect("change")
+                .document
+        };
+        let doc = change(&doc, color("Коралл", Some("Акцент"), "Brand", "#001122"));
+        let scene = crate::scene::Scene::for_document(&doc, &doc.pages[0]).expect("off");
+        assert_eq!(scene.get("buy").expect("button").layer.fill, "#FFB689");
+        assert!(!doc.tokens.retained.contains_key("Акцент"));
+        assert!(doc.tokens.retained.contains_key("Brand"));
+        let doc = change(
+            &doc,
+            Change::Set {
+                previous: Some("Коралл".into()),
+                name: "Day".into(),
+                enabled: true,
+            },
+        );
+        assert_eq!(doc.tokens.active_sets(), ["Day"]);
+        assert_eq!(doc.tokens.themes[1].sets, ["Day"]);
+        assert!(!doc.tokens.retained.contains_key("Brand"));
+        let scene = crate::scene::Scene::for_document(&doc, &doc.pages[0]).expect("on");
+        assert_eq!(scene.get("buy").expect("button").layer.fill, "#001122");
+        let doc = change(
+            &doc,
+            Change::Set {
+                previous: None,
+                name: "Neutral".into(),
+                enabled: true,
+            },
+        );
+        assert_eq!(doc.tokens.active_sets(), ["Day", "Neutral"]);
+        let doc = change(
+            &doc,
+            Change::Set {
+                previous: Some("Day".into()),
+                name: "Sun".into(),
+                enabled: true,
+            },
+        );
+        assert_eq!(doc.tokens.active_sets(), ["Sun", "Neutral"]);
+        let doc = change(
+            &doc,
+            Change::Set {
+                previous: Some("Sun".into()),
+                name: "Night".into(),
+                enabled: false,
+            },
+        );
+        assert_eq!(doc.tokens.active_sets(), ["Neutral"]);
+        assert_eq!(doc.tokens.themes[1].sets, ["Night"]);
+        let doc = change(
+            &doc,
+            Change::DeleteSet {
+                name: "Neutral".into(),
+            },
+        );
+        assert_eq!(doc.tokens.active_sets().len(), 0);
+        let doc = change(
+            &doc,
+            Change::Theme {
+                previous: None,
+                theme: Theme {
+                    group: String::new(),
+                    name: "Dark".into(),
+                    sets: vec!["Night".into()],
+                },
+                activate: true,
+            },
+        );
+        assert_eq!(doc.tokens.active, "Dark");
+        assert!(doc.tokens.manual.is_none());
+        assert_eq!(doc.tokens.active_sets(), ["Night"]);
+    }
+
+    /// Проверяет ручной выбор без именованных тем и удаление последнего набора.
+    #[test]
+    fn manual_libraries_support_a_first_theme_and_a_last_removed_set() {
+        let mut doc = blank();
+        doc.tokens = Arc::new(
+            serde_json::from_value(serde_json::json!({
+                "sets":[{"name":"Base","tokens":{}}],"themes":[],"active":"","manual":["Base"]
+            }))
+            .expect("manual"),
+        );
+        doc.validate().expect("valid");
+        let change = |change: Change| {
+            doc.apply(&change.operations(&doc).expect("operations"))
+                .expect("edit")
+                .document
+        };
+        let next = change(Change::Theme {
+            previous: None,
+            theme: Theme {
+                group: String::new(),
+                name: "Default".into(),
+                sets: vec![],
+            },
+            activate: false,
+        });
+        assert_eq!(next.tokens.active, "");
+        assert_eq!(next.tokens.active_sets(), ["Base"]);
+        let next = change(Change::Set {
+            previous: None,
+            name: "Draft".into(),
+            enabled: false,
+        });
+        assert_eq!(next.tokens.themes.len(), 0);
+        assert_eq!(next.tokens.active_sets(), ["Base"]);
+        let next = change(Change::DeleteSet {
+            name: "Base".into(),
+        });
+        assert!(next.tokens.is_empty());
+    }
+
     #[test]
     fn inactive_sets_cannot_gain_broken_aliases_or_lose_their_last_referenced_definition() {
         let init=serde_json::from_value::<Operation>(serde_json::json!({"op":"set_tokens","library":{
@@ -547,6 +749,200 @@ mod tests {
             }
             .operations(&doc)
             .is_err()
+        );
+    }
+
+    #[test]
+    fn explicit_dimensions_and_colors_detach_only_the_edited_bindings() {
+        let doc = Document::starter();
+        let mut library = doc.tokens.as_ref().clone();
+        for set in &mut library.sets {
+            set.tokens
+                .insert("unit".into(), Token::Number { value: 36. });
+        }
+        let fields = serde_json::from_value(serde_json::json!({
+            "stroke":{"width":1,"color":"#010101"},
+            "bindings":{"stroke_color":"Акцент","stroke_width":"unit","width":"unit"}
+        }))
+        .expect("bindings");
+        let initial = doc
+            .apply(&[
+                Operation::SetTokens {
+                    library: Arc::new(library),
+                },
+                Operation::set("a".into(), fields),
+            ])
+            .expect("apply")
+            .document;
+        for (fields, slot) in [
+            (serde_json::json!({"width":37}), Slot::Width),
+            (
+                serde_json::json!({"stroke":{"width":1,"color":"#F11222"}}),
+                Slot::StrokeColor,
+            ),
+            (
+                serde_json::json!({"stroke":{"width":4,"color":"#010101"}}),
+                Slot::StrokeWidth,
+            ),
+        ] {
+            let change = initial
+                .apply(&[Operation::set(
+                    "a".into(),
+                    serde_json::from_value(fields).expect("fields"),
+                )])
+                .expect("edit");
+            let edited = change.document.layer("a").expect("card");
+            assert_eq!(edited.bindings.len(), 2);
+            assert!(!edited.bindings.contains_key(&slot));
+            assert_eq!(
+                change
+                    .document
+                    .revert(&change.inverse)
+                    .expect("undo")
+                    .document,
+                initial
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_bindings_resolve_each_theme_without_cross_theme_alias_cycles() {
+        let library:Library=serde_json::from_value(serde_json::json!({
+            "sets":[
+                {"name":"B.Base","tokens":{"x":{"type":"number","value":6}}},
+                {"name":"A.Base","tokens":{"y":{"type":"number","value":5}}},
+                {"name":"A.Alias","tokens":{"x":{"type":"ref","target":"y"}}},
+                {"name":"B.Alias","tokens":{"y":{"type":"ref","target":"x"}}},
+                {"name":"Draft","tokens":{"other":{"type":"ref","target":"x"}}}
+            ],
+            "themes":[{"name":"Off","sets":[]},{"name":"A","sets":["A.Base","A.Alias"]},{"name":"B","sets":["B.Base","B.Alias"]}],
+            "active":"Off"
+        })).expect("library");
+        let mut layer = Layer::new(
+            "card",
+            "Card",
+            crate::document::Kind::Rectangle,
+            crate::document::Bounds::new(1., 1., 96., 85.),
+            "#445566",
+        );
+        let resolved = library.resolve().expect("independent themes");
+        assert!(resolved.0.is_empty());
+        for token in ["x", "y", "other"] {
+            resolved
+                .bind(&mut layer, Slot::Width, &Binding::Token(token.into()))
+                .expect("disabled");
+            assert_eq!(layer.bounds.width, 96.);
+        }
+        for (theme, expected) in [("A", 5.), ("B", 6.)] {
+            let mut active = library.clone();
+            active.active = theme.into();
+            active
+                .resolve()
+                .expect("theme")
+                .bind(&mut layer, Slot::Width, &Binding::Token("x".into()))
+                .expect("active");
+            assert_eq!(layer.bounds.width, expected);
+        }
+    }
+
+    #[test]
+    fn a_disabled_set_preserves_raw_values_and_rejects_missing_or_incompatible_bindings() {
+        let mut doc = blank();
+        let mut rect = Layer::new(
+            "card",
+            "Card",
+            crate::document::Kind::Rectangle,
+            crate::document::Bounds::new(1., 1., 96., 85.),
+            "#445566",
+        );
+        rect.bindings
+            .insert(Slot::Width, Binding::Token("width".into()));
+        doc.pages[0].layers.push(Arc::new(rect));
+        doc.tokens = Arc::new(
+            serde_json::from_value(serde_json::json!({
+                "sets":[{"name":"Sizes","tokens":{"width":{"type":"ref","target":"unit","factor":2},
+                  "unit":{"type":"number","value":85}}}],
+                "themes":[{"name":"Manual","sets":[]}],"active":"Manual"
+            }))
+            .expect("library"),
+        );
+        doc.validate().expect("disabled");
+        let resolved = doc.tokens.resolve().expect("resolve");
+        assert_eq!(
+            serde_json::to_value(&resolved).expect("json"),
+            serde_json::json!({})
+        );
+        let layer = &doc.pages[0].layers[0];
+        assert_eq!(resolved.apply(layer).expect("inactive").bounds.width, 96.);
+        assert!(
+            resolved
+                .bind(
+                    &mut layer.as_ref().clone(),
+                    Slot::Fill,
+                    &Binding::Token("width".into())
+                )
+                .is_err()
+        );
+        assert!(
+            resolved
+                .bind(
+                    &mut layer.as_ref().clone(),
+                    Slot::Width,
+                    &Binding::Token("missing".into())
+                )
+                .is_err()
+        );
+        assert!(
+            Change::DeleteToken {
+                set: "Sizes".into(),
+                name: "width".into()
+            }
+            .operations(&doc)
+            .is_err()
+        );
+        let rename = Change::Token {
+            set: "Sizes".into(),
+            previous: Some("width".into()),
+            name: "wide".into(),
+            value: Token::Ref {
+                target: "unit".into(),
+                factor: Some(2.),
+            },
+        };
+        let renamed = doc
+            .apply(&rename.operations(&doc).expect("plan"))
+            .expect("rename")
+            .document;
+        assert_eq!(
+            renamed.pages[0].layers[0].bindings[&Slot::Width].name(),
+            "wide"
+        );
+        let activate = Change::Theme {
+            activate: true,
+            previous: Some("Manual".into()),
+            theme: Theme {
+                group: String::new(),
+                name: "Manual".into(),
+                sets: vec!["Sizes".into()],
+            },
+        };
+        let next = renamed
+            .apply(&activate.operations(&renamed).expect("plan"))
+            .expect("activate");
+        assert_eq!(
+            next.document
+                .tokens
+                .resolve()
+                .expect("tokens")
+                .apply(&next.document.pages[0].layers[0])
+                .expect("layer")
+                .bounds
+                .width,
+            170.
+        );
+        assert_eq!(
+            next.document.revert(&next.inverse).expect("undo").document,
+            renamed
         );
     }
 
@@ -728,6 +1124,7 @@ mod tests {
         let theme = |previous: Option<&str>, name: &str, sets: &[&str]| Change::Theme {
             previous: previous.map(str::to_owned),
             theme: Theme {
+                group: String::new(),
                 name: name.into(),
                 sets: sets.iter().map(|name| (*name).into()).collect(),
             },

@@ -49,9 +49,30 @@ fn cold<'a>(
 
 impl Shared {
     fn lock(&self) -> Result<MutexGuard<'_, Server>, String> {
-        self.state
+        let mut state = self
+            .state
             .lock()
-            .map_err(|_| "service unavailable".to_owned())
+            .map_err(|_| "service unavailable".to_owned())?;
+        // После обрыва неизвестно, дошёл ли COMMIT. Заново захватываем блокировку
+        // владельца и читаем журнал до проверки квитанции и прав текущего сеанса.
+        if let Store::Postgres(client) = &state.store
+            && client.is_closed()
+            && let Some((profile, url)) = &self.reconnect
+            && self.reader.is_some()
+        {
+            let mut restored = Server::open(profile, Some(url))?;
+            if !state.documents.keys().all(|id| {
+                restored.documents.get(id).is_some_and(|entry| {
+                    entry.header.sequence >= state.documents[id].header.sequence
+                })
+            }) {
+                return Err("PostgreSQL journal is missing confirmed writes".into());
+            }
+            restored.cursor = state.cursor.wrapping_add(1);
+            *state = restored;
+            self.changed.notify_all();
+        }
+        Ok(state)
     }
 
     pub(super) fn ready(
@@ -181,9 +202,12 @@ mod tests {
             Ok(journal)
         }));
         let service = Shared {
-            state: Mutex::new(server),
+            state: std::sync::Arc::new(Mutex::new(server)),
+            checkpoints: None,
             changed: Condvar::new(),
             reader: Some(reader),
+            reconnect: None,
+            replies: etch_core::transport::LocalReplies::default(),
         };
         (service, started, release)
     }

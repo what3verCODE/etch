@@ -3,7 +3,7 @@ use super::{Phase, paint_order};
 use crate::{
     Editor, Tool,
     canvas::Gesture,
-    style::{ACCENT, color, slot, text_format},
+    style::{ACCENT, Fonts, color, slot, text_format},
 };
 use eframe::egui::{
     Align2, Color32 as Color, FontId, Painter, Rect, Shape, Stroke, StrokeKind, Ui,
@@ -12,12 +12,20 @@ use eframe::egui::{
 };
 use etch_core::{
     document::{Bounds, Kind, Layer, Page},
-    scene::{Item, Scene},
-    text::{Align, Growth, RunCursor},
+    scene::{Item, Scene, raster_opacity},
+    text::{Align, Direction, Growth, RunCursor},
 };
 
-fn paint_text(painter: &Paint, rect: Rect, zoom: f32, fill: Color, item: &Item) {
-    let layer = &item.layer;
+/// Во время правки Flex геометрия строк берётся из предварительной раскладки.
+fn paint_text(
+    painter: &Paint,
+    rect: Rect,
+    zoom: f32,
+    fill: Color,
+    layer: &Layer,
+    opacity: f32,
+    fonts: &Fonts,
+) {
     let Kind::Text {
         text,
         size,
@@ -47,15 +55,15 @@ fn paint_text(painter: &Paint, rect: Rect, zoom: f32, fill: Color, item: &Item) 
     } else {
         (rect.width() / correction).max(1.0)
     };
-    let format = text_format(base, scale, fill);
+    let format = text_format(fonts, base, scale, fill);
     let (align, mut origin) = match options.align {
-        Align::Left => (eframe::egui::Align::Min, rect.min),
+        Align::Left | Align::Justify => (eframe::egui::Align::Min, rect.min),
         Align::Center => (eframe::egui::Align::Center, rect.center_top()),
         Align::Right => (eframe::egui::Align::Max, rect.right_top()),
     };
     let mut cursor = RunCursor::default();
-    let mut append = |job: &mut eframe::egui::text::LayoutJob, part: &str| {
-        if ranges.is_empty() {
+    let mut append = |job: &mut eframe::egui::text::LayoutJob, part: &str, direction: Direction| {
+        if ranges.is_empty() && !direction.needs_reordering(part) {
             job.append(
                 &base.case.render(part.trim_start_matches('\n')),
                 0.,
@@ -63,9 +71,15 @@ fn paint_text(painter: &Paint, rect: Rect, zoom: f32, fill: Color, item: &Item) 
             );
             return;
         }
-        for (text, style, _) in cursor.line(part, base, ranges) {
-            let tint = color(style.fill).gamma_multiply(item.opacity * style.fill_opacity);
-            job.append(&text, 0., text_format(style, scale, tint));
+        for run in cursor.visual_line(part, base, ranges, direction) {
+            let style = run.style;
+            let tint =
+                color(style.fill).gamma_multiply(raster_opacity(opacity) * style.fill_opacity);
+            crate::style::append_text(
+                job,
+                &run.displayed(),
+                text_format(fonts, style, scale, tint),
+            );
         }
     };
     if let Some(lines) = layer.positioned_lines() {
@@ -74,9 +88,11 @@ fn paint_text(painter: &Paint, rect: Rect, zoom: f32, fill: Color, item: &Item) 
         let shift = options
             .vertical_align
             .offset(rect.height(), layer.bounds.height * zoom);
+        let mut paragraph = 0;
         for line in lines {
+            let (_, direction) = options.line_options(line, &mut paragraph);
             let mut job = eframe::egui::text::LayoutJob::default();
-            append(&mut job, &line.text);
+            append(&mut job, &line.text, direction);
             let galley = painter.painter.layout_job(job);
             let Some(row) = galley.rows.first() else {
                 continue;
@@ -101,7 +117,7 @@ fn paint_text(painter: &Paint, rect: Rect, zoom: f32, fill: Color, item: &Item) 
     let mut job = eframe::egui::text::LayoutJob::default();
     job.wrap.max_width = width;
     job.halign = align;
-    append(&mut job, text);
+    append(&mut job, text, options.direction);
     let galley = painter.painter.layout_job(job);
     origin.y += options
         .vertical_align
@@ -114,16 +130,73 @@ fn screen_radii(layer: &Layer, rect: Rect, zoom: f32, offset: f32) -> [f32; 4] {
     layer.corner_radii(bounds, offset).map(|r| r * zoom)
 }
 
+/// Сдвигает только подложку. Границы рамки и область выделения остаются исходными.
+fn paint_rectangle(paint: &Paint, rect: Rect, layer: &Layer, zoom: f32, fill: Color) {
+    let inset = if layer.inset_fill() {
+        1. / paint.painter.ctx().pixels_per_point()
+    } else {
+        0.
+    };
+    let frame = rect.shrink(inset);
+    if !frame.is_positive() {
+        return;
+    }
+    if layer.radii.is_some() || layer.radius * zoom > 255. {
+        let radii = screen_radii(layer, rect, zoom, -inset / zoom);
+        paint.add(Shape::convex_polygon(
+            outline(frame, radii),
+            fill,
+            Stroke::NONE,
+        ));
+    } else {
+        paint.add(Shape::rect_filled(
+            frame,
+            layer.radius.mul_add(zoom, -inset).max(0.),
+            fill,
+        ));
+    }
+}
+
+/// Одно и то же окно используется во время перетаскивания и после записи кадра.
 fn paint_image(
     paint: &mut Paint,
-    rect: Rect,
-    image: Rect,
+    view: &crate::worker::View,
+    canvas: &crate::Canvas,
+    area: Rect,
     layer: &Layer,
-    zoom: f32,
-    texture: eframe::egui::TextureId,
+    bounds: Bounds,
     alpha: f32,
 ) {
-    let dest = image.intersect(rect);
+    let Kind::Image { asset, fit } = &layer.kind else {
+        return;
+    };
+    let rect = canvas.screen(area, bounds);
+    let Some(texture) = view
+        .images
+        .get(asset)
+        .and_then(|picture| picture.texture(paint.painter.ctx()))
+    else {
+        paint.painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "Размер превышает лимит GPU",
+            FontId::proportional(12.),
+            Color::RED,
+        );
+        return;
+    };
+    let fit = canvas
+        .transform_drag()
+        .and_then(|drag| drag.image_fit(&layer.id, 0))
+        .unwrap_or(*fit);
+    let frame = view.state.document.images[asset].frame(bounds, fit);
+    let image = canvas.screen(area, frame);
+    let window = canvas.screen(area, fit.destination(bounds));
+    let dest = image.intersect(window).intersect(rect);
+    let zoom = canvas.camera.zoom;
+    if !dest.is_positive() {
+        return;
+    }
     let uv = eframe::egui::emath::RectTransform::from_to(
         image,
         Rect::from_min_max(eframe::egui::Pos2::ZERO, eframe::egui::pos2(1., 1.)),
@@ -147,35 +220,71 @@ fn paint_image(
 fn stroke_layer(
     paint: &Paint,
     rect: Rect,
-    item: &Item,
+    layer: &Layer,
+    opacity: f32,
     zoom: f32,
     style: &etch_core::document::Stroke,
 ) {
     let offset = (style.offset() * zoom).max(-rect.width().min(rect.height()) / 2.);
     let edge = rect.expand(offset);
-    let ink = color(&style.color).gamma_multiply(style.opacity * item.opacity);
+    let ink = color(&style.color).gamma_multiply(style.opacity * opacity);
     let stroke = Stroke::new(style.width * zoom, ink);
-    if matches!(item.layer.kind, Kind::Ellipse) {
+    if matches!(layer.kind, Kind::Ellipse) {
         paint.add(EllipseShape::stroke(
             rect.center(),
             edge.size().max(vec2(0., 0.)) / 2.,
             stroke,
         ));
-    } else if item.layer.radii.is_some() || item.layer.radius.mul_add(zoom, offset) > 255. {
-        let radii = screen_radii(&item.layer, rect, zoom, style.offset());
+    } else if layer.radii.is_some() || layer.radius.mul_add(zoom, offset) > 255. {
+        let radii = screen_radii(layer, rect, zoom, style.offset());
         paint.add(Shape::closed_line(outline(edge, radii), stroke));
     } else {
-        let radius = if item.layer.radius == 0. {
+        let radius = if layer.radius == 0. {
             0.
         } else {
-            item.layer.radius.mul_add(zoom, offset).max(0.)
+            layer.radius.mul_add(zoom, offset).max(0.)
         };
         paint.add(Shape::rect_stroke(edge, radius, stroke, StrokeKind::Middle));
     }
 }
 
 impl Editor {
-    pub(super) fn paint(&self, ui: &Ui, scene: &Scene, page: &Page) {
+    /// Переносимые поддеревья рисуются поверх целевой доски до подтверждения правки.
+    fn paint_transfer(
+        &self,
+        ui: &Ui,
+        scene: &Scene,
+        viewport: Bounds,
+        drag: &crate::canvas::Relocation,
+    ) {
+        let area = ui.max_rect();
+        let p = ui.painter();
+        if self.canvas.gesture.is_some()
+            && let Some(target) = drag.target().and_then(|id| scene.get(id))
+        {
+            let rect = self.canvas.screen(area, target.bounds);
+            p.add(Shape::closed_line(
+                corners(rect, target.transform).to_vec(),
+                Stroke::new(2., ACCENT),
+            ));
+        }
+        let layers = self
+            .canvas
+            .lifted(scene, viewport, drag)
+            .into_iter()
+            .map(|item| (item, ()));
+        for (item, (), phase) in paint_order(scene, layers) {
+            self.paint_layer(&self.canvas, p, area, scene, item, phase);
+        }
+        if self.canvas.gesture.is_some()
+            && let Some(slot) = drag.slot()
+        {
+            slot.draw(&self.canvas, p, area);
+        }
+    }
+
+    /// Переиспользует неподвижную часть страницы независимо от текущего выделения.
+    pub(super) fn paint(&mut self, ui: &Ui, scene: &std::sync::Arc<Scene>, page: &Page) {
         let area = ui.max_rect();
         let p = ui.painter();
         let cam = self.canvas.camera;
@@ -188,43 +297,43 @@ impl Editor {
         );
         let visible = scene.visible(viewport);
         let moving = self.canvas.relocation();
-        let mut grids = Vec::new();
-        let layers = visible.iter().map(|&item| (item, ()));
-        for (item, (), phase) in paint_order(scene, layers) {
-            if moving.is_none_or(|drag| !drag.contains(scene, item)) {
-                self.paint_layer(&self.canvas, p, area, scene, item, phase);
-            }
-            if phase != Phase::Border
-                && self.preferences.guides.visible
-                && !item.layer.grids.is_empty()
-            {
-                grids.push(item);
-            }
-        }
-        self.draw_grids(p, area, viewport, scene, &grids);
-        if self.canvas.gesture.is_some()
-            && let Some(target) = moving
-                .and_then(|drag| drag.target())
-                .and_then(|id| scene.get(id))
-        {
-            let rect = self.canvas.screen(area, target.bounds);
-            p.add(Shape::closed_line(
-                corners(rect, target.transform).to_vec(),
-                Stroke::new(2., ACCENT),
-            ));
-        }
+        let original = crate::Canvas {
+            camera: cam,
+            ..crate::Canvas::default()
+        };
+        let copying = moving.is_some_and(crate::canvas::Relocation::copying);
+        self.drawn_layers = super::Layers::paint(
+            self.drawn_layers.take(),
+            ui,
+            self,
+            scene,
+            visible.len(),
+            || {
+                let mut grids = Vec::new();
+                let layers = visible.iter().map(|&item| (item, ()));
+                for (item, (), phase) in paint_order(scene, layers) {
+                    if copying {
+                        self.paint_layer(&original, p, area, scene, item, phase);
+                    } else if moving.is_none_or(|drag| !drag.contains(scene, item)) {
+                        self.paint_layer(&self.canvas, p, area, scene, item, phase);
+                    }
+                    if phase != Phase::Border
+                        && self.preferences.guides.visible
+                        && !item.layer.grids.is_empty()
+                    {
+                        grids.push(item);
+                    }
+                }
+                self.draw_grids(p, area, viewport, scene, &grids);
+            },
+        );
         if let Some(drag) = moving {
-            let layers = self
-                .canvas
-                .lifted(scene, viewport, drag)
-                .into_iter()
-                .map(|item| (item, ()));
-            for (item, (), phase) in paint_order(scene, layers) {
-                self.paint_layer(&self.canvas, p, area, scene, item, phase);
-            }
+            self.paint_transfer(ui, scene, viewport, drag);
         }
         self.participant_frames(p, area, page, scene);
         if self.assets.drag.is_none()
+            && self.picker.is_none()
+            && self.canvas.grid.is_none()
             && self.canvas.tool == Tool::Move
             && self.canvas.path.is_none()
             && self.canvas.gesture.is_none()
@@ -247,8 +356,9 @@ impl Editor {
                 Stroke::new(1., ACCENT),
             ));
         }
-        if self.canvas.path.is_none() {
+        if self.canvas.path.is_none() && self.canvas.grid.is_none() {
             self.outline(p, area, scene);
+            self.paint_spacing(ui, scene);
         }
         self.draw_gesture(p);
         if self.preferences.panels {
@@ -315,16 +425,29 @@ impl crate::worker::View {
         let zoom = canvas.camera.zoom;
         let bounds = canvas.preview(scene, item);
         let rect = canvas.screen(area, bounds);
-        let layer = &item.layer;
-        let texture = match self.effects.display(&layer.id, canvas, inline) {
+        let layer = canvas.preview_layer(item);
+        let texture = match self.effects.display(&layer.id, scene, canvas, inline) {
             Display::Composited(_) if phase == Phase::Border => return,
             Display::Composited(texture) => Some(texture),
             Display::Live if !layer.combination.is_mask() => None,
             Display::Included | Display::Live => return,
         };
+        // Прозрачная рамка всё ещё отсекает потомков. Они рисуются своими проходами.
+        if texture.is_none()
+            && matches!(
+                layer.kind,
+                Kind::Board { .. } | Kind::Rectangle | Kind::Ellipse | Kind::Path { .. }
+            )
+            && layer.fill_opacity == 0.
+            && layer.additional_fills.is_empty()
+            && !layer.has_stroke()
+        {
+            return;
+        }
         let Some(mut paint) = Paint::new(self, canvas, p, area, scene, item, rect) else {
             return;
         };
+        let opacity = raster_opacity(item.opacity);
         if let Some(texture) = texture {
             if let Some(id) = texture.picture.texture(p.ctx()) {
                 let uv = Rect::from_min_max(eframe::egui::Pos2::ZERO, eframe::egui::pos2(1., 1.));
@@ -332,7 +455,7 @@ impl crate::worker::View {
                     id,
                     texture.rect(rect),
                     uv,
-                    Color::WHITE.gamma_multiply(item.opacity),
+                    Color::WHITE.gamma_multiply(opacity),
                 ));
             } else {
                 paint.painter.text(
@@ -346,41 +469,16 @@ impl crate::worker::View {
             return;
         }
         if phase != Phase::Border {
-            let alpha = layer.fill_opacity * item.opacity;
-            let fill = crate::vectors::fills::solid(layer, item.opacity);
+            let alpha = layer.fill_opacity * opacity;
+            let fill = crate::vectors::fills::solid(layer, opacity);
             match &layer.kind {
-                Kind::Group { .. } | Kind::SvgDefinitions | Kind::Path { .. } => (),
+                Kind::Group { .. } | Kind::SvgDefinitions { .. } | Kind::Path { .. } => (),
                 _ if crate::vectors::fills::textured(layer) => (),
                 Kind::Board { .. } | Kind::Rectangle => {
-                    if layer.radii.is_some() || layer.radius * zoom > 255. {
-                        let radii = screen_radii(layer, rect, zoom, 0.);
-                        paint.add(Shape::convex_polygon(
-                            outline(rect, radii),
-                            fill,
-                            Stroke::NONE,
-                        ));
-                    } else {
-                        paint.add(Shape::rect_filled(rect, layer.radius * zoom, fill));
-                    }
+                    paint_rectangle(&paint, rect, layer, zoom, fill);
                 }
-                Kind::Image { asset, fit } => {
-                    if let Some(texture) = self
-                        .images
-                        .get(asset)
-                        .and_then(|picture| picture.texture(p.ctx()))
-                    {
-                        let frame = self.state.document.images[asset].frame(bounds, *fit);
-                        let image = canvas.screen(area, frame);
-                        paint_image(&mut paint, rect, image, layer, zoom, texture, alpha);
-                    } else {
-                        paint.painter.text(
-                            rect.center(),
-                            Align2::CENTER_CENTER,
-                            "Размер превышает лимит GPU",
-                            FontId::proportional(12.),
-                            Color::RED,
-                        );
-                    }
+                Kind::Image { .. } => {
+                    paint_image(&mut paint, self, canvas, area, layer, bounds, alpha);
                 }
                 Kind::Ellipse => {
                     paint.add(Shape::Ellipse(EllipseShape::filled(
@@ -390,16 +488,18 @@ impl crate::worker::View {
                     )));
                 }
                 Kind::Text { .. } => {
-                    paint.crop_text(rect.expand(0.5));
-                    paint_text(&paint, rect, zoom, fill, item);
+                    if layer.text_overflow(bounds).is_none() {
+                        paint.crop_text(rect.expand(0.5));
+                    }
+                    paint_text(&paint, rect, zoom, fill, layer, item.opacity, &self.fonts);
                 }
             }
         }
         if let Some(mesh) = self.paths.get(&layer.id) {
-            mesh.paint(&paint, rect, phase, item.opacity);
+            mesh.paint(&paint, self, rect, phase, opacity, canvas.transform_drag());
         } else if phase != Phase::Body {
             for line in crate::vectors::outlines(layer) {
-                stroke_layer(&paint, rect, item, zoom, line);
+                stroke_layer(&paint, rect, layer, opacity, zoom, line);
             }
         }
     }
@@ -438,22 +538,22 @@ impl Editor {
     }
 
     fn draw_gesture(&self, p: &Painter) {
-        if let Some(Gesture::Area { start, current } | Gesture::Draw { start, current, .. }) =
-            &self.canvas.gesture
-        {
-            let rect = Rect::from_two_pos(*start, *current);
-            let fill = Color::from_rgba_unmultiplied(0, 122, 235, 32);
-            let stroke = Stroke::new(1.0, ACCENT);
-            if self.canvas.tool == Tool::Ellipse {
-                p.add(EllipseShape::filled(rect.center(), rect.size() / 2.0, fill));
-                p.add(EllipseShape::stroke(
-                    rect.center(),
-                    rect.size() / 2.0,
-                    stroke,
-                ));
-            } else {
-                p.rect(rect, 0, fill, stroke, StrokeKind::Inside);
-            }
+        let rect = match &self.canvas.gesture {
+            Some(Gesture::Area { start, current }) => Rect::from_two_pos(*start, *current),
+            Some(Gesture::Draw { rect, .. }) => *rect,
+            _ => return,
+        };
+        let fill = Color::from_rgba_unmultiplied(0, 122, 235, 32);
+        let stroke = Stroke::new(1.0, ACCENT);
+        if self.canvas.tool == Tool::Ellipse {
+            p.add(EllipseShape::filled(rect.center(), rect.size() / 2.0, fill));
+            p.add(EllipseShape::stroke(
+                rect.center(),
+                rect.size() / 2.0,
+                stroke,
+            ));
+        } else {
+            p.rect(rect, 0, fill, stroke, StrokeKind::Inside);
         }
     }
 
@@ -572,7 +672,15 @@ mod tests {
                     let paint =
                         super::Paint::new(&view, &canvas, ui.painter(), area, scene, item, rect)
                             .expect("visible");
-                    super::paint_text(&paint, rect, 1., Color32::BLACK, item);
+                    super::paint_text(
+                        &paint,
+                        rect,
+                        1.,
+                        Color32::BLACK,
+                        &item.layer,
+                        item.opacity,
+                        &view.fonts,
+                    );
                 },
             );
             output.textures_delta.clear();
@@ -838,6 +946,27 @@ mod borders {
             }
         }
         None
+    }
+
+    /// Перед умножением цвета на прозрачность переводим альфу слоя в восемь бит.
+    #[test]
+    fn canvas_premultiplies_the_color_with_the_same_layer_alpha_as_raster_exports() {
+        let mut layer = Layer::new(
+            "plate",
+            "Plate",
+            Kind::Rectangle,
+            Bounds::new(0., 0., 100., 80.),
+            "#7F8081",
+        );
+        for (opacity, expected) in [
+            (0.01, [1, 2, 2, 3]),
+            (0.5, [64, 64, 65, 128]),
+            (1., [127, 128, 129, 255]),
+        ] {
+            layer.opacity = opacity;
+            let pixels = frame(layer.clone());
+            assert_eq!(ink_at(&pixels, 35.).expect("ink").to_array(), expected);
+        }
     }
 
     #[test]

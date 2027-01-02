@@ -207,9 +207,14 @@ impl Nodes {
         let Kind::Path { path } = &layer.kind else {
             return None;
         };
-        let frame = layer.bounds;
+        Some(Self::for_path(path, layer.bounds))
+    }
+
+    /// Размещает сохранённый путь или предварительный контур фигуры в локальной системе слоя.
+    #[must_use]
+    pub fn for_path(path: &Vector, frame: Bounds) -> Self {
         let outline = path.placed(Bounds::new(0., 0., frame.width, frame.height));
-        Some(Self::read(&outline))
+        Self::read(&outline)
     }
 
     #[must_use]
@@ -386,23 +391,32 @@ impl PathEdit {
             &page.layers,
             &doc.tokens.resolve()?,
             &crate::component::Components::collect(doc)?,
-            &doc.typographies,
+            doc,
             None,
         )?;
         let scene = Scene::from_layers(projected.as_deref().unwrap_or(&page.layers));
         let item = scene.get(id).ok_or("missing path")?;
-        let layer = &item.layer;
-        let Kind::Path { path } = &layer.kind else {
-            return Err(format!("{id} is not a path"));
-        };
-        let mut nodes = Nodes::for_layer(layer).ok_or("missing path")?;
+        let mut nodes =
+            Nodes::for_layer(&item.layer).ok_or_else(|| format!("{id} is not a path"))?;
         self.apply(&mut nodes)?;
-        let vector = Vector::fitted(&nodes.outline(), path.even_odd())?;
+        nodes.fields_for(&scene, id)
+    }
+}
+
+impl Nodes {
+    /// Подгоняет рамку после изменения одного или нескольких узлов в исходных локальных осях.
+    ///
+    /// # Errors
+    /// Возвращает ошибку для отсутствующего слоя, недопустимой геометрии или слоя без контура.
+    pub fn fields_for(&self, scene: &Scene, id: &str) -> Result<Properties, String> {
+        let item = scene.get(id).ok_or("missing path")?;
+        let layer = &item.layer;
+        let vector = Vector::fitted(&self.outline(), layer.node_path()?.even_odd())?;
         let old = layer.bounds;
         let next = vector.view_box();
         let (cx, cy) = next.center();
         let (cx, cy) = layer.transform.point(old, (old.x + cx, old.y + cy));
-        let free = !item.managed(&scene);
+        let free = !item.managed(scene);
         let x = cx - next.width / 2.;
         let y = cy - next.height / 2.;
         let changed = |a: f32, b: f32| (a - b).abs() > 0.0001;
@@ -544,6 +558,22 @@ mod tests {
         assert_eq!(path, read("M0 0 L30 0 L30 30 C8 28 -12 7 0 0"));
         edit(&mut path, &json!({"type":"join","nodes":[[0,0],[0,3]]})).expect("close");
         assert_eq!(path, original);
+    }
+
+    #[test]
+    fn disjoint_segment_cuts_retain_the_wrapping_curve_and_fail_as_a_whole() {
+        let mut path = read("M0 0 L40 0 L40 40 L0 40 C-10 40 -10 0 0 0 Z");
+        let before = path.clone();
+        assert!(path.remove_segments(vec![[0, 0], [0, 9]]).is_err());
+        assert_eq!(path, before);
+        assert!(
+            path.remove_segments(vec![[0, 0], [0, 1], [0, 2], [0, 3]])
+                .is_err()
+        );
+        assert_eq!(path, before);
+        path.remove_segments(vec![[0, 2], [0, 0], [0, 2]])
+            .expect("two cuts");
+        assert_eq!(path, read("M40 0 L40 40 M0 40 C-10 40 -10 0 0 0"));
     }
 
     #[test]

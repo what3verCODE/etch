@@ -57,13 +57,63 @@ pub fn effect_preview(
             .ok_or("invalid preview size")
     };
     let size = [dimension(frame.width)?, dimension(frame.height)?];
-    let svg = super::encode_svg(document, &scene, frame, size, None)?;
+    let svg = super::encode_svg(document, &scene, frame, size, None, super::Format::Png)?;
     let pixels = super::output::render_raster(&svg, true)?;
     Ok(EffectPreview {
         frame,
         size: [pixels.width() as usize, pixels.height() as usize],
         rgba: pixels.take_demultiplied(),
     })
+}
+
+/// Ограничиваем снимок подложки областью эффекта с запасом на ядро фильтра.
+/// Вложенный снимок хранит только пиксели, без рекурсивных ссылок на предыдущие фильтры.
+pub(super) fn backdrop(
+    painted: &str,
+    depth: usize,
+    item: &Item,
+    index: usize,
+    opacity: f32,
+) -> Result<String, String> {
+    let sigma = item.layer.effects.background_sigma();
+    if sigma <= 0. || painted.is_empty() || opacity <= 0. {
+        return Ok(String::new());
+    }
+    let area = item.extent();
+    let margin = (sigma * 3.).ceil();
+    let x = area.x - margin;
+    let y = area.y - margin;
+    let width = margin.mul_add(2., area.width);
+    let height = margin.mul_add(2., area.height);
+    let scale = (1024. / width.max(height)).min(2.);
+    let w = (width * scale).round().max(1.);
+    let h = (height * scale).round().max(1.);
+    let end = "</g>".repeat(depth);
+    let source = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="{x} {y} {width} {height}" preserveAspectRatio="none"><filter id="backdrop" filterUnits="userSpaceOnUse" x="{x}" y="{y}" width="{width}" height="{height}" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="{sigma}"/></filter><g filter="url(#backdrop)">{painted}{end}</g></svg>"#
+    );
+    let pixels = super::output::render_raster(&source, true)?;
+    let png = pixels.encode_png().map_err(|e| e.to_string())?;
+    let image = etch_core::media::Raster::from_bytes(&png)?;
+    let mut svg = format!(r#"<clipPath id="glass{index}">"#);
+    let transform = super::matrix(item);
+    if let Some(path) = item.layer.path() {
+        let rule = if path.even_odd() {
+            "evenodd"
+        } else {
+            "nonzero"
+        };
+        let contour = path.placed(item.layer.path_bounds(item.bounds)).to_svg();
+        write!(
+            svg,
+            r#"<path d="{contour}" clip-rule="{rule}"{transform}/>"#
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
+        super::primitive(&mut svg, item, 0., &transform).map_err(|e| e.to_string())?;
+    }
+    write!(svg, r#"</clipPath><image clip-path="url(#glass{index})" x="{x}" y="{y}" width="{width}" height="{height}" opacity="{opacity}" preserveAspectRatio="none" href="data:image/png;base64,{}"/>"#, image.encoded()).map_err(|e| e.to_string())?;
+    Ok(svg)
 }
 
 fn shadow(svg: &mut String, s: &Shadow, i: usize) -> fmt::Result {
@@ -188,6 +238,59 @@ mod tests {
         image::load_from_memory(&bytes)
             .expect("read PNG")
             .into_rgba8()
+    }
+
+    #[test]
+    fn background_blur_softens_only_the_edge_inside_the_translucent_card() {
+        for hidden in [false, true] {
+            let mut board = card();
+            board.bounds = Bounds::new(0., 0., 40., 40.);
+            let right = Layer::new(
+                "right",
+                "Right",
+                Kind::Rectangle,
+                Bounds::new(20., 0., 20., 40.),
+                "#0000FF",
+            );
+            let mut glass = Layer::new(
+                "glass",
+                "Glass",
+                Kind::Rectangle,
+                Bounds::new(8., 8., 24., 24.),
+                "#FFFFFF",
+            );
+            glass.fill_opacity = 0.1;
+            glass.effects.background_blur = Some(Blur { radius: 6., hidden });
+            board.kind = Kind::Board {
+                children: vec![Arc::new(right), Arc::new(glass)],
+            };
+            let doc = Document::new("doc", "Document", vec![]);
+            let preview = super::effect_preview(&doc, &board, 1600).expect("preview");
+            let png = raster(board);
+            assert_eq!(png.get_pixel(19, 3).0, [255, 0, 0, 255]);
+            assert_eq!(png.get_pixel(19, 20).0[2] > 70, !hidden);
+            assert_eq!(preview.rgba[(20 * 40 + 19) * 4 + 2] > 70, !hidden);
+        }
+    }
+
+    #[test]
+    fn blends_with_the_board_in_export_and_preview() {
+        use etch_core::effects::Blend;
+        for (blend, expected) in [
+            (Blend::Multiply, [0, 0, 0, 255]),
+            (Blend::Screen, [255, 255, 0, 255]),
+        ] {
+            let mut board = card();
+            let mut child = Layer::new("kid", "Child", Kind::Rectangle, board.bounds, "#00FF00");
+            child.effects.blend = blend;
+            board.kind = Kind::Board {
+                children: vec![Arc::new(child)],
+            };
+            let doc = Document::new("doc", "Document", vec![]);
+            let preview = super::effect_preview(&doc, &board, 1024).expect("preview");
+            assert_eq!(preview.rgba[..4], expected);
+            assert_eq!(raster(board).get_pixel(5, 5).0, expected);
+        }
     }
 
     #[test]

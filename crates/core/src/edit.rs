@@ -1,8 +1,12 @@
+mod archive;
+mod duplicate;
+mod flatten;
 mod locations;
 mod pages;
+mod scale;
 
 use self::locations::{Access, Locations};
-use crate::document::{Document, Kind, Layer, Page};
+use crate::document::{Document, Kind, Layer, Page, ValidationCache};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -16,6 +20,17 @@ pub enum Operation {
         page: String,
         link: Option<Arc<crate::library::Link>>,
     },
+    /// Меняет размер поддерева вместе с текстом и оформлением относительно нового положения слоя.
+    Scale {
+        id: String,
+        factor: f32,
+        x: Option<f32>,
+        y: Option<f32>,
+    },
+    /// Превращает фигуру или результат булевой операции в редактируемый контур.
+    Flatten {
+        id: String,
+    },
     EditPath {
         id: String,
         action: crate::vector::PathEdit,
@@ -23,6 +38,16 @@ pub enum Operation {
     SetGuides {
         page: String,
         guides: Vec<crate::document::Guide>,
+    },
+    ArchiveComponent {
+        id: String,
+    },
+    RestoreComponent {
+        id: String,
+    },
+    SetColor {
+        id: String,
+        color: Option<crate::document::NamedColor>,
     },
     SetTypography {
         id: String,
@@ -44,6 +69,10 @@ pub enum Operation {
         id: String,
         component: String,
     },
+    /// Применяет изменения копии к основному компоненту.
+    UpdateComponent {
+        id: String,
+    },
     ResetOverrides {
         id: String,
     },
@@ -55,6 +84,18 @@ pub enum Operation {
     },
     SetTheme {
         name: String,
+    },
+    /// Выбирает локальный справочник или подключённую библиотеку из архива.
+    SetTokenSource {
+        source: String,
+    },
+    /// Заменяет весь выбор тем. В каждой группе допускается не более одной.
+    SetActiveThemes {
+        themes: Vec<String>,
+    },
+    /// Вручную включает наборы в порядке библиотеки без изменения сохранённых тем.
+    SetActiveSets {
+        sets: Vec<String>,
     },
     AddImage {
         id: String,
@@ -99,6 +140,15 @@ pub enum Operation {
     ReorderPage {
         id: String,
         index: usize,
+    },
+    /// Дублирует выбранные ветви рядом с оригиналами. Ключи — ID исходных слоёв, значения — новые ID.
+    DuplicateLayers {
+        page: String,
+        copies: std::collections::BTreeMap<String, String>,
+        #[serde(default)]
+        dx: f32,
+        #[serde(default)]
+        dy: f32,
     },
     /// Copy the page with fresh layer, flow and guide IDs. Defaults to the slot after the source.
     DuplicatePage {
@@ -174,7 +224,15 @@ pub struct Properties {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fill: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill_color_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub gradient: Option<crate::gradient::Gradient>,
+    /// Изображение основной заливки. Явный null возвращает цвет или градиент.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::media::ImageChange::read"
+    )]
+    pub fill_image: Option<crate::media::ImageChange>,
     /// Up to 15 lower paints, front to back. Use an empty array to clear them.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = crate::gradient::Fill::MAX_ADDITIONAL))]
@@ -183,6 +241,8 @@ pub struct Properties {
     pub opacity: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fill_opacity: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill_hit: Option<crate::gradient::FillHit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stroke: Option<crate::document::Stroke>,
     /// Replace the lower strokes, front to back. Use an empty array to clear them.
@@ -245,6 +305,7 @@ pub struct Properties {
     /// Image placement. Crop x, y, width and height are fractions of the source.
     pub fit: Option<crate::media::Fit>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Replace the source of an image layer with an existing document asset, keeping its current fit and crop.
     pub asset: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
@@ -263,6 +324,35 @@ const fn swap_if_present<T>(target: &mut T, value: Option<&mut T>) {
 }
 
 impl Properties {
+    /// При отвязке фиксируем текущее значение образца, исходная заливка могла устареть.
+    fn prepare_color(&mut self, doc: &Document, raw: &Layer, source: &Layer) -> Result<(), String> {
+        if let Some(key) = self.fill_color_ref.as_ref().filter(|key| !key.is_empty()) {
+            let paint = doc
+                .colors
+                .get(key)
+                .ok_or_else(|| format!("unknown color {key}"))?;
+            self.fill = Some(paint.color.clone());
+            self.fill_opacity = Some(paint.opacity);
+            self.gradient = Some(crate::gradient::Gradient::None);
+            if source.primary_image().is_some() || raw.primary_image().is_some() {
+                self.fill_image = Some(crate::media::ImageChange(None));
+            }
+        } else if (self.fill.is_some()
+            || self.fill_color_ref.is_some()
+            || self.fill_opacity.is_some()
+            || self.gradient.is_some()
+            || self.fill_image.is_some())
+            && (!source.fill_color_ref.is_empty() || !raw.fill_color_ref.is_empty())
+        {
+            if let Some(paint) = doc.colors.get(&source.fill_color_ref) {
+                self.fill.get_or_insert_with(|| paint.color.clone());
+                self.fill_opacity.get_or_insert(paint.opacity);
+            }
+            self.fill_color_ref = Some(String::new());
+        }
+        Ok(())
+    }
+
     const fn exchange_layout(&mut self, layer: &mut Layer) {
         swap_if_present(&mut layer.layout, self.layout.as_mut());
         swap_if_present(&mut layer.grids, self.grids.as_mut());
@@ -273,10 +363,48 @@ impl Properties {
         swap_if_present(&mut layer.proportions.locked, self.proportion_lock.as_mut());
     }
 
-    const fn exchange_paint(&mut self, layer: &mut Layer) {
+    /// В одной операции адресуем первую фотографию уже после смены порядка заливок.
+    /// Для отмены сохраняем один снимок каждой изменённой краски, без двух записей в один слот.
+    fn prepare_picture(&mut self, layer: &Layer) -> Result<(), String> {
+        if self.asset.is_none() && self.fit.is_none() {
+            return Ok(());
+        }
+        if self.fill_image.is_none()
+            && (layer.primary_image().is_some() || self.additional_fills.is_none())
+        {
+            return Ok(());
+        }
+        let photo = if let Some(photo) = self
+            .fill_image
+            .as_mut()
+            .and_then(|change| change.0.as_deref_mut())
+        {
+            photo
+        } else {
+            self.additional_fills
+                .get_or_insert_with(|| layer.additional_fills.clone())
+                .iter_mut()
+                .find_map(|fill| fill.image.as_deref_mut())
+                .ok_or_else(|| format!("{} is not an image", layer.id))?
+        };
+        if let Some(asset) = self.asset.take() {
+            photo.asset = asset;
+        }
+        if let Some(fit) = self.fit.take() {
+            photo.fit = fit;
+        }
+        Ok(())
+    }
+
+    fn exchange_paint(&mut self, layer: &mut Layer) {
+        if let Some(change) = &mut self.fill_image {
+            layer.exchange_picture(&mut change.0);
+        }
+        swap_if_present(&mut layer.fill_color_ref, self.fill_color_ref.as_mut());
         swap_if_present(&mut layer.fill, self.fill.as_mut());
         swap_if_present(&mut layer.gradient, self.gradient.as_mut());
         swap_if_present(&mut layer.additional_fills, self.additional_fills.as_mut());
+        swap_if_present(&mut layer.fill_hit, self.fill_hit.as_mut());
         swap_if_present(&mut layer.fill_opacity, self.fill_opacity.as_mut());
         swap_if_present(&mut layer.opacity, self.opacity.as_mut());
         swap_if_present(&mut layer.stroke, self.stroke.as_mut());
@@ -331,11 +459,12 @@ impl Properties {
             let Kind::Path { path } = &mut layer.kind else {
                 return Err(format!("{} is not a path", layer.id));
             };
-            let next = crate::vector::Vector::new(data, path.view_box(), path.even_odd())?;
+            let next =
+                crate::vector::Vector::from_geometry(data, path.view_box(), path.even_odd())?;
             previous.path = Some(path.data().to_owned());
             *path = Arc::new(next);
         }
-        if let Kind::Image { asset, fit } = &mut layer.kind {
+        if let Some((asset, fit)) = layer.first_picture_mut() {
             swap_if_present(asset, previous.asset.as_mut());
             swap_if_present(fit, previous.fit.as_mut());
         } else if self.fit.is_some() || self.asset.is_some() {
@@ -396,33 +525,41 @@ struct Location {
     path: Vec<usize>,
 }
 
-fn find(layers: &[Arc<Layer>], id: &str, location: &mut Location) -> bool {
+/// Сохраняет путь при первом совпадении. Для дочерних операций повторный обход страниц не нужен.
+fn find<'a>(layers: &'a [Arc<Layer>], id: &str, location: &mut Location) -> Option<&'a Arc<Layer>> {
     for (i, layer) in layers.iter().enumerate() {
         location.path.push(i);
         if layer.id == id {
-            return true;
+            return Some(layer);
         }
-        if find(layer.children(), id, location) {
-            return true;
+        if let Some(child) = find(layer.children(), id, location) {
+            return Some(child);
         }
         location.path.pop();
     }
-    false
+    None
 }
 
 impl Document {
-    fn locate(&self, id: &str) -> Result<Location, String> {
+    /// Возвращает исходный слой и его адрес в одной версии дерева.
+    fn located(&self, id: &str) -> Option<(Location, &Arc<Layer>)> {
         let mut location = Location {
             page: 0,
             path: Vec::new(),
         };
         for (page, page_data) in self.pages.iter().enumerate() {
-            if find(&page_data.layers, id, &mut location) {
+            if let Some(layer) = find(&page_data.layers, id, &mut location) {
                 location.page = page;
-                return Ok(location);
+                return Some((location, layer));
             }
         }
-        Err(format!("missing layer {id}"))
+        None
+    }
+
+    fn locate(&self, id: &str) -> Result<Location, String> {
+        self.located(id)
+            .map(|(location, _)| location)
+            .ok_or_else(|| format!("missing layer {id}"))
     }
 
     #[must_use]
@@ -439,18 +576,7 @@ impl Document {
     }
 
     pub(crate) fn shared_layer(&self, id: &str) -> Option<&Arc<Layer>> {
-        let Ok(location) = self.locate(id) else {
-            return None;
-        };
-        let mut layers = &self.pages[location.page].layers[..];
-        for i in location.path {
-            let layer = &layers[i];
-            if layer.id == id {
-                return Some(layer);
-            }
-            layers = layer.children();
-        }
-        None
+        self.located(id).map(|(_, layer)| layer)
     }
 
     fn editable(
@@ -493,6 +619,18 @@ impl Document {
     /// # Errors
     /// The first invalid operation rejects the whole change, leaving the input untouched.
     pub fn apply(&self, operations: &[Operation]) -> Result<Applied, String> {
+        self.apply_with_cache(operations, &mut ValidationCache::default())
+    }
+
+    /// Применяет правку и запоминает проверенные ветви для следующих правок сеанса.
+    ///
+    /// # Errors
+    /// Возвращает первую ошибку пакета, исходный документ остаётся неизменным.
+    pub fn apply_with_cache(
+        &self,
+        operations: &[Operation],
+        cache: &mut ValidationCache,
+    ) -> Result<Applied, String> {
         if !(1..=4096).contains(&operations.len()) {
             return Err("expected 1 to 4096 operations".into());
         }
@@ -511,16 +649,21 @@ impl Document {
         }) {
             return Err("library links require a library action".into());
         }
-        let changes = self.apply_batch(operations, false)?;
+        let changes = self.apply_batch(operations, false, cache)?;
         crate::library::protect(self, &changes.document)?;
         Ok(changes)
     }
 
     pub(crate) fn apply_library(&self, operations: &[Operation]) -> Result<Applied, String> {
-        self.apply_batch(operations, true)
+        self.apply_batch(operations, true, &mut ValidationCache::default())
     }
 
-    fn apply_batch(&self, operations: &[Operation], library: bool) -> Result<Applied, String> {
+    fn apply_batch(
+        &self,
+        operations: &[Operation],
+        library: bool,
+        cache: &mut ValidationCache,
+    ) -> Result<Applied, String> {
         let mut document = self.clone();
         let mut inverse = Vec::new();
         // Plain property edits and moves keep paths stable. Resizing can generate
@@ -548,16 +691,28 @@ impl Document {
                     .perform(operation, library, &mut locations)
                     .map(|step| inverse.push(step))
             } else {
-                document.apply_operation(operation, &mut inverse, library)
+                document.apply_operation(operation, &mut inverse, library, cache)
             }
             .map_err(|why| format!("operation {}: {why}", i + 1))?;
         }
-        document.finish(inverse)
+        document.finish(inverse, cache)
     }
 
     /// # Errors
     /// Rejects the entire inverse when a touched value has changed in the meantime.
     pub fn revert(&self, steps: &[Step]) -> Result<Applied, String> {
+        self.revert_with_cache(steps, &mut ValidationCache::default())
+    }
+
+    /// Проверяет отмену с учётом уже проверенных ветвей.
+    ///
+    /// # Errors
+    /// Отклоняет весь пакет при конфликте или нарушении ограничений документа.
+    pub fn revert_with_cache(
+        &self,
+        steps: &[Step],
+        cache: &mut ValidationCache,
+    ) -> Result<Applied, String> {
         let mut document = self.clone();
         let mut inverse = Vec::with_capacity(steps.len());
         let mut locations =
@@ -571,10 +726,19 @@ impl Document {
             }
             inverse.push(step);
         }
-        document.finish(inverse)
+        document.finish(inverse, cache)
     }
 
+    #[cfg(test)]
     pub(crate) fn replay(&self, inverse: &[Step]) -> Result<Self, String> {
+        self.replay_with_cache(inverse, &mut ValidationCache::default())
+    }
+
+    pub(crate) fn replay_with_cache(
+        &self,
+        inverse: &[Step],
+        cache: &mut ValidationCache,
+    ) -> Result<Self, String> {
         let mut next = self.clone();
         let mut locations =
             Locations::for_batch(self, inverse.iter().map(|step| &step.expected)).normalized();
@@ -584,12 +748,16 @@ impl Document {
                 return Err("inconsistent history".into());
             }
         }
-        next.validate()?;
+        next.validate_change(cache)?;
         Ok(next)
     }
 
-    fn finish(self, mut inverse: Vec<Step>) -> Result<Applied, String> {
-        self.validate()?;
+    fn finish(
+        self,
+        mut inverse: Vec<Step>,
+        cache: &mut ValidationCache,
+    ) -> Result<Applied, String> {
+        self.validate_change(cache)?;
         inverse.reverse();
         Ok(Applied {
             document: self,
@@ -602,7 +770,11 @@ impl Document {
         operation: &Operation,
         inverse: &mut Vec<Step>,
         library: bool,
+        cache: &mut ValidationCache,
     ) -> Result<(), String> {
+        if let Operation::Flatten { id } = operation {
+            return self.flatten(id, inverse);
+        }
         if let Operation::DuplicatePage {
             id,
             new_id,
@@ -613,37 +785,118 @@ impl Document {
             inverse.push(self.duplicate_page(id, new_id, name.as_deref(), *index)?);
             return Ok(());
         }
+        let mut components = cache.unchanged_components(self);
+        let mut instance = None;
         let expanded = match operation {
+            Operation::SetActiveSets { .. }
+            | Operation::SetActiveThemes { .. }
+            | Operation::SetTheme { .. }
+            | Operation::SetTokenSource { .. }
+            | Operation::SetTokens { .. } => self
+                .tokens
+                .activation(operation, &cache.saved_tokens(self))?,
+            Operation::Scale { id, factor, x, y } => {
+                Some(scale::expand(self, id, *factor, *x, *y, &mut components)?)
+            }
+            Operation::DuplicateLayers {
+                page,
+                copies,
+                dx,
+                dy,
+            } => Some(duplicate::expand(self, page, copies, *dx, *dy)?),
             Operation::Set { id, fields } if fields.width.is_some() || fields.height.is_some() => {
                 Some(crate::constraints::expand(self, id, fields)?)
             }
-            _ => crate::component::expand(self, operation)?,
+            Operation::UpdateComponent { id } => {
+                let edits = self.update_component(id, inverse, cache)?;
+                components = None;
+                Some(edits)
+            }
+            _ => crate::component::expand(self, operation, &mut components, |id| {
+                let (location, layer) = self.located(id)?;
+                instance = Some((location, layer));
+                Some(layer)
+            })?,
         };
-        // Detaching materializes inherited positions even in a managed layout.
-        let detach = matches!(operation, Operation::DetachInstance { .. });
+        // Перенос и отвязка уже содержат готовые значения групп, включая положение в раскладке.
+        let materialized = matches!(
+            operation,
+            Operation::DetachInstance { .. } | Operation::UpdateComponent { .. }
+        );
         let edits = expanded
             .as_deref()
             .unwrap_or_else(|| std::slice::from_ref(operation));
         let mut locations = Locations::for_batch(self, edits.iter());
+        if let Some((location, root)) = instance {
+            locations.remember_instance(location, root, edits);
+        }
+        locations.components = components;
         // Linked sources and their nested copies can briefly refer to a removed
         // child while the rest of the same library snapshot is being installed.
         if library {
             locations = locations.normalized();
         }
         for edit in edits {
-            if let Operation::Delete { id } = edit
+            if let Operation::Delete { id } | Operation::ArchiveComponent { id } = edit
                 && let Some(cleanup) = self.drop_board_guides(id)
             {
                 inverse.push(self.perform(&cleanup, false, &mut locations)?);
             }
-            let copies = crate::component::structure::propagate(self, edit)?;
-            inverse.push(self.perform(edit, detach, &mut locations)?);
+            let copies = crate::component::structure::propagate(self, edit, |id| {
+                locations.in_main(self, id)
+            })?;
+            inverse.push(self.perform(edit, materialized, &mut locations)?);
             let mut recipients = Locations::for_batch(self, copies.iter()).normalized();
             for copy in &copies {
                 inverse.push(self.perform(copy, false, &mut recipients)?);
             }
         }
         Ok(())
+    }
+
+    /// Меняем вложенные компоненты до записи их свойств. Вся команда имеет одну запись отмены.
+    fn update_component(
+        &mut self,
+        id: &str,
+        inverse: &mut Vec<Step>,
+        cache: &mut ValidationCache,
+    ) -> Result<Vec<Operation>, String> {
+        const MAX_DEPTH: usize = 24;
+        const MAX_CHANGES: usize = 4096;
+        let initial = inverse.len();
+        for _ in 0..=MAX_DEPTH {
+            let location = self.locate(id)?;
+            let mut layers = self.pages[location.page].layers.as_slice();
+            let mut root = None;
+            for index in location.path {
+                let layer = &layers[index];
+                if layer.id == id {
+                    root = Some(layer);
+                    break;
+                }
+                if layer.component.source().is_some() {
+                    return Err("select the outer component copy".into());
+                }
+                layers = layer.children();
+            }
+            let mut edits = Vec::new();
+            let mut swaps = Vec::new();
+            let components = crate::component::Components::collect(self)?;
+            components.plan_update(root.ok_or("missing instance")?, &mut edits, &mut swaps)?;
+            if inverse.len() - initial + edits.len() + swaps.len() > MAX_CHANGES {
+                return Err("too many component layers".into());
+            }
+            if swaps.is_empty() {
+                if edits.is_empty() {
+                    return Err("no instance changes".into());
+                }
+                return Ok(edits);
+            }
+            for swap in swaps {
+                self.apply_operation(&swap, inverse, false, cache)?;
+            }
+        }
+        Err("component tree too deep".into())
     }
 
     fn move_layer(
@@ -660,7 +913,13 @@ impl Document {
             y: (dy != 0.).then_some(origin.y + dy),
             ..Properties::default()
         };
-        Step::set(self.editable_at(id, true, location)?, fields, None)
+        Step::set(
+            self.editable_at(id, true, location)?,
+            fields,
+            None,
+            None,
+            &[],
+        )
     }
 
     fn drop_board_guides(&self, id: &str) -> Option<Operation> {
@@ -785,31 +1044,63 @@ impl Document {
         let position = !restoring
             && (fields.x.is_some() || fields.y.is_some())
             && !fields.item.is_some_and(|item| item.absolute);
-        let location = locations.find(self, id, Access::Set(&fields))?;
-        let styles = Arc::clone(&self.typographies);
-        let inherited = if restoring {
-            None
+        let (location, raw) = locations.target(self, id, Access::Set(&fields))?;
+        let (inherited, placement, layout_changes) = if restoring {
+            (None, None, Vec::new())
         } else {
-            fields.range_text(self, id)?
+            let (item, layout) = locations.prepare_groups(self, raw, &mut fields)?;
+            (fields.range_text(self, id)?, item, layout)
         };
-        if !restoring {
-            locations.prepare_paints(self, &location, id, &mut fields)?;
-        }
         let layer = self.editable_at(id, position, location)?;
-        if !restoring {
-            fields.resize_text(layer);
-            fields.detach_typography(layer, &styles);
-        }
         // An explicit override map or link replaces automatic marking. A raw
         // false alone must not permit editing a still-locked instance.
         let verify_unlock = !restoring
             && fields.locked == Some(false)
             && (!fields.overrides.is_empty() || fields.component.is_some());
-        let step = Step::set(layer, fields, inherited)?;
+        let step = Step::set(layer, fields, inherited, placement, &layout_changes)?;
         if verify_unlock && layer.component.source().is_some() {
             locations.find(self, id, Access::Edit)?;
         }
         Ok(step)
+    }
+
+    fn set_color(
+        &mut self,
+        id: &str,
+        color: Option<&crate::document::NamedColor>,
+    ) -> Result<Step, String> {
+        let colors = Arc::make_mut(&mut self.colors);
+        let old = if let Some(value) = color {
+            colors.insert(id.to_owned(), value.clone())
+        } else {
+            Some(
+                colors
+                    .remove(id)
+                    .ok_or_else(|| format!("unknown color {id}"))?,
+            )
+        };
+        let op = |color| Operation::SetColor {
+            id: id.to_owned(),
+            color,
+        };
+        Ok(Step::property(op(old), &op(color.cloned())))
+    }
+
+    fn set_flows(
+        &mut self,
+        page: &str,
+        flows: &[crate::prototype::Flow],
+        operation: &Operation,
+    ) -> Result<Step, String> {
+        let i = self.page_index(page)?;
+        let old = std::mem::replace(&mut self.pages[i].flows, flows.to_vec());
+        Ok(Step::property(
+            Operation::SetFlows {
+                page: page.into(),
+                flows: old,
+            },
+            operation,
+        ))
     }
 
     fn perform(
@@ -822,27 +1113,28 @@ impl Document {
             Operation::EditPath { id, action } => {
                 let location = locations.find(self, id, Access::Edit)?;
                 let fields = action.fields(self, id)?;
-                Step::set(self.editable_at(id, false, location)?, fields, None)
+                let layer = self.editable_at(id, false, location)?;
+                Step::set(layer, fields, None, Some(layer.item), &[])
             }
             Operation::SetLibrary { page, link } => self.set_library(page, link.as_ref()),
             Operation::SetGuides { page, guides } => self.set_guides(page, guides),
+            Operation::SetColor { id, color } => self.set_color(id, color.as_ref()),
             Operation::SetTypography { id, style } => self.set_style(id, style.as_ref(), restoring),
             Operation::DuplicatePage { .. }
+            | Operation::Flatten { .. }
+            | Operation::Scale { .. }
+            | Operation::SetTokenSource { .. }
+            | Operation::SetActiveSets { .. }
+            | Operation::SetActiveThemes { .. }
+            | Operation::DuplicateLayers { .. }
             | Operation::Instantiate { .. }
             | Operation::SwapComponent { .. }
+            | Operation::UpdateComponent { .. }
             | Operation::DetachInstance { .. }
             | Operation::ResetOverrides { .. } => Err("expected expanded edit".into()),
-            Operation::SetFlows { page, flows } => {
-                let i = self.page_index(page)?;
-                let old = std::mem::replace(&mut self.pages[i].flows, flows.clone());
-                Ok(Step::property(
-                    Operation::SetFlows {
-                        page: page.clone(),
-                        flows: old,
-                    },
-                    operation,
-                ))
-            }
+            Operation::SetFlows { page, flows } => self.set_flows(page, flows, operation),
+            Operation::ArchiveComponent { id } => self.archive_component(id, locations),
+            Operation::RestoreComponent { id } => self.restore_component(id, locations),
             Operation::SetTokens { library } => {
                 let old = std::mem::replace(&mut self.tokens, Arc::clone(library));
                 Ok(Step::property(
@@ -1173,16 +1465,22 @@ impl Step {
         layer: &mut Layer,
         mut fields: Properties,
         inherited: Option<String>,
+        placement: Option<crate::layout::ItemLayout>,
+        layout_changes: &[crate::component::Attribute],
     ) -> Result<Self, String> {
-        if fields.item.is_none() && (fields.width.is_some() || fields.height.is_some()) {
-            let mut item = layer.item;
+        // В истории уже записаны вычисленный режим и точные отметки переопределений.
+        if let Some(placement) = placement
+            && fields.item.is_none()
+            && (fields.width.is_some() || fields.height.is_some())
+        {
+            let mut item = placement;
             if fields.width.is_some() {
                 item.width = crate::layout::Sizing::Fixed;
             }
             if fields.height.is_some() {
                 item.height = crate::layout::Sizing::Fixed;
             }
-            if item != layer.item {
+            if item != placement {
                 fields.item = Some(item);
             }
         }
@@ -1197,18 +1495,24 @@ impl Step {
         if let Some([first, ..]) = fields.radii {
             fields.radius.get_or_insert(first);
         }
+        fields.prepare_picture(layer)?;
         fields.detach_edited_tokens(layer);
-        fields.mark_overrides(layer);
+        fields.mark_overrides(layer, placement, layout_changes);
         if let Some(text) = inherited {
             // Storing the matching fallback must not override inherited text.
             // Keep the flag explicit also for replay when ranges were already local.
             fields
                 .overrides
-                .entry(crate::component::Attribute::Ranges)
+                .entry(if fields.ranges.is_some() {
+                    crate::component::Attribute::Ranges
+                } else {
+                    crate::component::Attribute::Typography
+                })
                 .or_insert(true);
             fields.text = Some(text);
         }
         fields.remap_ranges(layer);
+        fields.remap_paragraphs(layer);
         let previous = fields.exchange(layer)?;
         let set = |fields| Operation::set(layer.id.clone(), fields);
         Ok(Self {

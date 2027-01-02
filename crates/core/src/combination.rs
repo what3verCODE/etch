@@ -202,7 +202,8 @@ fn operand(layer: &Layer) -> Result<BezPath, String> {
             Kind::Rectangle | Kind::Board { .. } | Kind::Image { .. } => {
                 layer.corner_path(bounds, 0.)
             }
-            Kind::Ellipse => kurbo::Ellipse::from_rect(rect).to_path(0.01),
+            // Полный оборот дуги в kurbo не добавляет ClosePath, обязательный для булевых операций.
+            Kind::Ellipse => close(kurbo::Ellipse::from_rect(rect).to_path(0.01)),
             Kind::Text { .. } => {
                 let glyphs = crate::text::outline(layer)?;
                 if glyphs.is_empty() || rect.contains_rect(glyphs.bounding_box()) {
@@ -349,6 +350,45 @@ mod tests {
         );
         let undone = change.document.revert(&change.inverse).expect("undo");
         assert_eq!(before, read(&undone.document));
+    }
+
+    /// Замкнутая геометрия эллипса должна работать в булевых операциях и оставаться доступной после отмены.
+    #[test]
+    fn combining_an_ellipse_with_a_rectangle_preserves_the_curved_boundary() {
+        let doc = Document::new("example", "Example", vec![Page::new("one", "Shapes")]);
+        for (mode, inside) in [
+            ("union", [true, true, true, false]),
+            ("difference", [true, false, false, false]),
+            ("intersection", [false, true, false, false]),
+            ("exclude", [true, false, true, false]),
+        ] {
+            let op:Operation=serde_json::from_value(serde_json::json!({
+                "op":"insert","parent":"one","layer":{
+                    "id":"result","name":"Result","combination":mode,"fill":"#353535",
+                    "bounds":{"x":200,"y":500,"width":200,"height":120},
+                    "kind":{"type":"group","children":[
+                        {"id":"left","name":"Rectangle","kind":{"type":"rectangle"},"fill":"#353535",
+                         "bounds":{"x":0,"y":0,"width":100,"height":100}},
+                        {"id":"right","name":"Ellipse","kind":{"type":"ellipse"},"fill":"#FEFEFE",
+                         "bounds":{"x":50,"y":0,"width":120,"height":100}}
+                    ]}
+                }
+            })).expect("shapes");
+            let change = doc.apply(&[op]).expect("combine");
+            let view =
+                Scene::for_document(&change.document, &change.document.pages[0]).expect("scene");
+            let hits = [(220., 550.), (275., 550.), (355., 550.), (355., 505.)].map(|point| {
+                view.hit(point)
+                    .is_some_and(|item| item.layer.id == "result")
+            });
+            assert_eq!(hits, inside, "{mode}");
+            let undo = change.document.revert(&change.inverse).expect("undo");
+            assert_eq!(undo.document.pages, doc.pages);
+            assert_eq!(
+                undo.document.revert(&undo.inverse).expect("redo").document,
+                change.document
+            );
+        }
     }
 
     #[test]

@@ -10,10 +10,13 @@ workspace = true
 
 [dependencies]
 etch-core.workspace = true
+blake2.workspace = true
+filtra_types.workspace = true
 image = { workspace = true, features = ["jpeg", "webp"] }
 kurbo.workspace = true
 num-traits.workspace = true
 resvg = { workspace = true, features = ["text", "system-fonts", "raster-images"] }
+ruzstd.workspace = true
 schemars.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
@@ -22,5 +25,6 @@ svgtypes.workspace = true
 pdf-writer.workspace = true
 svg2pdf = { workspace = true, features = ["text", "image", "filters"] }
 tempfile.workspace = true
+uuid.workspace = true
 webp-lossy.workspace = true
 zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }

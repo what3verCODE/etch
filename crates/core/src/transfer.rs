@@ -35,11 +35,25 @@ impl Links<'_> {
     }
 
     fn click(&mut self, action: &mut Click) -> bool {
+        let mut changed = false;
+        if let Click::OpenOverlay {
+            relative_to: anchor @ Some(_),
+            ..
+        } = action
+        {
+            if let Some(copy) = anchor.as_ref().and_then(|id| self.screens.get(id)) {
+                *anchor = Some(copy.clone());
+                changed = true;
+            } else if !self.same {
+                *anchor = None;
+                self.detached = true;
+                changed = true;
+            }
+        }
         let Some(id) = action.target() else {
-            return false;
+            return changed;
         };
         let mut destination = None;
-        let mut changed = false;
         let replacement = if let Some(copy) = self.screens.get(id) {
             changed = true;
             Some(copy.clone())
@@ -56,7 +70,7 @@ impl Links<'_> {
         match action {
             Click::Navigate { target, page, .. } | Click::OpenOverlay { target, page, .. } => {
                 if let Some(copy) = replacement {
-                    *target = copy;
+                    *target = Some(copy);
                 }
                 changed |= *page != destination;
                 *page = destination;
@@ -80,14 +94,22 @@ impl Links<'_> {
     }
 
     fn styles(&mut self, layer: &mut Layer) {
+        if !layer.fill_color_ref.is_empty()
+            && (!self.same || !self.document.colors.contains_key(&layer.fill_color_ref))
+        {
+            layer.fill_color_ref.clear();
+            self.detached = true;
+        }
         if !self.same {
             self.detached |= !layer.component.is_none() || !layer.bindings.is_empty();
             layer.component = Component::None;
             layer.bindings.clear();
         } else if !layer.bindings.is_empty() {
             let mut bindings = std::mem::take(&mut layer.bindings);
+            // Проверяем совместимость на копии, чтобы тема не заменила сохранённые значения слоя.
+            let mut styled = layer.clone();
             bindings.retain(|slot, binding| {
-                let found = self.tokens.bind(layer, *slot, binding).is_ok();
+                let found = self.tokens.bind(&mut styled, *slot, binding).is_ok();
                 self.detached |= !found;
                 found
             });
@@ -229,10 +251,10 @@ impl Links<'_> {
             .or_else(|| self.screens.get(&next.id))
             .cloned()
             .unwrap_or_else(new_id);
-        if let Kind::Image { asset, .. } = &mut next.kind
-            && let Some(id) = self.images.get(asset)
-        {
-            asset.clone_from(id);
+        for asset in next.image_assets_mut() {
+            if let Some(id) = self.images.get(asset) {
+                asset.clone_from(id);
+            }
         }
         self.styles(next);
         self.prototype(next);

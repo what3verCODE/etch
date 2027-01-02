@@ -3,12 +3,17 @@ mod component;
 mod constraints;
 mod effects;
 mod exports;
+mod external;
 mod gradient;
 mod grid;
 mod layout;
+mod legacy;
 mod prototype;
+mod recovery;
+mod scopes;
 mod shape;
 mod strokes;
+mod svg;
 mod tokens;
 mod typography;
 
@@ -22,6 +27,9 @@ use std::{
     io::{Read, Seek},
     sync::Arc,
 };
+
+/// Число дополнительных файлов в одном документе с учётом основного файла.
+pub const MAX_LIBRARIES: usize = 127;
 
 const ROOT: &str = "00000000-0000-0000-0000-000000000000";
 
@@ -53,6 +61,12 @@ pub struct Report {
     pub saved_paints: usize,
     pub saved_families: usize,
     pub libraries: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub library_links: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub external_libraries: Arc<BTreeMap<String, etch_core::library::ExternalLibrary>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub remapped_ids: BTreeMap<String, BTreeMap<String, String>>,
     pub components: usize,
     pub instances: usize,
     pub linked_layers: usize,
@@ -70,7 +84,7 @@ pub struct Preview {
     pub report: Report,
 }
 
-/// Reads a Penpot v3 export without extracting files or writing the document.
+/// Читает бинарный экспорт Penpot v1 или ZIP v3 без извлечения файлов на диск.
 ///
 /// # Errors
 /// Returns an error for an invalid manifest, broken layer tree, or unsafe archive size.
@@ -122,39 +136,80 @@ impl<R: Read + Seek> Package<R> {
         &self.manifest.files
     }
 
+    /// Возвращает единственный основной документ, если выбор однозначен.
+    #[must_use]
+    pub fn default_file(&self) -> Option<&FileInfo> {
+        self.manifest.default_file()
+    }
+
     /// # Errors
     /// Returns an error if the requested file or its contents cannot be imported.
     pub fn preview(self, selected: Option<&str>) -> Result<Preview, String> {
-        preview(self.archive, &self.manifest, selected)
+        self.preview_with_libraries(selected, Vec::new())
+    }
+
+    /// Отложенные библиотеки из манифеста. Привязка проверяется для выбранного файла.
+    #[must_use]
+    pub fn external_libraries(&self) -> &[ExternalInfo] {
+        &self.manifest.external_libraries
+    }
+
+    /// Дополнительный файл можно указать и для старой связи без записи externalLibraries.
+    #[must_use]
+    pub fn needs_libraries(&self) -> bool {
+        !self.manifest.external_libraries.is_empty()
+            || self
+                .manifest
+                .relations
+                .iter()
+                .any(|(_, id)| !self.manifest.files.iter().any(|file| file.id == *id))
+    }
+
+    /// Читает поставщиков из явно выбранных архивов до создания документа.
+    ///
+    /// # Errors
+    /// Возвращает ошибку для несовместимого или неоднозначного источника.
+    pub fn preview_with_libraries(
+        mut self,
+        selected: Option<&str>,
+        libraries: Vec<R>,
+    ) -> Result<Preview, String> {
+        let file = match selected {
+            Some(id) => self
+                .manifest
+                .files
+                .iter()
+                .find(|file| file.id == id)
+                .ok_or("file ID absent from export")?,
+            None => self
+                .manifest
+                .default_file()
+                .ok_or("select a file ID from the export")?,
+        };
+        let id = file.id.clone();
+        if !libraries.is_empty() {
+            external::attach(&mut self, &id, libraries)?;
+        }
+        let selected = self
+            .manifest
+            .files
+            .iter()
+            .find(|f| f.id == id)
+            .ok_or("missing selected document")?;
+        preview(&mut self.archive, &self.manifest, selected)
     }
 }
 
 fn preview(
-    mut archive: Archive<impl Read + Seek>,
+    archive: &mut Archive<impl Read + Seek>,
     manifest: &Manifest,
-    selected: Option<&str>,
+    file: &FileInfo,
 ) -> Result<Preview, String> {
     let names = manifest
         .files
         .iter()
         .map(|f| f.id.clone())
         .collect::<Vec<_>>();
-    let file = match selected {
-        Some(id) => manifest
-            .files
-            .iter()
-            .find(|f| f.id == id)
-            .ok_or("file ID absent from export")?,
-        None => manifest
-            .files
-            .iter()
-            .find(|f| !f.library)
-            .ok_or("select a file ID from the export")?,
-    };
-    let data: FileInfo = archive.json(&format!("files/{}.json", file.id))?;
-    if data.id != file.id || data.name != file.name {
-        return Err("file metadata disagrees with manifest".into());
-    }
     let mut report = Report {
         source: file.id.clone(),
         name: file.name.clone(),
@@ -175,6 +230,9 @@ fn preview(
         saved_paints: 0,
         saved_families: 0,
         libraries: Vec::new(),
+        library_links: manifest.library_links.clone(),
+        external_libraries: Arc::default(),
+        remapped_ids: BTreeMap::new(),
         components: 0,
         instances: 0,
         linked_layers: 0,
@@ -188,26 +246,55 @@ fn preview(
     };
     let mut document = Document::new(&new_id(), &file.name, Vec::new());
     let files = dependencies(file, manifest, &mut report)?;
+    let mut paths = archive.paths(&files)?;
+    let mut colors = ColorIds::new();
     let mut sources = Vec::new();
     for source in files {
-        let contents = read_sources(&mut archive, &mut report, &mut document, source)?;
+        let entries = paths
+            .remove(source.id.as_str())
+            .ok_or("missing file index")?;
+        let contents = read_sources(
+            archive,
+            &mut report,
+            &mut document,
+            source,
+            entries,
+            colors.entry(source.id.clone()).or_default(),
+        )?;
         sources.push((source, contents));
     }
-    let links = tokens::Links::prepare(&mut sources, &mut document, &mut report);
+    let links = tokens::Links::prepare(
+        &mut sources,
+        &manifest.relations,
+        &mut document,
+        &mut report,
+    )?;
     let values = document.tokens.resolve()?;
     report.themes = document.tokens.themes.len();
     report.tokens = values.0.len();
+    let mut aliases = recovery::Aliases::prepare(&sources, &mut report);
+    let mut scopes = Vec::new();
     for (file, contents) in sources {
+        let start = document.pages.len();
+        let mut scope = scopes::Scope {
+            file,
+            colors: &colors,
+            pages: start..start + contents.pages.len(),
+            owners: HashMap::new(),
+        };
         let pages = build_pages(
-            &mut archive,
+            archive,
             &mut report,
             &document,
             contents,
-            file,
+            &mut scope,
             &values,
+            &mut aliases,
         )?;
         document.pages.extend(pages);
+        scopes.push(scope);
     }
+    scopes::separate(&mut document, &scopes, &mut report);
     links.attach(&mut document, &values, &mut report);
     component::link(&mut document, &mut report);
     report.pages = document.pages.len();
@@ -215,6 +302,7 @@ fn preview(
     report.guides = document.pages.iter().map(|p| p.guides.len()).sum();
     report.images = document.images.len();
     report.typographies = document.typographies.len();
+    document.external_libraries = Arc::clone(&report.external_libraries);
     document.validate()?;
     Ok(Preview { document, report })
 }
@@ -228,7 +316,7 @@ fn dependencies<'a>(
     let mut seen = std::collections::HashSet::from([file.id.as_str()]);
     let mut index = 0;
     while index < files.len() {
-        if index >= 128 {
+        if index > MAX_LIBRARIES {
             return Err("too many linked libraries".into());
         }
         for (consumer, library) in &manifest.relations {
@@ -238,21 +326,24 @@ fn dependencies<'a>(
             if let Some(dependency) = manifest.files.iter().find(|f| &f.id == library) {
                 files.push(dependency);
                 report.libraries.push(library.clone());
-            } else {
-                report.warn(None, None, &format!("Не хватает библиотеки {library}"));
             }
         }
         index += 1;
     }
+    external::collect(&files, manifest, report)?;
     Ok(files)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct FileInfo {
     pub id: String,
     pub name: String,
-    #[serde(skip)]
+    #[serde(skip_deserializing)]
     pub library: bool,
+    #[serde(rename = "tokensSource", skip_serializing)]
+    tokens_source: Option<String>,
+    #[serde(default, rename = "isShared", skip_serializing)]
+    is_shared: bool,
 }
 
 #[derive(Deserialize)]
@@ -263,6 +354,28 @@ struct Manifest {
     files: Vec<FileInfo>,
     #[serde(default)]
     relations: Vec<(String, String)>,
+    #[serde(default, rename = "externalLibraries")]
+    external_libraries: Vec<ExternalInfo>,
+    #[serde(skip)]
+    library_links: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+pub struct ExternalInfo {
+    pub id: String,
+    pub name: Option<String>,
+    pub slug: Option<String>,
+    #[serde(rename = "usedBy")]
+    used_by: Option<Vec<String>>,
+}
+
+impl Manifest {
+    /// Библиотеки загружаются вместе с потребителем и не требуют отдельного выбора.
+    fn default_file(&self) -> Option<&FileInfo> {
+        let mut roots = self.files.iter().filter(|file| !file.library);
+        let file = roots.next()?;
+        roots.next().is_none().then_some(file)
+    }
 }
 
 impl Report {
@@ -310,6 +423,16 @@ struct SourcePage {
     shapes: HashMap<String, String>,
 }
 
+/// Расширение файла объекта в каталоге Penpot.
+fn image_extension(mime: &str) -> Option<&'static str> {
+    match mime {
+        "image/png" => Some("png"),
+        "image/jpeg" => Some("jpg"),
+        "image/webp" => Some("webp"),
+        _ => None,
+    }
+}
+
 fn read_image(
     archive: &mut Archive<impl Read + Seek>,
     path: &str,
@@ -323,18 +446,17 @@ fn read_image(
         .as_str()
         .filter(|id| valid_id(id))
         .ok_or("missing storage object")?;
-    let info: Value = archive.json(&format!("objects/{object}.json"))?;
+    let info: Value = archive.related_json(path, &format!("objects/{object}.json"))?;
     if info["id"] != object {
         return Err("object identifier mismatch".into());
     }
     let mime = meta["mtype"].as_str().ok_or("missing image MIME type")?;
-    let ext = match mime {
-        "image/png" => "png",
-        "image/jpeg" => "jpg",
-        "image/webp" => "webp",
-        _ => return Err(format!("unsupported media type {mime}")),
-    };
-    let bytes = archive.bytes(&format!("objects/{object}.{ext}"), media::MAX_BYTES as u64)?;
+    let ext = image_extension(mime).ok_or_else(|| format!("unsupported media type {mime}"))?;
+    let bytes = archive.related_bytes(
+        path,
+        &format!("objects/{object}.{ext}"),
+        media::MAX_BYTES as u64,
+    )?;
     let image = Raster::from_bytes(&bytes)?;
     if image.mime() != mime
         || info["size"]
@@ -351,19 +473,41 @@ struct SourceFile {
     pages: BTreeMap<String, SourcePage>,
     components: HashMap<String, component::Main>,
     tokens: etch_core::tokens::Library,
+    dormant: etch_core::tokens::Library,
+    token_source: Option<String>,
+    missing_source: Option<String>,
 }
+
+type ColorIds = BTreeMap<String, BTreeMap<String, String>>;
 
 fn read_sources(
     archive: &mut Archive<impl Read + Seek>,
     report: &mut Report,
     document: &mut Document,
     file: &FileInfo,
+    entries: Vec<String>,
+    colors: &mut BTreeMap<String, String>,
 ) -> Result<SourceFile, String> {
-    let mut result = SourceFile::default();
+    let mut data: FileInfo = archive.json(&format!("files/{}.json", file.id))?;
+    if let Some(source) = &mut data.tokens_source
+        && let Some(alias) = report.library_links.get(source)
+    {
+        source.clone_from(alias);
+    }
+    if data.id != file.id || data.name != file.name {
+        return Err("file metadata disagrees with manifest".into());
+    }
+    let missing_source = pending_source(&data, file, report);
+    let mut result = SourceFile {
+        missing_source,
+        tokens: tokens::read(archive, &data, report)?,
+        token_source: data.tokens_source.filter(|id| *id != file.id),
+        ..SourceFile::default()
+    };
     let pages = &mut result.pages;
     let prefix = format!("files/{}/", file.id);
     let mut resources = BTreeMap::<String, usize>::new();
-    for path in archive.paths(&prefix)? {
+    for path in entries {
         let Some(suffix) = path
             .strip_prefix(&prefix)
             .and_then(|s| s.strip_suffix(".json"))
@@ -389,6 +533,10 @@ fn read_sources(
                 report.unsupported_plugin_fields(&raw["pluginData"], id);
                 component::register(&raw, id, &file.id, &mut result.components, report)?;
             }
+            ["colors", id] if valid_id(id) => {
+                let raw: Value = archive.json(&path)?;
+                register_color(&raw, id, document, report, colors)?;
+            }
             ["typographies", id] if valid_id(id) => {
                 let raw: Value = archive.json(&path)?;
                 report.unsupported_plugin_fields(&raw["pluginData"], id);
@@ -404,7 +552,14 @@ fn read_sources(
             }
             ["media", id] if valid_id(id) => match read_image(archive, &path, id) {
                 Ok(image) => {
-                    document.images.insert((*id).into(), Arc::new(image));
+                    // Слои адресуют ресурс по ID без указания файла-источника.
+                    if let Some(existing) = document.images.get(*id) {
+                        if **existing != image {
+                            return Err(format!("conflicting images with ID {id}"));
+                        }
+                    } else {
+                        document.images.insert((*id).into(), Arc::new(image));
+                    }
                 }
                 Err(reason) => report.warn(
                     None,
@@ -412,23 +567,13 @@ fn read_sources(
                     &format!("Изображение {id} недоступно. {reason}"),
                 ),
             },
-            ["tokens"] => {
-                let source: Value = archive.json(&path)?;
-                match tokens::library(&source, report) {
-                    Ok(library) => result.tokens = library,
-                    Err(reason) if !report.libraries.is_empty() => report.warn(
-                        None,
-                        None,
-                        &format!("Не удалось прочитать токены файла {}. {reason}", file.id),
-                    ),
-                    Err(reason) => report.warn(
-                        None,
-                        None,
-                        &format!("Не удалось прочитать токены. {reason}"),
-                    ),
-                }
+            ["tokens"] if result.missing_source.is_some() => {
+                result.tokens = tokens::dormant(&archive.json(&path)?, &result.tokens, report);
             }
-            ["thumbnails", ..] | [] => (),
+            ["tokens"] if result.token_source.is_some() => {
+                result.dormant = tokens::dormant(&archive.json(&path)?, &result.tokens, report);
+            }
+            ["tokens" | "tokens-status"] | ["thumbnails", ..] | [] => (),
             [kind, ..] => *resources.entry((*kind).into()).or_default() += 1,
         }
     }
@@ -439,7 +584,60 @@ fn read_sources(
             &format!("Ресурсы {kind} не перенесены ({count})"),
         );
     }
+    result.check_mains(report);
     Ok(result)
+}
+
+fn pending_source(data: &FileInfo, file: &FileInfo, report: &mut Report) -> Option<String> {
+    data.tokens_source.as_ref().and_then(|id| {
+        let pending = Arc::make_mut(&mut report.external_libraries).get_mut(id)?;
+        pending.used_by.insert(file.id.clone());
+        pending.token_users.insert(file.id.clone());
+        Some(id.clone())
+    })
+}
+
+fn register_color(
+    raw: &Value,
+    id: &str,
+    document: &mut Document,
+    report: &mut Report,
+    keys: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    report.unsupported_plugin_fields(&raw["pluginData"], id);
+    if raw["id"] != id {
+        return Err(format!("invalid color ID {id}"));
+    }
+    if let (Some(name), Some(color)) = (raw["name"].as_str(), raw["color"].as_str())
+        && etch_core::document::rgb(&shape::hex_color(color)).is_some()
+        && raw["gradient"].is_null()
+        && raw["image"].is_null()
+    {
+        let name = raw["path"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| name.to_owned(), |p| format!("{p}/{name}"));
+        let paint = etch_core::document::NamedColor {
+            name,
+            color: shape::hex_color(color),
+            opacity: raw
+                .get("opacity")
+                .map_or(Some(1.), shape::number)
+                .ok_or("invalid color opacity")?,
+        };
+        let key = if document.colors.contains_key(id) {
+            new_id()
+        } else {
+            id.to_owned()
+        };
+        if keys.insert(id.to_owned(), key.clone()).is_some() {
+            return Err(format!("conflicting color ID {id}"));
+        }
+        Arc::make_mut(&mut document.colors).insert(key, paint);
+    } else {
+        report.warn(None, None, &format!("Не удалось перенести образец {id}"));
+    }
+    Ok(())
 }
 
 fn build_pages(
@@ -447,15 +645,21 @@ fn build_pages(
     report: &mut Report,
     document: &Document,
     source_file: SourceFile,
-    file: &FileInfo,
+    scope: &mut scopes::Scope<'_>,
     tokens: &etch_core::tokens::Resolved,
+    names: &mut HashMap<(String, String), recovery::Aliases>,
 ) -> Result<Vec<Page>, String> {
     let mut interactions = HashMap::new();
     let mut ordered = BTreeMap::new();
+    let file = scope.file;
     for (id, source) in source_file.pages {
-        let meta = source
+        let aliases = names
+            .remove(&(file.id.clone(), id.clone()))
+            .unwrap_or_default();
+        let mut meta = source
             .metadata
             .ok_or_else(|| format!("missing page {id}"))?;
+        aliases.page(&mut meta);
         if meta["id"] != id {
             return Err("page identifier mismatch".into());
         }
@@ -474,8 +678,13 @@ fn build_pages(
         let mut tree = Tree {
             typesetter: etch_core::text::Typesetter::default(),
             mains: &source_file.components,
+            aliases: &aliases,
+            owners: &mut scope.owners,
+            missing_source: source_file.missing_source.as_deref(),
             page: &id,
             images: &document.images,
+            colors: scope.colors,
+            file: &scope.file.id,
             styles: &document.typographies,
             tokens,
             archive,
@@ -487,9 +696,7 @@ fn build_pages(
         tree.report
             .unsupported_plugin_fields(&root["pluginData"], &id);
         page.layers = tree.children(&root, shape::Frame::default(), 0)?;
-        if !tree.shapes.is_empty() {
-            return Err(format!("disconnected layers on page {id}"));
-        }
+        tree.recover_missing_parents(&mut page)?;
         prototype::flows(&meta, &mut page, report);
         guides(&meta, &mut page, report);
         if ordered.insert(index, page).is_some() {
@@ -556,10 +763,15 @@ fn guides(meta: &Value, page: &mut Page, report: &mut Report) {
 struct Tree<'a, R> {
     typesetter: etch_core::text::Typesetter,
     mains: &'a HashMap<String, component::Main>,
+    aliases: &'a recovery::Aliases,
+    owners: &'a mut HashMap<String, scopes::Owner>,
+    missing_source: Option<&'a str>,
     tokens: &'a etch_core::tokens::Resolved,
     page: &'a str,
     archive: &'a mut Archive<R>,
     images: &'a BTreeMap<String, Arc<Raster>>,
+    colors: &'a ColorIds,
+    file: &'a str,
     styles: &'a etch_core::text::Styles,
     interactions: &'a mut HashMap<String, Value>,
     shapes: HashMap<String, String>,
@@ -582,7 +794,7 @@ impl<R: Read + Seek> Tree<'_, R> {
     fn children(
         &mut self,
         source: &Value,
-        origin: shape::Frame,
+        origin: shape::Frame<'_>,
         depth: u8,
     ) -> Result<Vec<Arc<Layer>>, String> {
         let Some(ids) = source.get("shapes") else {
@@ -594,24 +806,55 @@ impl<R: Read + Seek> Tree<'_, R> {
                 return Err("layer nesting exceeds limit".into());
             }
             let id = id.as_str().ok_or("missing child ID")?;
-            let mut child = self.read_layer(id)?;
+            let child = self.read_layer(id)?;
             if child["parentId"] != source["id"] {
                 return Err(format!("invalid parent of {id}"));
             }
-            if let Some(data) = child.get_mut("interactions")
-                && !data.is_null()
-                && data.as_array().is_none_or(|events| !events.is_empty())
-            {
-                self.interactions.insert(id.into(), data.take());
-            }
-            let mut layer = self.layer(&child, id, origin, depth + 1)?;
-            layer.plugin_data =
-                self.report
-                    .plugin_fields(&child["pluginData"], Some(self.page), Some(id));
-            layers.push(Arc::new(layer));
-            self.report.layers += 1;
+            layers.push(Arc::new(self.child(id, child, origin, depth + 1)?));
         }
         Ok(layers)
+    }
+
+    /// Применяет локальные ID после проверки исходной иерархии страницы.
+    fn child(
+        &mut self,
+        id: &str,
+        mut child: Value,
+        origin: shape::Frame<'_>,
+        depth: u8,
+    ) -> Result<Layer, String> {
+        let id = self.aliases.local(id);
+        self.aliases.layer(&mut child);
+        if (!self.report.libraries.is_empty() || !self.report.external_libraries.is_empty())
+            && let Some(file) = child["componentFile"]
+                .as_str()
+                .filter(|file| valid_id(file))
+        {
+            self.owners.insert(
+                id.to_owned(),
+                scopes::Owner {
+                    file: self
+                        .report
+                        .library_links
+                        .get(file)
+                        .cloned()
+                        .unwrap_or_else(|| file.to_owned()),
+                    component: child["componentId"].as_str().map(str::to_owned),
+                },
+            );
+        }
+        if let Some(data) = child.get_mut("interactions")
+            && !data.is_null()
+            && data.as_array().is_none_or(|events| !events.is_empty())
+        {
+            self.interactions.insert(id.into(), data.take());
+        }
+        let mut layer = self.layer(&child, id, origin, depth)?;
+        layer.plugin_data =
+            self.report
+                .plugin_fields(&child["pluginData"], Some(self.page), Some(id));
+        self.report.layers += 1;
+        Ok(layer)
     }
 }
 
@@ -662,6 +905,99 @@ mod tests {
             json!({"type":"penpot/export-files","version":version,"files":[{"id":"design","name":"Афиша","features":[]}]}),
         );
         zip.finish().expect("archive")
+    }
+
+    #[test]
+    fn swatches_with_the_same_id_in_two_files_follow_the_declared_owner() {
+        let input = linked_archive(true, |path, value| {
+            if let Some(owner) = match path {
+                "files/lib/pages/ui/button.json" => Some("lib"),
+                "files/lib/pages/ui/other.json" => Some("app"),
+                _ => None,
+            } {
+                value["fills"][0]["fillColorRefId"] = json!("brand");
+                value["fills"][0]["fillColorRefFile"] = json!(owner);
+            }
+        });
+        let mut zip = ZipWriter::new_append(input).expect("archive");
+        for (file, color) in [("lib", "#3344FF"), ("app", "#FF4433")] {
+            zip.start_file(
+                format!("files/{file}/colors/brand.json"),
+                SimpleFileOptions::default(),
+            )
+            .expect("entry");
+            serde_json::to_writer(
+                &mut zip,
+                &json!({"id":"brand","name":"Brand","color":color}),
+            )
+            .expect("color");
+        }
+        let preview = read(zip.finish().expect("zip"), None).expect("import");
+        assert!(preview.report.issues.is_empty());
+        let doc = preview.document;
+        assert_eq!(doc.colors.len(), 2);
+        for (id, color) in [("button", "#3344FF"), ("other", "#FF4433")] {
+            let layer = doc.layer(id).expect("button");
+            assert_eq!(doc.colors[&layer.fill_color_ref].color, color);
+        }
+    }
+
+    #[test]
+    fn equal_swatches_remain_independent_after_reopening_and_editing() {
+        use etch_core::{edit::Operation, scene::Scene};
+        let input = archive(
+            1,
+            &["a", "b"],
+            &json!({"fills":[{"fillColor":"#112233","fillColorRefId":"brand","fillColorRefFile":"design"}]}),
+        );
+        let mut zip = ZipWriter::new_append(input).expect("open archive");
+        for key in ["brand", "accent"] {
+            zip.start_file(
+                format!("files/design/colors/{key}.json"),
+                SimpleFileOptions::default(),
+            )
+            .expect("entry");
+            serde_json::to_writer(
+                &mut zip,
+                &json!({"id":key,"name":key,"path":"UI","color":"#112233"}),
+            )
+            .expect("color");
+        }
+        let preview = read(zip.finish().expect("zip"), None).expect("import");
+        assert!(preview.report.issues.is_empty());
+        let folder = tempfile::tempdir().expect("folder");
+        let path = folder.path().join("colors.etch");
+        crate::portable::save(&preview.document, &path).expect("save");
+        let doc = crate::portable::read(std::fs::File::open(path).expect("file"))
+            .expect("open")
+            .document;
+        assert_eq!(doc.colors["brand"].name, "UI/brand");
+        let ops: Vec<Operation> = serde_json::from_value(json!([
+            {"op":"set","id":"b","fields":{"fill_color_ref":"accent"}},
+            {"op":"set_color","id":"brand","color":{"name":"Brand","color":"#ABCDEF"}}
+        ]))
+        .expect("operations");
+        let changed = doc.apply(&ops).expect("edit");
+        let scene =
+            Scene::for_document(&changed.document, &changed.document.pages[0]).expect("render");
+        assert_eq!(scene.get("a").expect("linked").layer.fill, "#ABCDEF");
+        assert_eq!(scene.get("b").expect("independent").layer.fill, "#112233");
+        let detach = serde_json::from_value::<Operation>(json!({
+            "op":"set", "id":"a", "fields":{"fill_opacity":0.4}
+        }))
+        .expect("change opacity");
+        let detached = changed.document.apply(&[detach]).expect("detach").document;
+        let layer = detached.layer("a").expect("local paint");
+        assert_eq!(layer.fill_color_ref, "");
+        assert_eq!(layer.fill, "#ABCDEF");
+        assert_eq!(
+            changed
+                .document
+                .revert(&changed.inverse)
+                .expect("undo")
+                .document,
+            doc
+        );
     }
 
     #[test]
@@ -811,6 +1147,124 @@ mod tests {
         assert!(preview.document.layer("button").is_some());
         assert!(preview.document.layer("buy").is_none());
         assert!(Package::open(archive(2, &[], &json!({}))).is_err());
+    }
+
+    #[test]
+    fn unrelated_files_require_a_choice_even_when_their_names_match() {
+        let input = linked_archive(true, |path, value| match path {
+            "manifest.json" => {
+                value["relations"] = json!([]);
+                value["files"][1]["name"] = json!("Store");
+            }
+            "files/lib.json" => value["name"] = json!("Store"),
+            _ => {}
+        });
+        assert!(matches!(read(input.clone(), None), Err(reason) if reason.contains("select")));
+        assert!(read(input.clone(), Some("absent")).is_err());
+        let chosen = read(input, Some("lib")).expect("explicit choice");
+        assert_eq!(chosen.report.source, "lib");
+        assert!(chosen.document.layer("button").is_some());
+        assert!(chosen.document.layer("buy").is_none());
+    }
+
+    #[test]
+    fn duplicate_zip_entries_are_rejected_before_selecting_a_document() {
+        let mut bytes = archive(1, &["a", "b"], &json!({})).into_inner();
+        // Записываем одинаковые имена в локальных заголовках и в центральном каталоге ZIP.
+        let name = b"files/design/pages/p/b.json";
+        for start in 0..=bytes.len() - name.len() {
+            if bytes[start..].starts_with(name) {
+                bytes[start + name.len() - b"b.json".len()] = b'a';
+            }
+        }
+        assert!(
+            matches!(Package::open(Cursor::new(bytes)), Err(reason) if reason.contains("duplicate"))
+        );
+    }
+
+    #[test]
+    fn link_later_imports_warn_only_about_dependencies_of_the_selected_document() {
+        let input = linked_archive(true, |path, value| {
+            if path == "manifest.json" {
+                value["externalLibraries"] = json!([
+                    {"id":"colors","name":"Colors","slug":"colors","usedBy":["app"]},
+                    {"id":"type","name":"Fonts","slug":"fonts","usedBy":["lib"]}
+                ]);
+            }
+        });
+        let app = read(input.clone(), None).expect("consumer");
+        assert_eq!(app.report.issues.len(), 2);
+        let library = read(input, Some("lib")).expect("library");
+        assert_eq!(library.report.issues.len(), 1);
+        assert!(library.report.issues[0].reason.contains("type"));
+    }
+
+    #[test]
+    fn unreferenced_component_metadata_cannot_silently_disappear() {
+        let input = linked_archive(true, |path, value| {
+            if path == "files/lib/components/red.json" {
+                value["mainInstanceId"] = json!("lost");
+            }
+        });
+        let preview = read(input, None).expect("preview");
+        assert!(
+            preview
+                .report
+                .issues
+                .iter()
+                .any(|issue| issue.layer.as_deref() == Some("lost")
+                    && issue.page.as_deref() == Some("ui"))
+        );
+    }
+
+    /// Обе библиотеки ссылаются на один ключ документа, но не обязательно на одни пиксели.
+    fn overlapping_media(second: u8) -> Cursor<Vec<u8>> {
+        let mut zip = ZipWriter::new_append(linked_archive(true, |_, _| {})).expect("append");
+        for (file, red) in [("app", 50), ("lib", second)] {
+            let mut image = resvg::tiny_skia::Pixmap::new(1, 1).expect("image");
+            image.fill(resvg::tiny_skia::Color::from_rgba8(red, 10, 20, 255));
+            let bytes = image.encode_png().expect("png");
+            for (path, data) in [
+                (
+                    format!("files/{file}/media/logo.json"),
+                    json!({"id":"logo","mediaId":file,"mtype":"image/png"}),
+                ),
+                (
+                    format!("objects/{file}.json"),
+                    json!({"id":file,"size":bytes.len()}),
+                ),
+            ] {
+                zip.start_file(path, SimpleFileOptions::default())
+                    .expect("metadata");
+                serde_json::to_writer(&mut zip, &data).expect("json");
+            }
+            zip.start_file(format!("objects/{file}.png"), SimpleFileOptions::default())
+                .expect("asset");
+            std::io::Write::write_all(&mut zip, &bytes).expect("image");
+        }
+        zip.finish().expect("archive")
+    }
+
+    #[test]
+    fn a_library_can_share_an_image_but_cannot_replace_the_consumers_pixels() {
+        let shared = read(overlapping_media(50), None).expect("shared image");
+        assert_eq!(shared.document.images.len(), 1);
+        assert!(shared.report.issues.is_empty());
+        assert!(
+            matches!(read(overlapping_media(60), None), Err(reason) if reason.contains("logo"))
+        );
+    }
+
+    #[test]
+    fn each_imported_library_must_match_its_manifest_entry() {
+        for field in ["id", "name"] {
+            let input = linked_archive(true, |path, value| {
+                if path == "files/lib.json" {
+                    value[field] = json!("other");
+                }
+            });
+            assert!(matches!(read(input, None), Err(reason) if reason.contains("metadata")));
+        }
     }
 
     fn with_library(include: bool) -> Preview {
@@ -1226,10 +1680,13 @@ mod tests {
         let scene = etch_core::scene::Scene::new(&ok.document.pages[0]);
         assert!(scene.get("a").is_some());
         assert_eq!(scene.hit((245., 89.)).expect("backdrop").layer.id, "outer");
-        assert_eq!(
-            example("filter").report.issues[0].layer.as_deref(),
-            Some("a")
-        );
+        let unknown = example("filter");
+        assert_eq!(unknown.report.issues[0].layer.as_deref(), Some("a"));
+        assert_eq!(unknown.report.svg_definitions, 0);
+        assert!(matches!(
+            unknown.document.layer("a").expect("fallback").kind,
+            Kind::Rectangle
+        ));
     }
 
     #[test]
@@ -1262,6 +1719,7 @@ mod tests {
         let draw = |d: &Document| {
             resvg::tiny_skia::Pixmap::decode_png(&region.png(d).expect("png")).expect("pixels")
         };
+        assert_eq!(doc.layer("a").expect("path").fill, "#000000");
         let before = draw(&doc);
         let left = before.pixel(21, 38).expect("red");
         let right = before.pixel(88, 38).expect("blue");
@@ -1492,6 +1950,31 @@ mod tests {
             }])
             .expect("switch");
         assert_eq!(paint(&changed.document), "#90ABCD");
+        // Обычное переключение обратно применяет токен, отмена сохраняет вид при импорте.
+        let day = etch_core::edit::Operation::SetTheme {
+            name: "Colors/Day".into(),
+        };
+        let again = changed
+            .document
+            .apply(std::slice::from_ref(&day))
+            .expect("return");
+        assert_eq!(paint(&again.document), "#010203");
+        let off = etch_core::edit::Operation::SetActiveSets { sets: vec![] };
+        let disabled = doc.apply(std::slice::from_ref(&off)).expect("disable");
+        assert_eq!(paint(&disabled.document), "#556677");
+        let refreshed = disabled.document.apply(&[day]).expect("enable");
+        assert_eq!(paint(&refreshed.document), "#010203");
+        let reopened: Document =
+            serde_json::from_slice(&serde_json::to_vec(&refreshed.document).expect("save"))
+                .expect("reopen");
+        assert_eq!(
+            paint(&reopened.apply(&[off]).expect("disable again").document),
+            "#010203"
+        );
+        assert_eq!(
+            reopened.revert(&refreshed.inverse).expect("undo").document,
+            disabled.document
+        );
         assert_eq!(
             paint(
                 &changed
@@ -1617,6 +2100,19 @@ mod tests {
     }
 
     fn two_pages(photo_fields: &Value) -> Cursor<Vec<u8>> {
+        with_photo(photo_fields, &[])
+    }
+
+    fn with_photo(photo_fields: &Value, strokes: &[Value]) -> Cursor<Vec<u8>> {
+        with_photo_shape(photo_fields, strokes, None)
+    }
+
+    /// Позволяет менять силуэт и краски фотографии, сохраняя исходные пиксели и переходы.
+    fn with_photo_shape(
+        photo_fields: &Value,
+        strokes: &[Value],
+        paints: Option<&(&str, Value)>,
+    ) -> Cursor<Vec<u8>> {
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
         let mut entry = |path: &str, value: Value| {
             zip.start_file(path, SimpleFileOptions::default())
@@ -1651,7 +2147,8 @@ mod tests {
         ] {
             entry(
                 &format!("files/f/pages/{page}/{id}.json"),
-                json!({"id":id,"name":"Доска","type":"frame","parentId":parent,"shapes":children,"x":x,"y":0,"width":20,"height":20,"fills":[{"fillColor":"#FFFFFF"}]}),
+                json!({"id":id,"name":"Доска","type":"frame","parentId":parent,"shapes":children,"x":x,"y":0,"width":20,"height":20,"fills":[{"fillColor":"#FFFFFF"}],
+                       "strokes":if id == "details" { strokes } else { &[][..] }}),
             );
         }
         for (page, id, parent, links) in [
@@ -1674,9 +2171,13 @@ mod tests {
                     image[field] = value.clone();
                 }
             }
+            let (shape, fills) = paints
+                .filter(|_| id == "photo")
+                .cloned()
+                .unwrap_or_else(|| ("rect", json!([{"fillImage":image}])));
             entry(
                 &format!("files/f/pages/{page}/{id}.json"),
-                json!({"id":id,"name":"Фотография","type":"rect","parentId":parent,"interactions":links,"x":15,"y":4,"width":10,"height":10,"fills":[{"fillImage":image}]}),
+                json!({"id":id,"name":"Фотография","type":shape,"parentId":parent,"interactions":links,"x":15,"y":4,"width":10,"height":10,"fills":fills}),
             );
         }
         entry(
@@ -1694,6 +2195,99 @@ mod tests {
             .expect("asset");
         std::io::Write::write_all(&mut zip, &bytes).expect("image");
         zip.finish().expect("zip")
+    }
+
+    /// Те же четыре слоя, которые открыты и выгружены через Penpot 2.19.6.
+    #[test]
+    fn a_photo_keeps_its_silhouette_and_position_above_or_below_a_tint() {
+        let image = json!({"fillImage":{"id":"photo-id"},"fillOpacity":1});
+        let tint = json!({"fillColor":"#146aef","fillOpacity":0.35});
+        for (shape, fills, expected, front) in [
+            ("rect", json!([tint, image]), "rectangle", false),
+            ("circle", json!([image]), "ellipse", true),
+            ("rect", json!([image, tint]), "image", true),
+            ("circle", json!([tint, image]), "ellipse", false),
+        ] {
+            let count = fills.as_array().expect("stack").len();
+            let preview = read(
+                with_photo_shape(&json!({}), &[], Some(&(shape, fills))),
+                None,
+            )
+            .expect("photo");
+            assert!(
+                preview.report.issues.is_empty(),
+                "{:?}",
+                preview.report.issues
+            );
+            let doc = preview.document;
+            let layer = doc.layer("photo").expect("preserved shape");
+            let raw = serde_json::to_value(layer).expect("portable copy");
+            assert_eq!(raw["kind"]["type"], expected);
+            assert_eq!(layer.additional_fills.len() + 1, count);
+            assert_eq!(layer.image_assets().collect::<Vec<_>>(), ["photo-id"]);
+            let paint = if !front {
+                &raw["additional_fills"][0]["image"]
+            } else if shape == "circle" {
+                &raw["fill_image"]
+            } else {
+                &raw["kind"]
+            };
+            assert_eq!(paint["asset"], "photo-id");
+            assert_eq!(paint["fit"], "stretch");
+            assert_eq!(layer.fill_opacity, if front { 1. } else { 0.35 });
+            assert_eq!(doc.images.len(), 1);
+        }
+    }
+
+    #[test]
+    fn image_strokes_share_media_and_report_only_the_missing_asset() {
+        let preview = read(with_photo(&json!({}), &[
+            json!({"strokeImage":{"id":"photo-id","keepAspectRatio":true},"strokeWidth":6,"strokeOpacity":0.5}),
+            json!({"strokeImage":{"id":"broken"},"strokeWidth":2}),
+            json!({"strokeImage":{"id":"photo-id"},"strokeWidth":3,"hidden":true}),
+        ]), None).expect("image strokes");
+        assert_eq!(
+            preview.report.issues.len(),
+            1,
+            "{:?}",
+            preview.report.issues
+        );
+        assert!(preview.report.issues[0].reason.contains("№2"));
+        let doc = preview.document;
+        assert_eq!(doc.images.len(), 1);
+        let board = serde_json::to_value(doc.layer("details").expect("board")).expect("style");
+        let primary = &board["stroke"];
+        assert_eq!(primary["image"]["asset"], "photo-id");
+        assert_eq!(primary["image"]["keep_aspect_ratio"], true);
+        assert_eq!(primary["opacity"], 0.5);
+        let lower = &board["additional_strokes"][0];
+        assert_eq!(lower["image"]["asset"], "photo-id");
+        assert_eq!(lower["hidden"], true);
+    }
+
+    /// Реальный жест с модификатором меняет окно, оставляя исходник на прежнем месте.
+    #[test]
+    fn importing_a_resized_image_window_preserves_the_original_pixels_and_offset() {
+        let preview = read(
+            two_pages(&json!({"transform":{"x":-24. / 61.,"y":0,"width":85. / 61.,"height":1}})),
+            None,
+        )
+        .expect("cropped image");
+        assert!(
+            preview.report.issues.is_empty(),
+            "{:?}",
+            preview.report.issues
+        );
+        let doc = &preview.document;
+        let photo = doc.layer("photo").expect("photo");
+        let Kind::Image { asset, fit } = &photo.kind else {
+            panic!("image")
+        };
+        let frame =
+            doc.images[asset].frame(etch_core::document::Bounds::new(109., 84., 61., 85.), *fit);
+        assert!((frame.x - 85.).abs() < 0.001 && (frame.width - 85.).abs() < 0.001);
+        assert_eq!((frame.y, frame.height), (84., 85.));
+        assert_eq!(doc.images.len(), 1);
     }
 
     #[test]
@@ -1752,7 +2346,7 @@ mod tests {
         let timer = &doc.layer("copy").expect("linked photo").interactions[0];
         assert!(
             matches!(timer,etch_core::prototype::Interaction::AfterDelay{delay_ms:250,
-            action:etch_core::prototype::Click::Navigate{target,page:Some(page),..}} if target=="home" && page=="p")
+            action:etch_core::prototype::Click::Navigate{target:Some(target),page:Some(page),..}} if target=="home" && page=="p")
         );
         let region = crate::Region {
             document: doc.id.clone(),

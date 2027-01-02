@@ -70,14 +70,15 @@ impl TryFrom<Source> for Vector {
                 SimplePathSegment::ClosePath => outline.close_path(),
             }
         }
-        if outline.segments().next().is_none() {
+        if outline.segments().next().is_none() && !matches!(outline.elements(), [PathEl::MoveTo(_)])
+        {
             return Err("empty path".into());
         }
         let open = outline
             .elements()
             .chunk_by(|_, next| !matches!(next, PathEl::MoveTo(_)))
             .any(|part| part.len() > 1 && !matches!(part.last(), Some(PathEl::ClosePath)));
-        let area = outline.bounding_box();
+        let area = geometry_bounds(&outline);
         let frame = source.view_box;
         let overflow = (area.x0 < f64::from(frame.x)
             || area.y0 < f64::from(frame.y)
@@ -93,12 +94,20 @@ impl TryFrom<Source> for Vector {
     }
 }
 
+/// У одиночного узла нет рёбер, поэтому рамку задаёт сама точка.
+fn geometry_bounds(outline: &BezPath) -> Rect {
+    match outline.elements() {
+        [PathEl::MoveTo(point)] => Rect::from_points(*point, *point),
+        _ => outline.bounding_box(),
+    }
+}
+
 impl Vector {
     /// # Errors
     /// Empty paths, non-finite coordinates and unsupported sizes are rejected.
     pub fn fitted(outline: &BezPath, even_odd: bool) -> Result<Self, String> {
         use num_traits::ToPrimitive as _;
-        let frame = outline.bounding_box();
+        let frame = geometry_bounds(outline);
         let width = frame.width().max(0.01);
         let height = frame.height().max(0.01);
         let convert = |n: f64| n.to_f32().ok_or("invalid path coordinate");
@@ -108,7 +117,7 @@ impl Vector {
             convert(width)?,
             convert(height)?,
         );
-        Self::new(outline.to_svg(), bounds, even_odd)
+        Self::from_geometry(outline.to_svg(), bounds, even_odd)
     }
 
     #[must_use]
@@ -137,18 +146,35 @@ impl Vector {
         let frame = self.view_box();
         let even_odd = self.even_odd();
         let affine = kurbo::Affine::new(transform.inverse().matrix(frame).map(f64::from));
-        Self::new((affine * self.outline).to_svg(), frame, even_odd)
+        Self::from_geometry((affine * self.outline).to_svg(), frame, even_odd)
     }
 
     /// # Errors
     /// The path must contain drawable segments with finite coordinates.
     pub fn new(d: String, view_box: Bounds, even_odd: bool) -> Result<Self, String> {
+        let path = Self::from_geometry(d, view_box, even_odd)?;
+        if path.is_single_node() {
+            return Err("empty path".into());
+        }
+        Ok(path)
+    }
+
+    /// Восстанавливает геометрию, включая сохранённый в макете отдельный узел без рёбер.
+    ///
+    /// # Errors
+    /// Возвращает ошибку для пустого контура, неверных координат и превышения лимитов.
+    pub fn from_geometry(d: String, view_box: Bounds, even_odd: bool) -> Result<Self, String> {
         Source {
             d,
             view_box,
             even_odd,
         }
         .try_into()
+    }
+
+    /// Отдельный узел остаётся редактируемым, хотя ничего не закрашивает.
+    fn is_single_node(&self) -> bool {
+        matches!(self.outline.elements(), [PathEl::MoveTo(_)])
     }
 
     #[must_use]
@@ -374,6 +400,28 @@ mod tests {
             doc
         );
         assert!(change(&doc, serde_json::json!({"type":"delete","nodes":[[0,20]]})).is_err());
+    }
+
+    /// После преобразования и подгонки одиночный узел сохраняет координаты и редактируемость.
+    #[test]
+    fn restored_single_node_stays_in_place_after_reflection_and_fitting() {
+        let bounds = Bounds::new(10., 15., 20., 30.);
+        let node = Vector::from_geometry("M12 19".into(), bounds, true).expect("single node");
+        let local = node
+            .unrotate(crate::transform::Transform {
+                flip_x: true,
+                ..Default::default()
+            })
+            .expect("reflect");
+        let fitted = Vector::fitted(local.outline(), local.even_odd()).expect("fit");
+        assert_eq!(fitted.view_box().center(), (28., 19.));
+        assert_eq!(
+            fitted.outline().elements(),
+            &[PathEl::MoveTo(Point::new(28., 19.))]
+        );
+        assert!(fitted.even_odd());
+        assert!(!fitted.has_open_contour());
+        assert!(Vector::from_geometry("M12 19 M16 20".into(), bounds, false).is_err());
     }
 
     #[test]

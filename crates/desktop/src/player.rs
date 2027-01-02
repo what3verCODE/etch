@@ -6,13 +6,11 @@ mod motion;
 mod picking;
 mod scroll;
 mod temporary;
+mod zoom;
 
-use crate::{
-    Editor,
-    style::{font, slot},
-};
+use crate::{Editor, style::slot};
 pub use connections::Connection;
-use eframe::egui::{self, Align2, Color32, CursorIcon, Key, Pos2, Rect, Sense, Ui, Vec2, vec2};
+use eframe::egui::{self, Color32, CursorIcon, Key, Pos2, Rect, Sense, Ui, Vec2, vec2};
 use etch_core::{
     document::{Click, Page},
     prototype::{Animation, Interaction, Placement},
@@ -24,10 +22,10 @@ use std::time::Duration;
 #[derive(Default)]
 pub struct Player {
     pub screen: String,
-    history: Vec<(String, f32)>,
+    history: Vec<(String, Vec2)>,
     overlays: Vec<Overlay>,
     hover: Option<Hover>,
-    pressed: Click,
+    pressed: Vec<Click>,
     temporary: temporary::Temporary,
     scroll: f32,
     start: Option<f64>,
@@ -36,6 +34,18 @@ pub struct Player {
     inspection: Option<inspect::Inspection>,
     link: Option<link::Preview>,
     prefix: Option<f64>,
+    scale: zoom::Scale,
+    horizontal: f32,
+    highlights: Highlights,
+    flash_until: f64,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Highlights {
+    #[default]
+    OnClick,
+    Always,
+    Never,
 }
 
 #[derive(Clone)]
@@ -43,11 +53,13 @@ struct Overlay {
     serial: u64,
     target: String,
     placement: Placement,
+    relative_to: Option<String>,
     background: bool,
     close_outside: bool,
     opened: f64,
     phase: Phase,
     scroll: f32,
+    horizontal: f32,
     fired: HashSet<String>,
 }
 
@@ -60,16 +72,16 @@ enum Phase {
 #[derive(Clone)]
 struct Hover {
     id: String,
-    enter: Click,
-    leave: Click,
-    over: Click,
+    enter: Vec<Click>,
+    leave: Vec<Click>,
+    over: Vec<Click>,
     region: temporary::Region,
 }
 
 #[derive(Default)]
 struct Events {
-    click: Click,
-    press: Click,
+    click: Vec<Click>,
+    press: Vec<Click>,
     hover: Option<Hover>,
     timer: Option<Timeout>,
     hit: Option<usize>,
@@ -90,6 +102,7 @@ struct Surface<'a> {
     opacity: f32,
     pinned: Rect,
     overflow: f32,
+    highlight: bool,
 }
 
 impl Player {
@@ -98,6 +111,14 @@ impl Player {
             screen: id.into(),
             ..Self::default()
         }
+    }
+
+    fn restart(&mut self, id: &str) {
+        *self = Self {
+            scale: self.scale,
+            highlights: self.highlights,
+            ..Self::new(id)
+        };
     }
 
     fn close(&mut self, index: usize, animation: Option<Animation>, now: f64) {
@@ -115,12 +136,14 @@ impl Player {
         }
     }
 
-    fn transition(&mut self, screen: String, offset: f32, now: f64) {
+    fn transition(&mut self, screen: String, offset: Vec2, now: f64) {
         self.screen = screen;
-        self.scroll = offset;
+        self.horizontal = offset.x;
+        self.flash_until = 0.;
+        self.scroll = offset.y;
         self.overlays.clear();
         self.hover = None;
-        self.pressed = Click::None;
+        self.pressed.clear();
         self.temporary = temporary::Temporary::default();
         self.start = Some(now);
         self.animation = None;
@@ -129,13 +152,15 @@ impl Player {
 
     fn follow(&mut self, editor: &Editor, action: Click, now: f64) {
         match action {
-            Click::None => (),
+            Click::None
+            | Click::Navigate { target: None, .. }
+            | Click::OpenOverlay { target: None, .. } => (),
             Click::OpenUrl { url } => {
                 self.link = Some(link::Preview::new(url, now));
-                self.pressed = Click::None;
+                self.pressed.clear();
             }
             Click::Navigate {
-                mut target,
+                target: Some(mut target),
                 preserve_scroll,
                 animation,
                 ..
@@ -147,11 +172,16 @@ impl Player {
                     next.clone_into(&mut target);
                 }
                 let changed = self.screen != target;
+                let offset = vec2(self.horizontal, self.scroll);
                 if changed {
                     self.history
-                        .push((std::mem::take(&mut self.screen), self.scroll));
+                        .push((std::mem::take(&mut self.screen), offset));
                 }
-                self.transition(target, if preserve_scroll { self.scroll } else { 0. }, now);
+                self.transition(
+                    target,
+                    if preserve_scroll { offset } else { Vec2::ZERO },
+                    now,
+                );
                 if changed {
                     self.animation = animation;
                 }
@@ -169,8 +199,9 @@ impl Player {
                 }
             }
             Click::OpenOverlay {
-                target,
+                target: Some(target),
                 placement,
+                relative_to,
                 background,
                 close_outside,
                 toggle,
@@ -190,11 +221,13 @@ impl Player {
                     serial: self.temporary.next(),
                     target,
                     placement,
+                    relative_to,
                     background,
                     close_outside,
                     opened: now,
                     phase: Phase::Open(animation),
                     scroll: 0.,
+                    horizontal: 0.,
                     fired: HashSet::new(),
                 });
             }
@@ -211,8 +244,10 @@ impl Player {
     }
 
     fn dispatch(&mut self, editor: &Editor, events: Events, clicked: bool, now: f64) {
-        if clicked && !events.click.is_none() {
-            self.follow(editor, events.click, now);
+        if clicked && !events.click.is_empty() {
+            for action in events.click {
+                self.follow(editor, action, now);
+            }
             return;
         }
         let current = self.hover.as_ref().map(|h| &h.id);
@@ -243,11 +278,32 @@ impl Overlay {
     }
 
     fn at(&self, base: &Surface<'_>, viewport: Rect, size: Vec2) -> Rect {
-        let frame = if matches!(self.placement, Placement::Manual { .. }) {
-            base.rect
-        } else {
-            base.rect.intersect(viewport)
-        };
+        let board = &base.scene.items[base.index];
+        let anchor = self
+            .relative_to
+            .as_deref()
+            .and_then(|id| base.scene.get(id))
+            .filter(|item| crate::viewport::inside(base.scene, item, board));
+        let frame = anchor.map_or_else(
+            || {
+                if matches!(self.placement, Placement::Manual { .. }) {
+                    base.rect
+                } else {
+                    base.rect.intersect(viewport)
+                }
+            },
+            |item| {
+                let origin = base.area_for(item).min
+                    + vec2(
+                        item.bounds.x - board.bounds.x,
+                        item.bounds.y - board.bounds.y,
+                    ) * base.zoom;
+                Rect::from_min_size(
+                    origin,
+                    vec2(item.bounds.width, item.bounds.height) * base.zoom,
+                )
+            },
+        );
         let leftover = frame.size() - size;
         let delta = match self.placement {
             Placement::Manual { x, y } => vec2(x, y) * base.zoom,
@@ -260,6 +316,10 @@ impl Overlay {
             Placement::BottomRight => leftover,
         };
         let mut origin = frame.min + delta;
+        if size.x > viewport.width() {
+            let limit = (size.x - viewport.width()) / 2.;
+            origin.x = viewport.center().x - size.x / 2. + self.horizontal.clamp(-limit, limit);
+        }
         if size.y > viewport.height() {
             origin.y = viewport.top();
         }
@@ -276,12 +336,18 @@ impl Events {
                 *target = Some(overlay.target.clone());
             }
         };
-        close_self(&mut top.click);
-        close_self(&mut top.press);
+        for action in top.click.iter_mut().chain(&mut top.press) {
+            close_self(action);
+        }
         if let Some(hover) = &mut top.hover {
-            close_self(&mut hover.enter);
-            close_self(&mut hover.leave);
-            close_self(&mut hover.over);
+            for action in hover
+                .enter
+                .iter_mut()
+                .chain(&mut hover.leave)
+                .chain(&mut hover.over)
+            {
+                close_self(action);
+            }
         }
         if let Some(timeout) = &mut top.timer {
             close_self(&mut timeout.action);
@@ -290,19 +356,19 @@ impl Events {
             self.click = top.click;
             self.press = top.press;
         } else if overlay.close_outside {
-            self.press = Click::None;
-            self.click = Click::CloseOverlay {
+            self.press.clear();
+            self.click = vec![Click::CloseOverlay {
                 target: Some(overlay.target.clone()),
                 animation: overlay.exit_animation(),
-            };
+            }];
         } else if overlay.background {
-            self.click = Click::None;
-            self.press = Click::None;
+            self.click.clear();
+            self.press.clear();
         }
         // An overlay on top of its own trigger must not repeatedly leave and re-enter it.
         let trigger = self.hover.as_ref().is_some_and(|h| {
             Some(h.id.as_str()) == hovered
-                && matches!(&h.over,Click::OpenOverlay{target,..} if target == &overlay.target)
+                && h.over.iter().any(|a|matches!(a,Click::OpenOverlay{target:Some(target),..} if target == &overlay.target))
         });
         if !trigger
             && (top.hover.is_some()
@@ -318,6 +384,44 @@ impl Events {
 }
 
 impl Surface<'_> {
+    fn boards(&self, ui: &mut Ui, page: &Page) -> Option<String> {
+        let area = ui.max_rect();
+        let start = 256. + flow_width(area);
+        let width = (area.width() - start - 488.).clamp(82., 420.);
+        let title = slot(
+            area,
+            (area.width() - width).mul_add(0.5, -18.).max(start),
+            10.,
+            width,
+            32.,
+        );
+        let mut menu = crate::section(ui, title, "boards");
+        menu.spacing_mut().interact_size.y = title.height();
+        let mut chosen = None;
+        let current = &self.scene.items[self.index].layer;
+        egui::ComboBox::from_id_salt("board")
+            .width(width)
+            .truncate()
+            .selected_text(&current.name)
+            .show_ui(&mut menu, |ui| {
+                for item in self
+                    .scene
+                    .items
+                    .iter()
+                    .filter(|item| item.viewer_screen(page))
+                {
+                    let is_current = item.layer.id == current.id;
+                    if ui.selectable_label(is_current, &item.layer.name).clicked() {
+                        if !is_current {
+                            chosen = Some(item.layer.id.clone());
+                        }
+                        ui.close();
+                    }
+                }
+            });
+        chosen
+    }
+
     fn paging(&self, ui: &mut Ui, area: Rect, page: &Page) -> Click {
         let visible = |item: &&etch_core::scene::Item| item.viewer_screen(page);
         let previous = self.scene.items[..self.index].iter().rev().find(visible);
@@ -350,7 +454,7 @@ impl Surface<'_> {
             let rect = slot(area, area.width() - right, 10., 80., 32.);
             if ui.put(rect, egui::Button::new(label)).clicked() || step == Some(forward) {
                 return Click::Navigate {
-                    target: target.layer.id.clone(),
+                    target: Some(target.layer.id.clone()),
                     page: None,
                     preserve_scroll: false,
                     animation: None,
@@ -360,14 +464,17 @@ impl Surface<'_> {
         Click::None
     }
 
-    fn layout(&mut self, viewport: Rect, scroll: f32) -> f32 {
+    fn layout(&mut self, viewport: Rect, scroll: f32, horizontal: f32) -> f32 {
         let bounds = self.scene.items[self.index].bounds;
-        self.zoom = ((viewport.width() - 32.) / bounds.width).clamp(0.001, 1.);
+        let limit = (bounds.width.mul_add(self.zoom, -viewport.width()) / 2.).max(0.);
         let size = vec2(bounds.width, bounds.height) * self.zoom;
         let extent = (size.y - viewport.height()).max(0.);
         let offset = scroll.clamp(0., extent);
         self.overflow = extent;
-        self.pinned = Rect::from_center_size(viewport.center() + vec2(0., extent / 2.), size);
+        self.pinned = Rect::from_center_size(
+            viewport.center() + vec2(horizontal.clamp(-limit, limit), extent / 2.),
+            size,
+        );
         self.rect = self.pinned.translate(vec2(0., -offset));
         offset
     }
@@ -393,7 +500,14 @@ impl Surface<'_> {
         let layers = self.layers().map(|meta| (&self.scene.items[meta.0], meta));
         for (item, (index, area, pinned), phase) in crate::viewport::paint_order(self.scene, layers)
         {
-            editor.paint_layer(&canvas, &paint, area, self.scene, item, phase);
+            // Таймеры работают и вне кадра. Для составных групп оставляем выступающее содержимое.
+            if !item.layer.children().is_empty()
+                || item
+                    .visible_bounds
+                    .is_some_and(|bounds| canvas.screen(area, bounds).intersects(clip))
+            {
+                editor.paint_layer(&canvas, &paint, area, self.scene, item, phase);
+            }
             let layer = &item.layer;
             if pointer
                 .is_some_and(|p| picking::painted(self.scene, item, phase, canvas.world(area, p)))
@@ -407,9 +521,9 @@ impl Surface<'_> {
                 continue;
             }
             let Some(fired) = fired else { continue };
-            for event in &layer.interactions {
+            for (slot, event) in layer.interactions.iter().enumerate() {
                 if let Interaction::AfterDelay { delay_ms, action } = event
-                    && !fired.contains(&layer.id)
+                    && !fired.contains(&format!("{}:{slot}", layer.id))
                 {
                     let wait = f64::from(*delay_ms) / 1000. - elapsed;
                     if wait > 0. {
@@ -418,10 +532,33 @@ impl Surface<'_> {
                     } else if events.timer.is_none() {
                         events.timer = Some(Timeout {
                             board: board.layer.id.clone(),
-                            layer: layer.id.clone(),
+                            layer: format!("{}:{slot}", layer.id),
                             action: action.clone(),
                         });
                     }
+                }
+            }
+        }
+        if self.highlight {
+            for (index, area, _) in self.layers() {
+                let item = &self.scene.items[index];
+                if (!item.layer.click.is_none()
+                    || item
+                        .layer
+                        .interactions
+                        .iter()
+                        .any(|event| !matches!(event, Interaction::AfterDelay { .. })))
+                    && let Some(bounds) = item.visible_bounds
+                {
+                    let rect = canvas.screen(area, item.bounds);
+                    let corners = crate::viewport::composite::corners(rect, item.transform);
+                    paint.with_clip_rect(canvas.screen(area, bounds)).add(
+                        egui::Shape::convex_polygon(
+                            corners.to_vec(),
+                            crate::style::ACCENT.gamma_multiply(0.24),
+                            egui::Stroke::new(1., crate::style::ACCENT),
+                        ),
+                    );
                 }
             }
         }
@@ -430,6 +567,10 @@ impl Surface<'_> {
         }
         events
     }
+}
+
+fn flow_width(area: Rect) -> f32 {
+    (area.width() - 846.).clamp(94., 190.)
 }
 
 fn first_screen<'a>(page: &Page, scene: &'a Scene) -> Option<&'a str> {
@@ -506,19 +647,27 @@ impl Editor {
     }
 
     fn flow_menu(&self, ui: &mut Ui, player: &mut Player) {
-        let page = &self.view.state.document.pages[self.page];
+        let Some(surface) = self.preview_surface(&player.screen) else {
+            return;
+        };
+        let pages = &self.view.state.document.pages;
+        let page = &pages[surface.page];
         let flows = page.flows.iter().filter(|flow| {
-            self.view.scenes[self.page]
+            surface
+                .scene
                 .get(&flow.start)
                 .is_some_and(|item| item.viewer_screen(page))
         });
-        if flows.clone().next().is_none() {
-            return;
-        }
-        let start = player.history.first().map_or(&player.screen, |(id, _)| id);
+        let start = player
+            .history
+            .iter()
+            .rev()
+            .take_while(|(id, _)| surface.scene.get(id).is_some())
+            .last()
+            .map_or(&player.screen, |(id, _)| id);
         let current = flows.clone().find(|f| &f.start == start);
-        let label = current.map_or("Потоки", |f| &f.name);
-        let bounds = slot(ui.max_rect(), 138., 10., 190., 32.);
+        let label = current.map_or(&page.name, |f| &f.name);
+        let bounds = slot(ui.max_rect(), 138., 10., flow_width(ui.max_rect()), 32.);
         let mut menu = crate::section(ui, bounds, "flows");
         menu.spacing_mut().interact_size.y = bounds.height();
         egui::ComboBox::from_id_salt("start")
@@ -529,15 +678,31 @@ impl Editor {
                 for flow in flows {
                     let choice = egui::Button::selectable(current == Some(flow), &flow.name);
                     if ui.add(choice).clicked() {
-                        *player = Player::new(&flow.start);
+                        player.restart(&flow.start);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.weak("Страницы");
+                for (other, scene) in pages.iter().zip(&self.view.scenes) {
+                    if let Some(id) = start_screen(other, scene)
+                        && ui
+                            .selectable_label(other.id == page.id, &other.name)
+                            .clicked()
+                    {
+                        player.restart(id);
+                        ui.close();
                     }
                 }
             });
     }
 
     fn preview_surface(&self, id: &str) -> Option<Surface<'_>> {
-        let (page, scene, index) = self
-            .view
+        Self::preview_in(&self.view, id)
+    }
+
+    fn preview_in<'a>(view: &'a crate::worker::View, id: &str) -> Option<Surface<'a>> {
+        let (page, scene, index) = view
             .scenes
             .iter()
             .enumerate()
@@ -556,6 +721,7 @@ impl Editor {
             opacity: 1.,
             pinned: Rect::from_min_size(Pos2::ZERO, size),
             overflow: 0.,
+            highlight: false,
         })
     }
 
@@ -565,7 +731,7 @@ impl Editor {
         base: &mut Surface<'_>,
         viewport: Rect,
         pointer: Pos2,
-        wheel: f32,
+        wheel: Vec2,
     ) {
         for overlay in player.overlays.iter_mut().rev() {
             let Some(modal) = self.preview_surface(&overlay.target) else {
@@ -576,12 +742,16 @@ impl Editor {
                 || overlay.close_outside
                 || overlay.at(base, viewport, size).contains(pointer)
             {
+                let limit = ((size.x - viewport.width()) / 2.).max(0.);
+                overlay.horizontal = (overlay.horizontal + wheel.x).clamp(-limit, limit);
                 overlay.scroll =
-                    (overlay.scroll - wheel).clamp(0., (size.y - viewport.height()).max(0.));
+                    (overlay.scroll - wheel.y).clamp(0., (size.y - viewport.height()).max(0.));
                 return;
             }
         }
-        player.scroll = base.layout(viewport, player.scroll - wheel);
+        let limit = ((base.rect.width() - viewport.width()) / 2.).max(0.);
+        player.horizontal = (player.horizontal + wheel.x).clamp(-limit, limit);
+        player.scroll = base.layout(viewport, player.scroll - wheel.y, player.horizontal);
     }
 
     fn viewer_header(
@@ -592,14 +762,8 @@ impl Editor {
         menu_open: bool,
     ) -> Option<Click> {
         let area = ui.max_rect();
-        let title = slot(area, 334., 0., area.width() - 784., 52.);
-        ui.painter().with_clip_rect(title).text(
-            title.center(),
-            Align2::CENTER_CENTER,
-            &base.scene.items[base.index].layer.name,
-            font(14., true),
-            self.colors.text,
-        );
+        let page = &self.view.state.document.pages[base.page];
+        let chosen = base.boards(ui, page);
         let escape = !menu_open && ui.input(|i| i.key_pressed(Key::Escape));
         let back = ui
             .put(
@@ -620,14 +784,40 @@ impl Editor {
         {
             return None;
         }
-        let step = base.paging(ui, area, &self.view.state.document.pages[base.page]);
+        let step = base.paging(ui, area, page);
         Some(if back {
             Click::Back
+        } else if let Some(target) = chosen {
+            Click::Navigate {
+                target: Some(target),
+                page: None,
+                preserve_scroll: false,
+                animation: None,
+            }
         } else if menu_open {
             Click::None
         } else {
             step
         })
+    }
+
+    fn viewer_shortcuts(&mut self, ui: &Ui) {
+        let (fullscreen, theme) = ui.input(|i| {
+            let mods = i.modifiers;
+            let toggle = (mods == egui::Modifiers::SHIFT && i.key_pressed(Key::F))
+                || (mods == egui::Modifiers::ALT && i.key_pressed(Key::Enter));
+            (
+                (i.focused && toggle).then(|| !i.viewport().fullscreen.unwrap_or(false)),
+                i.focused && mods == egui::Modifiers::ALT && i.key_pressed(Key::M),
+            )
+        });
+        if let Some(full) = fullscreen {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(full));
+        }
+        if theme {
+            self.toggle_theme(ui.ctx());
+        }
     }
 
     pub(super) fn playback(&mut self, ui: &mut Ui) {
@@ -640,19 +830,24 @@ impl Editor {
             return;
         };
         if current != player.screen {
-            player = Player::new(current);
+            player.restart(current);
         }
         let area = ui.max_rect();
         let now = ui.input(|input| input.time);
         player.synchronize_pointer(ui, self.view.state.revision, now);
-        let menu_open = egui::Popup::is_any_open(ui.ctx());
-        let inspecting = player.inspection.is_some();
+        let menu_open = egui::Popup::is_any_open(ui.ctx()) || ui.ctx().egui_wants_keyboard_input();
+        let mode = player.mode();
         if player.link.is_none() {
+            if !menu_open {
+                self.viewer_shortcuts(ui);
+            }
             self.flow_menu(ui, &mut player);
         }
         if player.link.is_none() && self.actor.can_inspect() {
-            if inspecting && player.inspection.is_none() {
-                player.pause(now, None);
+            if let Some(previous) = mode
+                && player.inspection.is_none()
+            {
+                player.pause(now, previous, None);
             }
             if matches!(
                 self.dialog,
@@ -660,19 +855,38 @@ impl Editor {
             ) {
                 self.files(ui.ctx());
             }
-            player.mode_button(ui, now);
+            if let Some(tool) = player.mode_button(ui, now, menu_open, self.colors) {
+                if let Some(target) = self.preview_surface(player.inspected_screen()) {
+                    let page = self.view.state.document.pages[target.page].id.clone();
+                    self.go_to(&page);
+                    self.choose(tool);
+                    self.preferences.panels = true;
+                    self.canvas.select(player.inspected_screen(), false);
+                    self.zoom = Some(crate::Zoom::Selected);
+                }
+                ui.ctx().request_repaint();
+                return;
+            }
         }
         let screen = if player.inspection.is_some() {
             player.inspected_screen()
         } else {
             &player.screen
         };
-        let Some(mut base) = self.preview_surface(screen) else {
+        let view = std::sync::Arc::clone(&self.view);
+        let Some(mut base) = Self::preview_in(&view, screen) else {
             self.flash("Доска недоступна");
             ui.ctx().request_repaint();
             return;
         };
         let viewport = slot(area, 0., 52., area.width(), area.height() - 52.);
+        let visible = player
+            .mode()
+            .map_or(viewport, |mode| inspect::split(viewport, mode).0);
+        if player.link.is_none() {
+            player.zoom_menu(ui, visible, base.rect.size(), menu_open);
+        }
+        base.zoom = player.scale.factor(visible.size(), base.rect.size());
         ui.painter().rect_filled(viewport, 0, self.colors.well);
         if let Some(opened) = player.link.as_ref().map(|link| link.opened) {
             self.interact(ui, viewport, &mut player, &mut base, Click::None, opened);
@@ -687,15 +901,16 @@ impl Editor {
             if command.is_none() {
                 match self.handoff(ui, viewport, &mut base, state) {
                     Some(inspect::Result::Message(message)) => self.flash(message),
-                    Some(inspect::Result::Svg(page, id)) => self.copy_svg(ui.ctx(), page, vec![id]),
+                    Some(inspect::Result::Svg(page, ids)) => self.copy_svg(ui.ctx(), page, ids),
                     None => (),
                 }
             } else {
+                let previous = state.mode;
                 player.resume(now);
                 if command != Click::Back || player.overlays.pop().is_none() {
                     player.follow(self, command, now);
                 }
-                player.pause(now, None);
+                player.pause(now, previous, None);
                 ui.ctx().request_repaint();
             }
         } else {
@@ -714,9 +929,9 @@ impl Editor {
         now: f64,
     ) {
         let response = ui.interact(viewport, ui.scope_id().with("preview"), Sense::click());
-        player.scroll = base.layout(viewport, player.scroll);
-        let wheel = ui.input(|i| i.smooth_scroll_delta.y);
-        if wheel != 0.
+        player.scroll = base.layout(viewport, player.scroll, player.horizontal);
+        let wheel = ui.input(|i| i.smooth_scroll_delta);
+        if wheel != Vec2::ZERO
             && player.link.is_none()
             && player.animation.is_none()
             && let Some(pointer) = response.hover_pos()
@@ -729,6 +944,18 @@ impl Editor {
             return;
         }
         player.animation = None;
+        if player.highlights == Highlights::OnClick && response.clicked() && player.link.is_none() {
+            player.flash_until = now + 0.5;
+        }
+        base.highlight = match player.highlights {
+            Highlights::OnClick if now < player.flash_until => {
+                ui.ctx()
+                    .request_repaint_after(Duration::from_secs_f64(player.flash_until - now));
+                true
+            }
+            Highlights::Always => true,
+            _ => false,
+        };
         let mut events = base.show(self, ui, viewport, Some(&player.fired), elapsed);
         let pointer = ui
             .input(|i| i.pointer.hover_pos())
@@ -739,6 +966,7 @@ impl Editor {
                 return false;
             };
             modal.zoom = base.zoom;
+            modal.highlight = base.highlight;
             let size = modal.rect.size() * modal.zoom;
             modal.overflow = (size.y - viewport.height()).max(0.);
             overlay.scroll = overlay.scroll.min(modal.overflow);
@@ -761,7 +989,7 @@ impl Editor {
         if player.link.is_some() || !ui.input(|i| i.focused) {
             return;
         }
-        if (!events.click.is_none() || !events.press.is_none()) && response.hovered() {
+        if (!events.click.is_empty() || !events.press.is_empty()) && response.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         if command.is_none() && player.press_triggered(self, ui, &response, &mut events, now) {

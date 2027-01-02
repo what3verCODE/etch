@@ -3,11 +3,11 @@ mod scroll;
 mod viewer;
 
 use crate::document::Layer;
+use crate::document::Screens;
 pub use link::valid_url;
 use schemars::JsonSchema;
 pub use scroll::Scrolling;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 pub use viewer::{ViewerVisibility, boards};
 
 pub const DURATION_MS: std::ops::RangeInclusive<u32> = 1..=86_400_000;
@@ -114,7 +114,8 @@ pub enum Click {
     #[default]
     None,
     Navigate {
-        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         page: Option<String>,
         #[serde(default)]
@@ -123,11 +124,14 @@ pub enum Click {
         animation: Option<Animation>,
     },
     OpenOverlay {
-        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         page: Option<String>,
         #[serde(default)]
         placement: Placement,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relative_to: Option<String>,
         #[serde(default = "enabled")]
         background: bool,
         #[serde(default = "enabled")]
@@ -154,8 +158,9 @@ impl Click {
     #[must_use]
     pub fn target(&self) -> Option<&str> {
         match self {
-            Self::Navigate { target, .. } | Self::OpenOverlay { target, .. } => Some(target),
-            Self::CloseOverlay { target, .. } => target.as_deref(),
+            Self::Navigate { target, .. }
+            | Self::OpenOverlay { target, .. }
+            | Self::CloseOverlay { target, .. } => target.as_deref(),
             _ => None,
         }
     }
@@ -175,10 +180,18 @@ impl Click {
         }
     }
 
-    fn valid(&self, local: &str, screens: &HashMap<&str, &str>) -> bool {
+    fn valid(&self, local: &str, screens: &Screens) -> bool {
         if self
             .animation()
             .is_some_and(|animation| !animation.valid_for(self))
+        {
+            return false;
+        }
+        if let Self::OpenOverlay {
+            relative_to: Some(anchor),
+            ..
+        } = self
+            && !crate::document::valid_id(anchor)
         {
             return false;
         }
@@ -193,7 +206,13 @@ impl Click {
         }
         match self {
             Self::Navigate { target, page, .. } | Self::OpenOverlay { target, page, .. } => {
-                screens.get(target.as_str()).copied() == Some(page.as_deref().unwrap_or(local))
+                // Переход без цели можно донастроить позже. До этого он не принадлежит другой странице.
+                target.as_deref().map_or_else(
+                    || page.is_none(),
+                    |id| {
+                        screens.get(id).map(AsRef::as_ref) == Some(page.as_deref().unwrap_or(local))
+                    },
+                )
             }
             Self::CloseOverlay { target, .. } => target
                 .as_ref()
@@ -207,6 +226,7 @@ impl Click {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Interaction {
+    Click { action: Click },
     MouseEnter { action: Click },
     MouseLeave { action: Click },
     MousePress { action: Click },
@@ -218,7 +238,8 @@ impl Interaction {
     #[must_use]
     pub const fn action(&self) -> &Click {
         match self {
-            Self::MouseEnter { action }
+            Self::Click { action }
+            | Self::MouseEnter { action }
             | Self::MouseLeave { action }
             | Self::MousePress { action }
             | Self::MouseOver { action }
@@ -228,7 +249,8 @@ impl Interaction {
 
     pub const fn action_mut(&mut self) -> &mut Click {
         match self {
-            Self::MouseEnter { action }
+            Self::Click { action }
+            | Self::MouseEnter { action }
             | Self::MouseLeave { action }
             | Self::MousePress { action }
             | Self::MouseOver { action }
@@ -238,36 +260,29 @@ impl Interaction {
 }
 
 impl Layer {
-    pub(crate) fn validate_prototype(
-        &self,
-        page: &str,
-        screens: &HashMap<&str, &str>,
-    ) -> Result<(), String> {
+    /// Возвращает только опоры оверлеев, сохраняя ссылки на доски назначения.
+    pub fn overlay_anchors_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        std::iter::once(&mut self.click)
+            .chain(self.interactions.iter_mut().map(Interaction::action_mut))
+            .filter_map(|action| match action {
+                Click::OpenOverlay { relative_to, .. } => relative_to.as_mut(),
+                _ => None,
+            })
+    }
+
+    pub(crate) fn validate_prototype(&self, page: &str, screens: &Screens) -> Result<(), String> {
         if !self.click.valid(page, screens) {
             return Err(format!("invalid prototype action on layer {}", self.id));
         }
-        let mut events = [false; 5];
         for interaction in &self.interactions {
-            let index = match interaction {
-                Interaction::MouseEnter { .. } => 0,
-                Interaction::MouseLeave { .. } => 1,
-                Interaction::AfterDelay { delay_ms, .. } if DURATION_MS.contains(delay_ms) => 2,
-                Interaction::MousePress { .. } => 3,
-                Interaction::MouseOver { .. } => 4,
-                Interaction::AfterDelay { .. } => {
-                    return Err(format!("invalid timer on {}", self.id));
-                }
-            };
-            if events[index]
-                || interaction.action().is_none()
-                || !interaction.action().valid(page, screens)
+            if let Interaction::AfterDelay { delay_ms, .. } = interaction
+                && !DURATION_MS.contains(delay_ms)
             {
-                return Err(format!(
-                    "invalid or duplicate prototype event on {}",
-                    self.id
-                ));
+                return Err(format!("invalid timer on {}", self.id));
             }
-            events[index] = true;
+            if interaction.action().is_none() || !interaction.action().valid(page, screens) {
+                return Err(format!("invalid prototype event on {}", self.id));
+            }
         }
         Ok(())
     }
@@ -277,6 +292,25 @@ impl Layer {
 mod tests {
     use crate::{document::Document, edit::Operation};
     use serde_json::json;
+
+    #[test]
+    fn overlays_inherited_from_a_button_follow_its_instance() {
+        let ops: Vec<Operation> = serde_json::from_value(json!([
+            {"op":"set","id":"board","fields":{"component":{"type":"main","id":"button"},
+            "click":{"action":"open_overlay","target":"event","page":"posters","relative_to":"board"}}},
+            {"op":"instantiate","id":"copy","component":"button","parent":"sample","x":400,"y":0}
+        ])).expect("operations");
+        let doc = Document::starter()
+            .apply(&ops)
+            .expect("instantiate")
+            .document;
+        let scene = crate::scene::Scene::for_document(&doc, &doc.pages[1]).expect("scene");
+        let layer = &scene.get("copy").expect("linked button").layer;
+        assert!(
+            matches!(&layer.click, super::Click::OpenOverlay {relative_to: Some(anchor), ..} if anchor == "copy")
+        );
+        assert_eq!(layer.click.target(), Some("event"));
+    }
 
     #[test]
     fn animated_navigation_and_toggling_round_trip_in_the_same_edit() {
@@ -346,7 +380,7 @@ mod tests {
         assert_eq!(doc.revert(&undone.inverse).expect("redo").document, opened);
         for event in ["mouse_press", "mouse_over"] {
             let valid = json!({"event":event,"action":{"action":"back"}});
-            assert!(apply(json!([valid, valid])).is_err());
+            assert!(apply(json!([valid, valid])).is_ok());
             for invalid in [
                 json!({"action":"none"}),
                 json!({"action":"navigate","target":"missing"}),

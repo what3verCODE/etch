@@ -1,0 +1,46 @@
+{
+  "normal": {
+    "line": {
+      "$type": "borderWidth",
+      "$value": "3px"
+    },
+    "other": {
+      "$type": "borderWidth",
+      "$value": "8px"
+    }
+  },
+  "compact": {
+    "line": {
+      "$type": "borderWidth",
+      "$value": "13px"
+    },
+    "other": {
+      "$type": "borderWidth",
+      "$value": "9px"
+    }
+  },
+  "$themes": [
+    {
+      "id": "00000000-0000-4040-8040-000000000001",
+      "name": "Normal",
+      "group": "Density",
+      "selectedTokenSets": {
+        "normal": "enabled"
+      }
+    },
+    {
+      "id": "00000000-0000-4040-8040-000000000002",
+      "name": "Compact",
+      "group": "Density",
+      "selectedTokenSets": {
+        "compact": "enabled"
+      }
+    }
+  ],
+  "$metadata": {
+    "tokenSetOrder": [
+      "normal",
+      "compact"
+    ]
+  }
+}

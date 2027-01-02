@@ -150,12 +150,13 @@ impl Store {
                 .and_then(|json| serde_json::from_str::<Header>(json).ok());
             let header = if let Some(header) = cached.filter(|h| h.current(sequence)) {
                 header
+            } else if mode == Load::Verify {
+                // Проверяем всю историю до переноса в пустую базу, включая старые версии и отмену.
+                Header::from(&self.verify_history(&id, sequence)?)
             } else {
-                // Older writers append only to the journal. Recover one file at a time.
+                // Старые клиенты дописывают только журнал. Восстанавливаем каталог по одному файлу.
                 let header = Header::from(&self.at(&id, sequence)?);
-                if mode == Load::Open {
-                    self.save_header(&id, &header)?;
-                }
+                self.save_header(&id, &header)?;
                 header
             };
             documents.insert(

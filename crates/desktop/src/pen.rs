@@ -1,20 +1,22 @@
 //! Vector tools keep their drag previews private to the window. Each release is one edit.
+mod bending;
 mod drawing;
 mod editing;
 mod paint;
+mod segment;
 mod selection;
 
 use crate::{Editor, Tool};
 use eframe::egui::{CursorIcon, Key, Modifiers, Pos2, Response, Ui};
 use etch_core::{
-    document::{Kind, Page},
+    document::Page,
     scene::Scene,
     vector::{Contour, Control, Node, NodeId, PathEdit, Vector},
 };
 use kurbo::Point;
 use num_traits::ToPrimitive as _;
 pub use selection::Selection;
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
 pub enum Mode {
     Draw(Drawing),
@@ -33,12 +35,21 @@ pub struct Editing {
     id: String,
     base: u64,
     source: Arc<Vector>,
-    selected: BTreeSet<NodeId>,
+    selected: selection::Parts,
+    marker: Option<Point>,
     drag: Option<Drag>,
+}
+
+enum Change {
+    Nodes(PathEdit),
+    RemoveSegments(Vec<NodeId>),
+    Bend(bending::Bend),
 }
 
 enum Drag {
     Node(NodeDrag),
+    Segment(segment::Segment),
+    Bend(bending::Bend),
     Area(selection::Marquee),
 }
 
@@ -65,6 +76,22 @@ struct Input {
     tolerance: f64,
 }
 
+impl Input {
+    /// Захват участка и изгиб начинаются после смещения на пять экранных пикселей.
+    fn drag_target(&self, start: Pos2, pixels: bool, zoom: f32, dragging: bool) -> Option<Point> {
+        let snapped = |pos: Pos2| {
+            let at = Point::new(f64::from(pos.x), f64::from(pos.y));
+            if pixels {
+                drawing::snap_pixel(at, f64::from(zoom))
+            } else {
+                at
+            }
+        };
+        let current = snapped(self.world);
+        (dragging || snapped(start).distance(current) * f64::from(zoom) >= 5.).then_some(current)
+    }
+}
+
 fn point(pt: Point) -> (f32, f32) {
     (
         pt.x.to_f32().unwrap_or_default(),
@@ -79,14 +106,15 @@ impl Editor {
             && self.actor.can_edit()
             && self.view.state.document.pages[self.page].library.is_none()
             && item.visible_bounds.is_some()
-            && let Kind::Path { path } = &item.layer.kind
+            && let Ok(path) = item.layer.node_path()
         {
             self.canvas.cancel();
             self.canvas.path = Some(Mode::Edit(Editing {
                 id: item.layer.id.clone(),
                 base: self.view.state.revision,
-                source: Arc::clone(path),
-                selected: BTreeSet::new(),
+                source: path,
+                selected: selection::Parts::default(),
+                marker: None,
                 drag: None,
             }));
         } else {
@@ -139,7 +167,7 @@ impl Editor {
             Some(Mode::Edit(mut edit)) => {
                 let Some(item) = scene
                     .get(&edit.id)
-                    .filter(|item| !item.locked && matches!(item.layer.kind, Kind::Path { .. }))
+                    .filter(|item| !item.locked && item.layer.can_edit_nodes())
                 else {
                     return true;
                 };
@@ -148,7 +176,7 @@ impl Editor {
                 }
                 let (x, y) = item.local(world);
                 input.point = Point::new(f64::from(x), f64::from(y));
-                let action = if self.pending.is_some() {
+                let action = if self.pending.is_some() || (!over && input.phase == Phase::Hover) {
                     edit.cancel_drag();
                     None
                 } else {

@@ -1,3 +1,5 @@
+mod update;
+mod variants;
 use crate::{After, Editor, Library, Zoom, actions::duplicate};
 use eframe::egui::{self, Ui};
 use etch_core::{
@@ -19,11 +21,30 @@ pub(super) fn title(layer: &Layer, definition: &Definition) -> String {
 
 fn caption<'a>(layer: &'a Layer, definition: &Definition) -> Cow<'a, str> {
     let mut name = Cow::Borrowed(layer.name.as_str());
-    for value in definition.properties.values() {
+    for (_, value) in definition.ordered_properties() {
         name.to_mut().push_str(" · ");
         name.to_mut().push_str(value);
     }
     name
+}
+
+fn binary<'a>(
+    options: &std::collections::BTreeMap<&str, &'a Definition>,
+) -> Option<(&'a Definition, &'a Definition)> {
+    if options.len() != 2 {
+        return None;
+    }
+    let mut pairs = options.iter();
+    let (a, first) = pairs.next()?;
+    let (b, second) = pairs.next()?;
+    match (
+        a.trim().to_ascii_lowercase().as_str(),
+        b.trim().to_ascii_lowercase().as_str(),
+    ) {
+        ("on", "off") | ("yes", "no") | ("true", "false") => Some((first, second)),
+        ("off", "on") | ("no", "yes") | ("false", "true") => Some((second, first)),
+        _ => None,
+    }
 }
 
 fn define(id: &str, definition: Definition) -> Operation {
@@ -100,15 +121,31 @@ impl Editor {
             })
             .count()
             .max(1);
-        let mut copy = duplicate(&item.layer, true);
+        let mut copy = duplicate(&item.layer);
         let next = Arc::make_mut(&mut copy);
         let Component::Main(variant) = &mut next.component else {
             return;
         };
         variant.variant_group = Some(group);
-        variant
-            .properties
-            .insert("Вариант".into(), (count + 1).to_string());
+        let key = variant
+            .ordered_properties()
+            .last()
+            .map_or_else(|| "Вариант".to_owned(), |(k, _)| k.clone());
+        let mut number = count + 1;
+        while self
+            .view
+            .components
+            .mains
+            .values()
+            .filter_map(|m| m.component.definition())
+            .any(|d| {
+                d.variant_group == variant.variant_group
+                    && d.properties.get(&key) == Some(&number.to_string())
+            })
+        {
+            number += 1;
+        }
+        variant.properties.insert(key, number.to_string());
         next.bounds.x = item.layer.bounds.x + item.layer.bounds.width + 32.;
         next.bounds.y = item.layer.bounds.y;
         let id = next.id.clone();
@@ -131,7 +168,16 @@ impl Editor {
             (x - bounds.width / 2.).round(),
             (y - bounds.height / 2.).round(),
         );
-        self.place_component(view.state.revision, component, parent, origin);
+        self.place_component(view.state.revision, component, parent, None, origin);
+    }
+
+    pub(crate) fn reveal_original(&mut self, component: &str) {
+        let view = Arc::clone(&self.view);
+        if let Some(main) = view.components.mains.get(component) {
+            self.reveal_source(&main.id);
+        } else {
+            self.flash("В этой версии библиотеки нет оригинала");
+        }
     }
 
     fn reveal_source(&mut self, id: &str) {
@@ -205,6 +251,14 @@ impl Editor {
                 format!("Оригинал {name}"),
             )
         });
+        if editable && definition.library.is_none() {
+            source.context_menu(|ui| {
+                if ui.button("Дублировать компонент").clicked() {
+                    self.duplicate_main(main);
+                    ui.close();
+                }
+            });
+        }
         let tip = if draggable {
             if source.is_pointer_button_down_on()
                 && ui.input(|input| input.pointer.primary_pressed())
@@ -229,7 +283,9 @@ impl Editor {
         }
     }
 
-    fn variant_controls(&mut self, ui: &mut Ui, layer: &Layer, info: &Definition) {
+    /// Переключение доступно по полному имени и любому свойству варианта.
+    fn variant_controls(&mut self, ui: &mut Ui, item: &Item, info: &Definition) {
+        let layer = &item.layer;
         let Some(group) = &info.variant_group else {
             return;
         };
@@ -240,7 +296,7 @@ impl Editor {
             .get(&info.id)
             .map_or_else(|| layer.name.clone(), |main| title(main, info));
         let mut next = None;
-        egui::ComboBox::from_id_salt(("variant", &layer.id))
+        let action = egui::ComboBox::from_id_salt(("variant", &layer.id))
             .width(ui.available_width())
             .selected_text(selected)
             .show_ui(ui, |ui| {
@@ -255,16 +311,26 @@ impl Editor {
                         next = Some(id);
                     }
                 }
-            });
-        if info.properties.len() > 1 {
-            for (key, value) in &info.properties {
+            })
+            .response;
+        action.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::ComboBox, action.enabled(), "Вариант компонента")
+        });
+        for (key, value) in info.ordered_properties() {
+            let options = view.components.variant_options(info, key);
+            if let Some((on, off)) = binary(&options) {
+                let mut enabled = on.id == info.id;
+                if ui.checkbox(&mut enabled, key).changed() {
+                    next = Some(if enabled { &on.id } else { &off.id });
+                }
+            } else if info.properties.len() > 1 {
                 ui.horizontal(|ui| {
                     ui.label(key);
                     egui::ComboBox::from_id_salt(("variant", &layer.id, key))
                         .width(ui.available_width())
                         .selected_text(value)
                         .show_ui(ui, |ui| {
-                            for (name, variant) in view.components.variant_options(info, key) {
+                            for (name, variant) in options {
                                 if ui.selectable_label(name == value, name).clicked() {
                                     next = Some(&variant.id);
                                 }
@@ -287,6 +353,13 @@ impl Editor {
         }
     }
 
+    /// На текущей копии остаются доступны те же команды и во время поиска замены.
+    pub(super) fn component_menu(&mut self, ui: &mut Ui, item: &Item, scene: &Scene, page: &Page) {
+        let menu = ui.menu_button("⋮", |ui| self.component_commands(ui, item, scene, page));
+        menu.response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Меню компонента"));
+    }
+
     pub(super) fn component_controls(&mut self, ui: &mut Ui, item: &Item, scene: &Scene) {
         let view = Arc::clone(&self.view);
         let layer = &item.layer;
@@ -303,52 +376,21 @@ impl Editor {
                         self.add_variant(item, definition, scene, page);
                     }
                 });
-                for (key, value) in &definition.properties {
-                    ui.horizontal(|ui| {
-                        ui.label(key);
-                        if let Some((base, new_value)) =
-                            self.inspector
-                                .field(ui, (&layer.id, key), value, view.state.revision)
-                        {
-                            let mut next = definition.as_ref().clone();
-                            next.properties.insert(key.clone(), new_value);
-                            self.edit_at(
-                                base,
-                                "Название варианта",
-                                vec![define(&layer.id, next)],
-                                After::Stay,
-                            );
-                        }
-                    });
-                }
+                self.definition_fields(ui, layer, definition);
             }
-            Component::Instance {
-                source, overrides, ..
-            } => {
-                ui.colored_label(
-                    self.colors.accent,
-                    format!("ЭКЗЕМПЛЯР    ·    {}", overrides.len()),
-                );
-                if let Some(info) = view.components.definition_for(layer) {
-                    self.variant_controls(ui, layer, info);
-                }
+            Component::Instance { .. } => {
+                let Some(info) = view.components.definition_for(layer) else {
+                    return;
+                };
                 ui.horizontal(|ui| {
-                    if ui.button("Оригинал").clicked() {
-                        self.reveal_source(source);
-                    }
-                    if ui.button("Сбросить").clicked() {
-                        self.edit(
-                            "Сбросить изменения",
-                            vec![Operation::ResetOverrides {
-                                id: layer.id.clone(),
-                            }],
-                            After::Stay,
-                        );
-                    }
-                    if ui.button("Отвязать").clicked() {
-                        self.component_action(scene, page, true);
-                    }
+                    ui.colored_label(self.colors.accent, "КОМПОНЕНТ");
+                    ui.weak("Копия");
                 });
+                ui.horizontal(|ui| {
+                    self.swap_button(ui, &[item]);
+                    self.component_menu(ui, item, scene, page);
+                });
+                self.variant_controls(ui, item, info);
             }
         }
         ui.separator();

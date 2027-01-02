@@ -4,7 +4,7 @@ use etch_core::{
     document::{Kind, Layer, new_id},
     edit::{Operation, Properties},
     scene::Scene,
-    text::{Align, Decoration, Growth, LetterCase, TextOptions, Typography, VerticalAlign},
+    text::{TextOptions, Typography},
 };
 use std::sync::Arc;
 
@@ -48,8 +48,9 @@ impl Editor {
         let Kind::Text { ranges, .. } = &layer.kind else {
             return;
         };
+        let command = crate::style::keys(ui, egui::Modifiers::COMMAND);
         if ui.add_enabled(self.inline.is_none(),egui::Button::new("Оформить фрагмент"))
-            .on_hover_text("Выдели часть текста на холсте. Ctrl+B — жирный, Ctrl+I — курсив. Ctrl+Enter сохраняет, Esc отменяет.")
+            .on_hover_text(format!("Выдели фрагмент или поставь каретку для следующего ввода. {command}+B — жирный, {command}+I — курсив. Enter — новая строка, Esc — завершить ввод, {command}+Z — отменить правку."))
             .clicked() {
             self.start_text();
         }
@@ -195,6 +196,11 @@ impl Editor {
                 style.family, style.size, style.weight
             ))
             .clicked()
+            && !self.apply_text_asset(
+                ui.ctx(),
+                scene,
+                crate::text_edit::Change::Typography(id.to_owned(), Arc::clone(style)),
+            )
         {
             self.apply_typography(scene, id);
         }
@@ -257,7 +263,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn text_options(&mut self, ui: &mut Ui, layer: &Layer, options: &TextOptions) {
+    pub(super) fn typography_link(&mut self, ui: &mut Ui, layer: &Layer, options: &TextOptions) {
         let mut next = options.clone();
         if let Some(id) = &options.style
             && let Some(style) = self.view.state.document.typographies.get(id)
@@ -275,59 +281,6 @@ impl Editor {
                     .on_hover_text(format!("{name} · {id}"));
             });
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut next.align, Align::Left, "Слева");
-            ui.selectable_value(&mut next.align, Align::Center, "По центру");
-            ui.selectable_value(&mut next.align, Align::Right, "Справа");
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut next.vertical_align, VerticalAlign::Top, "Вверху");
-            ui.selectable_value(
-                &mut next.vertical_align,
-                VerticalAlign::Center,
-                "Посередине",
-            );
-            ui.selectable_value(&mut next.vertical_align, VerticalAlign::Bottom, "Внизу");
-        });
-        ui.horizontal(|ui| {
-            ui.toggle_value(&mut next.italic, egui::RichText::new(" I ").italics())
-                .on_hover_text("Курсив");
-            for (value, letter, tip) in [
-                (
-                    Decoration::Underline,
-                    egui::RichText::new(" U ").underline(),
-                    "Подчёркнутый",
-                ),
-                (
-                    Decoration::Strikethrough,
-                    egui::RichText::new(" S ").strikethrough(),
-                    "Зачёркнутый",
-                ),
-            ] {
-                let selected = next.decoration == value;
-                if ui
-                    .selectable_label(selected, letter)
-                    .on_hover_text(tip)
-                    .clicked()
-                {
-                    next.decoration = if selected { Decoration::None } else { value };
-                }
-            }
-            egui::ComboBox::from_id_salt("case")
-                .width(110.)
-                .selected_text("Регистр")
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut next.case, LetterCase::None, "Исходный");
-                    ui.selectable_value(&mut next.case, LetterCase::Uppercase, "ВЕРХНИЙ");
-                    ui.selectable_value(&mut next.case, LetterCase::Lowercase, "нижний");
-                    ui.selectable_value(&mut next.case, LetterCase::Capitalize, "С Заглавной");
-                });
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut next.growth, Growth::Fixed, "Фикс.");
-            ui.selectable_value(&mut next.growth, Growth::AutoWidth, "Автоширина");
-            ui.selectable_value(&mut next.growth, Growth::AutoHeight, "Автовысота");
-        });
         if next != *options {
             self.set(
                 &layer.id,

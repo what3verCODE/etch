@@ -6,6 +6,7 @@ use etch_core::{
     document::{Kind, Layer, rgb},
     edit::{Operation, Properties},
     layout::Sizing,
+    scene::Item,
     text::Growth,
     tokens::Slot,
 };
@@ -46,7 +47,7 @@ fn unchanged(previous: &Layer, current: &Layer, key: &str) -> bool {
 
 fn displayed<'a>(layer: &'a Layer, key: &str, preview: Option<Frame>) -> Option<Value<'a>> {
     let bounds = preview.map_or(layer.bounds, |frame| frame.bounds);
-    let shape = !matches!(layer.kind, Kind::Group { .. } | Kind::SvgDefinitions)
+    let shape = !matches!(layer.kind, Kind::Group { .. } | Kind::SvgDefinitions { .. })
         || layer.combination.is_boolean();
     let fill = shape && !matches!(layer.kind, Kind::Image { .. });
     let stroke = shape && !matches!(layer.kind, Kind::Text { .. });
@@ -70,8 +71,10 @@ fn displayed<'a>(layer: &'a Layer, key: &str, preview: Option<Frame>) -> Option<
             return Some(Value::Text(&layer.fill));
         }
         "Заливка, %" if fill => layer.fill_opacity * 100.,
-        "Цвет обводки" if stroke => return Some(Value::Text(&layer.stroke.color)),
-        "Толщина" if stroke => layer.stroke.width,
+        "Цвет обводки" if stroke && layer.stroke.solid_color() => {
+            return Some(Value::Text(&layer.stroke.color));
+        }
+        "Толщина" if stroke && layer.stroke.sides.is_none() => layer.stroke.width,
         "Обводка, %" if stroke => layer.stroke.opacity * 100.,
         _ => {
             let Kind::Text {
@@ -188,6 +191,7 @@ impl Editor {
         scene: &Scene,
     ) {
         ui.label(format!("Выбрано слоёв   {}", self.canvas.selection.len()));
+        self.swap_button(ui, &targets.items);
         let selection = IdSalt::new(&self.canvas.selection);
         ui.push_id(selection, |ui| {
             section_title(ui, "РАЗМЕРЫ И ПОЛОЖЕНИЕ");
@@ -209,6 +213,7 @@ impl Editor {
             });
             self.common_field(ui, targets, "Угол, °");
             self.resize_controls(ui, &targets.items, targets.managed);
+            self.selected_layout_controls(ui, &targets.items, scene);
             self.common_field(ui, targets, "Радиус");
             ui.separator();
             for key in ["Непрозрачность, %", "Цвет заливки", "Заливка, %"]
@@ -236,6 +241,45 @@ impl Editor {
                 }
             }
         });
+    }
+
+    /// При одновременной правке сравниваем каждое исходное поле, включая разные значения и привязки.
+    pub(in crate::panels) fn selected_layout_input<T: PartialEq + ToString>(
+        &mut self,
+        ui: &mut Ui,
+        items: &[&Item],
+        key: &str,
+        slot: Option<Slot>,
+        read: impl Fn(&Layer) -> Option<T>,
+    ) -> Option<String> {
+        let (head, others) = items.split_first()?;
+        let initial = read(&head.layer);
+        let current = others
+            .iter()
+            .all(|item| read(&item.layer) == initial)
+            .then(|| initial.as_ref().map_or_default(ToString::to_string));
+        if others.is_empty() {
+            return self.layout_input(ui, head, key, current.as_deref().unwrap_or_default(), slot);
+        }
+        let revision = self.view.state.revision;
+        let draft =
+            self.inspector
+                .entry(ui, ("selection", key), current.as_deref(), revision, items)?;
+        if draft.base != revision
+            && (draft.layers.len() != items.len()
+                || draft.layers.iter().zip(items).any(|(before, item)| {
+                    read(before) != read(&item.layer)
+                        || slot.is_some_and(|slot| {
+                            before.bindings.get(&slot) != item.layer.bindings.get(&slot)
+                        })
+                }))
+        {
+            self.error = Some(format!(
+                "Поле «{key}» уже изменилось. Проверь новые значения."
+            ));
+            return None;
+        }
+        Some(draft.value)
     }
 
     fn common_field(&mut self, ui: &mut Ui, targets: &Targets<'_>, key: &str) {

@@ -6,7 +6,7 @@ use eframe::egui::{
     emath::RectTransform, pos2, vec2,
 };
 use etch_core::{
-    document::{Bounds, Kind, Layer},
+    document::{Bounds, Layer},
     edit::{Operation, Properties},
     media::{Crop, Fit},
 };
@@ -19,6 +19,7 @@ pub struct Form {
     layer_size: Vec2,
     source: Vec2,
     region: Rect,
+    initial: Rect,
     drag: Option<Drag>,
     preserve: bool,
 }
@@ -61,8 +62,8 @@ impl Form {
                 .is_some_and(|item| {
                     !item.locked
                         && size(item.bounds) == self.layer_size
-                        && matches!(&item.layer.kind, Kind::Image {asset, fit}
-                        if asset == &self.asset && *fit == self.original)
+                        && item.layer.fill_images().next()
+                            == Some((self.asset.as_str(), self.original))
                 })
     }
 
@@ -250,7 +251,7 @@ impl Form {
             )
             .clicked()
         {
-            if self.original != Fit::Crop(crop) {
+            if self.region != self.initial && self.original != Fit::Crop(crop) {
                 editor.image_fit(&self.layer, Fit::Crop(crop));
             }
             return true;
@@ -261,14 +262,31 @@ impl Form {
 
 impl Editor {
     pub(crate) fn open_crop(&mut self, layer: &Layer, asset: &str, fit: Fit) {
-        let [width, height] = self.view.state.document.images[asset].dimensions();
+        let photo = &self.view.state.document.images[asset];
+        let [width, height] = photo.dimensions();
         let source = vec2(width, height);
         let layer_size = size(layer.bounds);
-        let region = if let Fit::Crop(crop) = fit {
-            let bounds = crop.bounds();
-            Rect::from_min_size(pos2(bounds.x, bounds.y), size(bounds))
-        } else {
-            cover(layer_size, source)
+        let bounds = Bounds::new(0., 0., layer_size.x, layer_size.y);
+        let region = match fit {
+            Fit::Crop(crop) => {
+                let area = crop.bounds();
+                Rect::from_min_size(pos2(area.x, area.y), size(area))
+            }
+            Fit::Cover => cover(layer_size, source),
+            Fit::Window { .. } => {
+                let image = photo.frame(bounds, fit);
+                let unit = Rect::from_min_size(Pos2::ZERO, Vec2::ONE);
+                fit.destination(bounds)
+                    .intersect(bounds)
+                    .map_or(unit, |area| {
+                        let picture = Rect::from_min_size(pos2(image.x, image.y), size(image));
+                        let visible = Rect::from_min_size(pos2(area.x, area.y), size(area));
+                        RectTransform::from_to(picture, unit)
+                            .transform_rect(visible)
+                            .intersect(unit)
+                    })
+            }
+            Fit::Contain | Fit::Stretch => Rect::from_min_size(Pos2::ZERO, Vec2::ONE),
         };
         let scale = region.size() * source / layer_size;
         let preserve = (scale.x / scale.y - 1.).abs() < 0.0001;
@@ -280,6 +298,7 @@ impl Editor {
             layer_size,
             source,
             region,
+            initial: region,
             drag: None,
             preserve,
         })));

@@ -20,11 +20,25 @@ impl Layer {
     /// Clipping uses only the body. A board's border may paint outside its
     /// frame without making any part of its children visible there.
     pub(crate) fn hits_primitive(&self, bounds: Bounds, pos: (f32, f32), clip: bool) -> bool {
-        let body = self.within(bounds, pos, 0., false);
-        if clip || self.strokes().all(|stroke| stroke.width <= 0.) {
+        // У вышедшей за рамку подписи выбираются строки, включая видимую часть над и под рамкой.
+        let body = if !clip && self.text_overflow(bounds).is_some() {
+            self.positioned_lines().is_some_and(|lines| {
+                lines.iter().any(|line| {
+                    let area = line.area(bounds);
+                    !line.text.trim().is_empty()
+                        && pos.0 >= area.x
+                        && pos.0 <= area.x + area.width
+                        && pos.1 >= area.y
+                        && pos.1 <= area.y + area.height
+                })
+            })
+        } else {
+            self.within(bounds, pos, 0., false)
+        };
+        if clip || self.strokes().all(|stroke| !stroke.has_width()) {
             return body;
         }
-        if body && (!matches!(self.kind, Kind::Rectangle | Kind::Ellipse) || self.has_fill()) {
+        if body && (!matches!(self.kind, Kind::Rectangle | Kind::Ellipse) || self.hits_fill()) {
             return true;
         }
         self.hits_border(bounds, pos)
@@ -32,8 +46,12 @@ impl Layer {
 
     fn hits_border(&self, bounds: Bounds, pos: (f32, f32)) -> bool {
         self.visible_strokes().any(|stroke| {
-            if stroke.opacity <= 0. {
+            if stroke.glyphs || stroke.opacity <= 0. {
                 return false;
+            }
+            let point = Point::new(f64::from(pos.0), f64::from(pos.1));
+            if let Some(hit) = stroke.hits_band(self, bounds, point) {
+                return hit;
             }
             // Increasing both radii by the same amount gives the parallel
             // curve only for circles. For ellipses, measure from the actual

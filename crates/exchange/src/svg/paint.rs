@@ -7,11 +7,27 @@ use etch_core::document::Stroke;
 use etch_core::document::{Kind, Layer, Pattern};
 use svgtypes::{Color, Paint, PaintFallback};
 
-pub(super) fn rgb(value: Color) -> String {
+#[derive(Clone, Copy)]
+pub(super) enum Trace {
+    Single,
+    Double,
+    Band([f32; 4], Option<Pattern>),
+}
+
+#[derive(Clone, Copy)]
+enum PaintSource {
+    Fill,
+    Stroke,
+    Band,
+}
+
+/// Собирает непрозрачный цвет слоя. Прозрачность хранится отдельно.
+pub fn rgb(value: Color) -> String {
     format!("#{:02X}{:02X}{:02X}", value.red, value.green, value.blue)
 }
 
-pub(super) fn opacity(raw: Option<&str>) -> Result<f32, String> {
+/// Разбирает долю или процент, ограничивая значение диапазоном SVG.
+pub fn opacity(raw: Option<&str>) -> Result<f32, String> {
     let Some(value) = raw else { return Ok(1.) };
     let (n, scale) = value
         .strip_suffix('%')
@@ -40,24 +56,49 @@ pub(super) fn solid(style: &Style<'_>, value: &str) -> Result<Option<Color>, Str
     }
 }
 
+impl PaintSource {
+    /// Обводка с разными сторонами хранится в SVG как заливка замкнутой полосы.
+    const fn fields(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Fill => ("fill", "fill-opacity", "black"),
+            Self::Stroke => ("stroke", "stroke-opacity", "none"),
+            Self::Band => ("fill", "fill-opacity", "none"),
+        }
+    }
+}
+
 impl Import<'_> {
-    fn fill(
+    /// Разрешает цвет или градиент с резервным цветом в системе координат исходной фигуры.
+    fn pigment(
         &mut self,
         node: Element<'_>,
         style: &Style<'_>,
         space: Space,
-        layer: &mut Layer,
-    ) -> Result<(), String> {
-        let value = style.get("fill").unwrap_or("black");
+        layer: &Layer,
+        source: PaintSource,
+    ) -> Result<Option<etch_core::gradient::Fill>, String> {
+        use etch_core::gradient::{Fill, Gradient};
+        let (key, alpha, default) = source.fields();
+        let value = style.get(key).unwrap_or(default);
+        let alpha = style.get(alpha);
         let color = if let Ok(Paint::FuncIRI(id, fallback)) = Paint::from_str(value) {
-            match self.gradient(id, space, layer) {
+            let paint = if matches!(source, PaintSource::Fill) && !layer.supports_gradient() {
+                Err("К этому слою нельзя применить градиент SVG".into())
+            } else {
+                self.gradient(id, space, layer)
+            };
+            match paint {
                 Ok(gradient) => {
-                    if let Some(first) = gradient.ramp().and_then(|r| r.stops.first()) {
-                        layer.fill.clone_from(&first.color);
-                    }
-                    layer.fill_opacity = opacity(style.get("fill-opacity"))?;
-                    layer.gradient = gradient;
-                    return Ok(());
+                    let first = gradient
+                        .ramp()
+                        .and_then(|r| r.stops.first())
+                        .ok_or("Пустой градиент SVG")?;
+                    return Ok(Some(Fill {
+                        image: None,
+                        color: first.color.clone(),
+                        opacity: opacity(alpha)?,
+                        gradient,
+                    }));
                 }
                 Err(reason) => {
                     self.report.warn(node, &reason);
@@ -77,14 +118,13 @@ impl Import<'_> {
                 }
             }
         };
-        if let Some(color) = color {
-            layer.fill = rgb(color);
-            layer.fill_opacity =
-                opacity(style.get("fill-opacity"))? * f32::from(color.alpha) / 255.;
-        } else {
-            layer.fill_opacity = 0.;
-        }
-        Ok(())
+        let Some(color) = color else { return Ok(None) };
+        Ok(Some(Fill {
+            image: None,
+            color: rgb(color),
+            opacity: opacity(alpha)? * f32::from(color.alpha) / 255.,
+            gradient: Gradient::None,
+        }))
     }
 
     pub(super) fn paint(
@@ -115,15 +155,52 @@ impl Import<'_> {
         {
             return Ok(());
         }
-        self.fill(node, style, space, layer)?;
-        if matches!(layer.kind, Kind::Text { .. })
-            && style.get("stroke").is_some_and(|paint| paint != "none")
-        {
-            self.report
-                .warn(node, "Обводка букв пока не поддерживается");
-            return Ok(());
+        if let Some(fill) = self.pigment(node, style, space, layer, PaintSource::Fill)? {
+            layer.fill = fill.color;
+            layer.fill_opacity = fill.opacity;
+            layer.gradient = fill.gradient;
+        } else {
+            layer.fill_opacity = 0.;
         }
-        self.stroke(node, style, space, &mut layer.stroke, false)
+        layer.stroke = self.stroke(node, style, space, layer, Trace::Single)?;
+        Ok(())
+    }
+
+    /// Выбирает краску линии до применения её геометрии и масштаба.
+    fn stroke_paint(
+        &mut self,
+        node: Element<'_>,
+        style: &Style<'_>,
+        space: Space,
+        layer: &Layer,
+        source: PaintSource,
+    ) -> Result<Option<Stroke>, String> {
+        let (key, alpha, _) = source.fields();
+        if let Some(value) = style.get(key)
+            && let Ok(Paint::FuncIRI(id, _)) = Paint::from_str(value)
+            && let Some(&pattern) = self.by_id.get(id)
+            && pattern.has_tag_name("pattern")
+            && pattern.has_attribute("data-etch-cover")
+        {
+            match self.stroke_image(pattern, layer.bounds) {
+                Ok(image) => {
+                    return Ok(Some(Stroke {
+                        image: Some(image),
+                        opacity: opacity(style.get(alpha))?,
+                        ..Stroke::default()
+                    }));
+                }
+                Err(reason) => self.report.warn(node, &reason),
+            }
+        }
+        Ok(self
+            .pigment(node, style, space, layer, source)?
+            .map(|ink| Stroke {
+                color: ink.color,
+                gradient: ink.gradient,
+                opacity: ink.opacity,
+                ..Stroke::default()
+            }))
     }
 
     pub(super) fn stroke(
@@ -131,16 +208,16 @@ impl Import<'_> {
         node: Element<'_>,
         style: &Style<'_>,
         space: Space,
-        stroke: &mut Stroke,
-        doubled: bool,
-    ) -> Result<(), String> {
-        let color = match solid(style, style.get("stroke").unwrap_or("none")) {
-            Ok(Some(color)) => color,
-            Ok(None) => return Ok(()),
-            Err(reason) => {
-                self.report.warn(node, &reason);
-                return Ok(());
-            }
+        layer: &Layer,
+        trace: Trace,
+    ) -> Result<Stroke, String> {
+        let source = if matches!(trace, Trace::Band(..)) {
+            PaintSource::Band
+        } else {
+            PaintSource::Stroke
+        };
+        let Some(ink) = self.stroke_paint(node, style, space, layer, source)? else {
+            return Ok(Stroke::default());
         };
         let scale = if style.get("vector-effect") == Some("non-scaling-stroke") {
             1.
@@ -149,17 +226,55 @@ impl Import<'_> {
         };
         let basis = space.width.hypot(space.height) / std::f64::consts::SQRT_2;
         let size = |value| scalar(length(value, basis, space.em)? * scale);
-        stroke.color = rgb(color);
-        stroke.opacity = opacity(style.get("stroke-opacity"))? * f32::from(color.alpha) / 255.;
-        let authored = length(style.get("stroke-width").unwrap_or("1"), basis, space.em)?
-            / if doubled { 2. } else { 1. };
-        stroke.width = scalar(authored * scale)?;
-        stroke.round = style.get("stroke-linecap") == Some("round");
+        let (authored, sides) = match trace {
+            Trace::Band([top, right, bottom, left], _) => (
+                f64::from(top),
+                Some(etch_core::stroke::Sides {
+                    right: scalar(f64::from(right) * scale)?,
+                    bottom: scalar(f64::from(bottom) * scale)?,
+                    left: scalar(f64::from(left) * scale)?,
+                }),
+            ),
+            Trace::Single | Trace::Double => {
+                let width = length(style.get("stroke-width").unwrap_or("1"), basis, space.em)?;
+                (
+                    if matches!(trace, Trace::Double) {
+                        width / 2.
+                    } else {
+                        width
+                    },
+                    None,
+                )
+            }
+        };
+        let mut stroke = Stroke {
+            sides,
+            glyphs: matches!(layer.kind, Kind::Text { .. }),
+            width: scalar(authored * scale)?,
+            round: style.get("stroke-linecap") == Some("round"),
+            ..ink
+        };
         if style.get("stroke-linecap") == Some("square") {
             stroke.cap_start = Some(etch_core::stroke::Cap::Square);
             stroke.cap_end = stroke.cap_start;
         }
-        if let Some(raw) = style.get("stroke-dasharray").filter(|s| *s != "none") {
+        if let Trace::Band(_, Some(pattern)) = trace {
+            // Контур уже проверен по геометрии, сохраняем заданный и автоматический шаг.
+            stroke.pattern = match pattern {
+                Pattern::Dashed { dash, gap } => {
+                    let scaled = |n: f32| scalar(f64::from(n) * scale);
+                    Pattern::Dashed {
+                        dash: dash.map(scaled).transpose()?,
+                        gap: gap.map(scaled).transpose()?,
+                    }
+                }
+                Pattern::Dotted => {
+                    stroke.round = false;
+                    pattern
+                }
+                _ => pattern,
+            };
+        } else if let Some(raw) = style.get("stroke-dasharray").filter(|s| *s != "none") {
             let values = raw
                 .split(|c: char| c == ',' || c.is_whitespace())
                 .filter(|s| !s.is_empty())
@@ -191,6 +306,6 @@ impl Import<'_> {
                     .warn(node, "Сложный пунктир заменён сплошной линией"),
             }
         }
-        Ok(())
+        Ok(stroke)
     }
 }

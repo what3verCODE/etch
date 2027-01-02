@@ -1,15 +1,21 @@
 //! Text attributes and the document's shared typography library.
+mod bidi;
+mod fallback;
 mod outline;
+mod paragraphs;
 mod ranges;
 mod reflow;
 use crate::{
     document::{Bounds, Kind, Layer, valid_id},
     edit::Properties,
 };
+pub use bidi::{Direction, VisualGrapheme, VisualRun, display_segments};
 pub(crate) use outline::outline;
+pub use paragraphs::{Paragraph, Paragraphs};
 pub(crate) use ranges::validate_ranges;
 pub use ranges::{
-    Appearance, InlineStyle, RunCursor, TextRange, format_range, grapheme_boundaries, remap, spans,
+    Appearance, InlineStyle, RunCursor, TextRange, format_range, grapheme_boundaries, remap,
+    remap_edit, spans, typing_style, word_boundary,
 };
 pub use reflow::Typesetter;
 use schemars::JsonSchema;
@@ -23,6 +29,7 @@ pub enum Align {
     Left,
     Center,
     Right,
+    Justify,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -35,7 +42,7 @@ pub enum VerticalAlign {
 }
 
 impl VerticalAlign {
-    /// Offset of the entire block. A short frame clips the top of bottom-aligned text.
+    /// При нижнем выравнивании начало длинного текста выходит за верхнюю границу рамки.
     #[must_use]
     pub const fn offset(self, frame: f32, content: f32) -> f32 {
         match self {
@@ -101,10 +108,14 @@ impl LetterCase {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct TextOptions {
+    #[serde(skip_serializing_if = "Paragraphs::is_empty")]
+    pub paragraphs: Paragraphs,
     pub align: Align,
+    #[serde(skip_serializing_if = "crate::document::is_default")]
+    pub direction: Direction,
     /// Vertical alignment of the full text block within the layer. Defaults to top.
     #[serde(skip_serializing_if = "crate::document::is_default")]
     pub vertical_align: VerticalAlign,
@@ -134,12 +145,26 @@ pub struct PositionedLine {
     pub bounds: Bounds,
 }
 
+impl PositionedLine {
+    /// В positionData нижняя граница прямоугольника задаётся базовой линией фрагмента.
+    pub(crate) fn area(&self, frame: Bounds) -> Bounds {
+        Bounds::new(
+            frame.x + self.bounds.x,
+            frame.y + self.bounds.y - self.bounds.height,
+            self.bounds.width,
+            self.bounds.height,
+        )
+    }
+}
+
 /// Imported shaping data remains reusable after moves and undo. Reflow it
 /// whenever the actual text or metrics differ, including via a shared style.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Measurement {
     lines: Vec<PositionedLine>,
+    #[serde(default, skip_serializing_if = "Paragraphs::is_empty")]
+    paragraphs: Paragraphs,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     ranges: Vec<TextRange>,
     width: f32,
@@ -150,6 +175,8 @@ pub struct Measurement {
     line_height: f32,
     tracking: f32,
     align: Align,
+    #[serde(default, skip_serializing_if = "crate::document::is_default")]
+    direction: Direction,
     #[serde(default, skip_serializing_if = "crate::document::is_default")]
     vertical_align: VerticalAlign,
     case: LetterCase,
@@ -163,6 +190,9 @@ impl Measurement {
             && self.lines.len() <= 65536
             && self.lines.iter().map(|line| line.text.len()).sum::<usize>() <= 65536
             && self.lines.iter().all(|line| line.bounds.valid())
+            && self
+                .paragraphs
+                .valid(self.lines.iter().flat_map(|line| line.text.bytes()))
             && (self.ranges.is_empty()
                 || validate_ranges(
                     &self
@@ -206,6 +236,8 @@ impl Measurement {
             && self.line_height.to_bits() == line_height.to_bits()
             && self.tracking.to_bits() == tracking.to_bits()
             && self.align == options.align
+            && self.paragraphs == options.paragraphs
+            && self.direction == options.direction
             && self.vertical_align == options.vertical_align
             && self.case == options.case
             && self.italic == options.italic
@@ -237,6 +269,7 @@ impl Layer {
         };
         let measured = Measurement {
             lines,
+            paragraphs: options.paragraphs.clone(),
             ranges: ranges::metric_ranges(self, ranges),
             width: self.bounds.width,
             height: self.bounds.height,
@@ -246,6 +279,7 @@ impl Layer {
             line_height: *line_height,
             tracking: *tracking,
             align: options.align,
+            direction: options.direction,
             vertical_align: options.vertical_align,
             case: options.case,
             italic: options.italic,
@@ -260,6 +294,25 @@ impl Layer {
             .as_ref()
             .filter(|m| m.matches(self))
             .map(|m| m.lines.as_slice())
+    }
+
+    /// Фиксированный размер ограничивает перенос, но не скрывает строки за рамкой.
+    /// Возвращает область текста без изменения геометрии слоя и родительских масок.
+    #[must_use]
+    pub fn text_overflow(&self, frame: Bounds) -> Option<Bounds> {
+        if !matches!(&self.kind, Kind::Text { options, .. } if options.growth == Growth::Fixed) {
+            return None;
+        }
+        let lines = self.positioned_lines()?;
+        // Пустой абзац занимает высоту. Если вся подпись пуста, выбрать её можно по самой рамке.
+        if lines.iter().all(|line| line.text.trim().is_empty()) {
+            return None;
+        }
+        let ink = lines
+            .iter()
+            .map(|line| line.area(frame))
+            .reduce(Bounds::union)?;
+        (ink.width > frame.width || ink.height > frame.height).then_some(ink)
     }
 
     /// Borrow the projected positions or measure the unchanged frame for a raw text layer.
@@ -312,6 +365,17 @@ pub(crate) fn valid_metrics(
 }
 
 impl Typography {
+    /// Накладывает метрики общего стиля, сохраняя оформление и заливку самого фрагмента.
+    pub fn apply_to_range(&self, local: &mut InlineStyle) {
+        local.italic = Some(self.italic);
+        local.case = Some(self.case);
+        local.size = Some(self.size);
+        local.weight = Some(self.weight);
+        local.family = Some(self.family.clone());
+        local.line_height = Some(self.line_height);
+        local.tracking = Some(self.tracking);
+    }
+
     #[must_use]
     pub fn valid(&self) -> bool {
         !self.name.trim().is_empty()
@@ -370,13 +434,7 @@ impl Typography {
             let local = &mut range.style;
             if let Some(id) = &local.typography {
                 let style = lookup(id)?;
-                local.italic = Some(style.italic);
-                local.case = Some(style.case);
-                local.size = Some(style.size);
-                local.weight = Some(style.weight);
-                local.family = Some(style.family.clone());
-                local.line_height = Some(style.line_height);
-                local.tracking = Some(style.tracking);
+                style.apply_to_range(local);
             }
         }
         Ok(())
@@ -384,11 +442,28 @@ impl Typography {
 }
 
 impl Properties {
-    pub(crate) fn resize_text(&mut self, layer: &Layer) {
+    /// Проверяет ручную правку метрик, которую нельзя оставить под управлением общего стиля.
+    pub(crate) const fn edits_metrics(&self) -> bool {
+        self.family.is_some()
+            || self.size.is_some()
+            || self.weight.is_some()
+            || self.tracking.is_some()
+            || self.line_height.is_some()
+    }
+
+    /// Параметры абзаца и метрики образуют одно переопределение экземпляра.
+    pub(crate) const fn edits_typography(&self) -> bool {
+        self.text_options.is_some() || self.edits_metrics()
+    }
+
+    /// Учитывает ручные изменения до пересчёта роста рамки, чтобы одно изменение ширины не снимало стиль.
+    pub(crate) fn prepare_text(&mut self, layer: &Layer, styles: &Styles) {
         let Kind::Text { options, .. } = &layer.kind else {
             return;
         };
-        if self.text_options.is_some() {
+        let explicit = self.text_options.is_some();
+        self.detach_typography(layer, styles);
+        if explicit {
             return;
         }
         let growth = if self.height.is_some() {
@@ -399,14 +474,13 @@ impl Properties {
             return;
         };
         if options.growth != growth {
-            self.text_options = Some(TextOptions {
-                growth,
-                ..options.clone()
-            });
+            self.text_options
+                .get_or_insert_with(|| options.clone())
+                .growth = growth;
         }
     }
 
-    pub(crate) fn detach_typography(&mut self, layer: &Layer, styles: &Styles) {
+    fn detach_typography(&mut self, layer: &Layer, styles: &Styles) {
         let Kind::Text { options, .. } = &layer.kind else {
             return;
         };
@@ -420,11 +494,7 @@ impl Properties {
         {
             return;
         }
-        if self.family.is_some()
-            || self.size.is_some()
-            || self.weight.is_some()
-            || self.tracking.is_some()
-            || self.line_height.is_some()
+        if self.edits_metrics()
             || self.text_options.as_ref().is_some_and(|o| {
                 o.style.is_none() || o.italic != style.italic || o.case != style.case
             })

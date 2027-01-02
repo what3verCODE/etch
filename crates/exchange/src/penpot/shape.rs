@@ -6,12 +6,13 @@ use serde::Deserialize;
 use serde_json::Value;
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct Frame {
+pub(super) struct Frame<'a> {
+    group: Option<&'a Value>,
     bounds: Bounds,
     transform: Transform,
 }
 
-impl Frame {
+impl Frame<'_> {
     fn relative(self, parent: Self) -> Self {
         let inverse = parent.transform.inverse();
         let mut bounds = inverse.place(parent.bounds, self.bounds);
@@ -20,6 +21,7 @@ impl Frame {
         Self {
             bounds,
             transform: inverse.compose(self.transform),
+            ..self
         }
     }
 }
@@ -49,7 +51,7 @@ impl Geometry {
 
 fn is_operand(layer: &Layer) -> bool {
     match &layer.kind {
-        Kind::SvgDefinitions => false,
+        Kind::SvgDefinitions { .. } => false,
         Kind::Group { children } if layer.combination.is_plain() => {
             children.iter().all(|l| is_operand(l))
         }
@@ -75,7 +77,7 @@ impl<R: std::io::Read + std::io::Seek> Tree<'_, R> {
         &mut self,
         source: &Value,
         id: &str,
-        parent: Frame,
+        parent: Frame<'_>,
         depth: u8,
     ) -> Result<Layer, String> {
         let name = source["name"].as_str().ok_or("missing layer name")?;
@@ -83,44 +85,51 @@ impl<R: std::io::Read + std::io::Seek> Tree<'_, R> {
             .or_else(|_| Geometry::deserialize(&source["selrect"]))
             .map_err(|_| format!("invalid geometry for {id}"))?;
         let frame = Frame {
+            group: (source["type"] == "group").then_some(source),
             bounds: geometry.bounds(source["type"] == "path"),
             transform: self.orientation(id, source)?,
         };
-        let Frame { bounds, transform } = frame.relative(parent);
+        let Frame {
+            bounds, transform, ..
+        } = frame.relative(parent);
         let children = self.children(source, frame, depth)?;
-        let mut fill = first_fill(source);
-        let mut fill_opacity = number(&source["fills"][0]["fillOpacity"]).unwrap_or(1.);
+        let base = super::svg::paint(source, parent.group);
+        let mut paint = base;
+        let mut mixed_colors = false;
+        let (mut fill, mut fill_opacity) = self.primary_color(id, base);
         let mut lines = None;
         let kind = match source["type"].as_str().ok_or("missing shape type")? {
             "frame" => Kind::Board { children },
             "group" | "bool" => Kind::Group { children },
+            "svg-raw"
+                if !children.is_empty()
+                    && matches!(source["content"]["tag"].as_str(), Some("defs" | "style")) =>
+            {
+                Kind::Group { children }
+            }
             _ if !children.is_empty() => return Err(format!("invalid children of {id}")),
             "rect" | "image" => self.picture(id, source),
             "svg-raw" if empty_definitions(source) => {
                 self.report.svg_definitions += 1;
-                Kind::SvgDefinitions
+                Kind::SvgDefinitions { stylesheet: None }
             }
-            "path" => {
-                let view_box = frame.bounds;
-                let even_odd = source["svgAttrs"]["fillRule"] == "evenodd"
-                    || source["svgAttrs"]["fill-rule"] == "evenodd";
-                let data = source["content"].as_str().unwrap_or_default();
-                match etch_core::vector::Vector::new(data.to_owned(), view_box, even_odd)
-                    .and_then(|path| path.unrotate(frame.transform))
-                {
-                    Ok(path) => Kind::Path {
-                        path: std::sync::Arc::new(path),
-                    },
-                    Err(reason) => {
-                        self.issue(id, &format!("Путь заменён прямоугольником. {reason}"));
-                        Kind::Rectangle
-                    }
+            "svg-raw" if source["content"].is_string() => {
+                self.issue(
+                    id,
+                    "Исходный CSS сохранён без выполнения. Проверьте заливки и обводки SVG",
+                );
+                self.report.svg_definitions += 1;
+                Kind::SvgDefinitions {
+                    stylesheet: source["content"].as_str().map(Into::into),
                 }
             }
+            "path" => self.path(id, source, frame),
             "circle" => Kind::Ellipse,
             "text" => {
                 let label = self.text(id, source, frame.bounds)?;
-                fill = first_fill(label.paint).or(fill);
+                paint = label.paint;
+                mixed_colors = label.mixed_colors;
+                fill = first_fill(paint).map(hex_color).or(fill);
                 fill_opacity =
                     number(&label.paint["fills"][0]["fillOpacity"]).unwrap_or(fill_opacity);
                 lines = label.lines;
@@ -131,27 +140,19 @@ impl<R: std::io::Read + std::io::Seek> Tree<'_, R> {
                 Kind::Rectangle
             }
         };
-        self.check_properties(id, source);
         let combination = self.combination(id, source, &kind);
-        if matches!(kind, Kind::Image { .. })
+        let fill_image = self.figure_photo(id, source, &kind, combination.is_boolean());
+        if fill_image.is_some()
+            || matches!(kind, Kind::Image { .. })
             || (matches!(kind, Kind::Group { .. }) && !combination.is_boolean())
         {
-            fill.get_or_insert("#FFFFFF");
+            fill.get_or_insert_with(|| "#FFFFFF".to_owned());
         }
-        let gradient = super::gradient::import(source)
-            .filter(|g| g.valid_for(&kind))
-            .unwrap_or_else(|| {
-                self.issue(id, "Градиент не удалось перенести");
-                etch_core::gradient::Gradient::None
-            });
+        let gradient = self.primary_gradient(paint, &kind, id, fill_image.is_some());
         if fill.is_none() && gradient.is_none() {
             fill_opacity = 0.;
         }
-        if !gradient.is_none() {
-            self.report.gradients += 1;
-        }
-        let fill = hex_color(fill.unwrap_or("#000000"));
-        let mut layer = Layer::new(id, name, kind, bounds, &fill);
+        let mut layer = Layer::new(id, name, kind, bounds, fill.as_deref().unwrap_or("#000000"));
         layer.combination = combination;
         if let Some(lines) = lines {
             layer.remember_lines(lines);
@@ -161,9 +162,12 @@ impl<R: std::io::Read + std::io::Seek> Tree<'_, R> {
         }
         layer.transform = transform;
         layer.gradient = gradient;
-        self.additional_fills(&mut layer, source);
+        layer.fill_image = fill_image;
+        self.color_reference(&mut layer, paint, mixed_colors);
+        self.additional_fills(&mut layer, base);
         layer.effects = self.effects(id, source);
         layer.fill_opacity = fill_opacity;
+        resolve_fill_hit(&mut layer, fill.is_some());
         layer.opacity = number(&source["opacity"]).unwrap_or(1.);
         self.strokes(&mut layer, &source["strokes"]);
         self.corners(&mut layer, source);
@@ -175,6 +179,86 @@ impl<R: std::io::Read + std::io::Seek> Tree<'_, R> {
         self.bind_tokens(&mut layer, &source["appliedTokens"]);
         self.component(&mut layer, source);
         Ok(layer)
+    }
+
+    fn color_reference(&mut self, layer: &mut Layer, paint: &Value, mixed: bool) {
+        let primary = &paint["fills"][0];
+        if !mixed && !primary["fillColorRefId"].is_null() {
+            let file = primary["fillColorRefFile"].as_str().unwrap_or(self.file);
+            let owner = self
+                .report
+                .library_links
+                .get(file)
+                .map_or(file, String::as_str);
+            if let Some(id) = primary["fillColorRefId"].as_str()
+                && let Some(key) = self.colors.get(owner).and_then(|keys| keys.get(id))
+                && layer.gradient.is_none()
+                && layer.primary_image().is_none()
+            {
+                layer.fill_color_ref.clone_from(key);
+            } else {
+                self.issue(&layer.id, "Не найдена одноцветная заливка образца");
+            }
+        }
+        if paint["fills"]
+            .as_array()
+            .is_some_and(|fills| fills.iter().skip(1).any(|p| !p["fillColorRefId"].is_null()))
+            || paint["strokes"]
+                .as_array()
+                .is_some_and(|lines| lines.iter().any(|line| !line["strokeColorRefId"].is_null()))
+        {
+            self.issue(
+                &layer.id,
+                "Для дополнительных заливок и обводок сохранено значение без связи с образцом",
+            );
+        }
+    }
+
+    /// Координаты пути в экспорте заданы до перехода в систему координат родителя.
+    fn path(&mut self, id: &str, source: &Value, frame: Frame<'_>) -> Kind {
+        let view_box = frame.bounds;
+        let even_odd = source["svgAttrs"]["fillRule"] == "evenodd"
+            || source["svgAttrs"]["fill-rule"] == "evenodd";
+        let data = source["content"].as_str().unwrap_or_default();
+        match etch_core::vector::Vector::from_geometry(data.to_owned(), view_box, even_odd)
+            .and_then(|path| path.unrotate(frame.transform))
+        {
+            Ok(path) => Kind::Path {
+                path: std::sync::Arc::new(path),
+            },
+            Err(reason) => {
+                self.issue(id, &format!("Путь заменён прямоугольником. {reason}"));
+                Kind::Rectangle
+            }
+        }
+    }
+
+    /// У текста основную краску задаёт первый фрагмент, у фигур — первый элемент fills.
+    fn primary_gradient(
+        &mut self,
+        paint: &Value,
+        kind: &Kind,
+        id: &str,
+        has_photo: bool,
+    ) -> etch_core::gradient::Gradient {
+        let gradient = super::gradient::import(paint)
+            .filter(|g| g.valid_for(kind))
+            .unwrap_or_else(|| {
+                // Ошибку заливки текста уже содержит отчёт конкретного диапазона.
+                if !matches!(kind, Kind::Text { .. }) {
+                    self.issue(id, "Градиент не удалось перенести");
+                }
+                etch_core::gradient::Gradient::None
+            });
+        if !gradient.is_none() && (has_photo || matches!(kind, Kind::Image { .. })) {
+            self.issue(
+                id,
+                "В одной заливке заданы и градиент, и изображение. Сохранено изображение",
+            );
+            return etch_core::gradient::Gradient::None;
+        }
+        self.report.gradients += usize::from(!gradient.is_none());
+        gradient
     }
 
     fn visibility(&mut self, layer: &mut Layer, source: &Value) {
@@ -203,23 +287,43 @@ impl<R: std::io::Read + std::io::Seek> Tree<'_, R> {
         }
     }
 
+    /// Из старой формы image и заливки прямоугольника получается один и тот же кадр.
     fn picture(&mut self, id: &str, source: &Value) -> Kind {
-        use etch_core::media::Fit;
         let fill = &source["fills"][0]["fillImage"];
-        let Some((picture, asset)) = [fill, &source["fillImage"], &source["metadata"]]
+        let picture = [fill, &source["fillImage"], &source["metadata"]]
             .into_iter()
-            .find_map(|picture| Some((picture, picture["id"].as_str()?)))
-        else {
-            if source["type"] == "image" || !fill.is_null() || !source["fillImage"].is_null() {
-                self.issue(id, "У изображения нет идентификатора");
+            .find(|raw| raw["id"].is_string());
+        if let Some(raw) = picture {
+            match self.photo_paint(id, source, raw) {
+                Ok(photo) => {
+                    return Kind::Image {
+                        asset: photo.asset,
+                        fit: photo.fit,
+                    };
+                }
+                Err(error) => self.issue(id, &error),
             }
-            return Kind::Rectangle;
-        };
-        if !self.images.contains_key(asset) {
-            self.issue(id, &format!("Отсутствует изображение {asset}"));
-            return Kind::Rectangle;
+        } else if source["type"] == "image" || !fill.is_null() || !source["fillImage"].is_null() {
+            self.issue(id, "У изображения нет идентификатора");
         }
-        // Penpot 2.18.7 slices an image fill only when this flag is true.
+        Kind::Rectangle
+    }
+
+    /// Разбирает те же координаты и ресурс независимо от силуэта и места фотографии в списке.
+    pub(super) fn photo_paint(
+        &mut self,
+        id: &str,
+        source: &Value,
+        picture: &Value,
+    ) -> Result<Box<etch_core::media::Image>, String> {
+        use etch_core::media::Fit;
+        let asset = picture["id"]
+            .as_str()
+            .ok_or("У изображения нет идентификатора")?;
+        if !self.images.contains_key(asset) {
+            return Err(format!("Отсутствует изображение {asset}"));
+        }
+        // В Penpot 2.19.6 обрезка по центру включается только при явном keepAspectRatio.
         let fit = match &picture["keepAspectRatio"] {
             Value::Bool(true) => Fit::Cover,
             Value::Null | Value::Bool(false) => Fit::Stretch,
@@ -231,14 +335,18 @@ impl<R: std::io::Read + std::io::Seek> Tree<'_, R> {
                 Fit::Stretch
             }
         };
-        if [
-            &picture["transform"],
-            &picture["crop"],
-            &source["imageTransform"],
-            &source["imageCrop"],
-        ]
-        .iter()
-        .any(|field| !field.is_null())
+        let transform = &picture["transform"];
+        let placement = Bounds::deserialize(transform)
+            .ok()
+            .and_then(|bounds| Fit::window(bounds, fit == Fit::Cover).ok());
+        if (!transform.is_null() && placement.is_none())
+            || [
+                &picture["crop"],
+                &source["imageTransform"],
+                &source["imageCrop"],
+            ]
+            .iter()
+            .any(|field| !field.is_null())
         {
             self.issue(
                 id,
@@ -249,10 +357,10 @@ impl<R: std::io::Read + std::io::Seek> Tree<'_, R> {
                 },
             );
         }
-        Kind::Image {
+        Ok(Box::new(etch_core::media::Image {
             asset: asset.into(),
-            fit,
-        }
+            fit: placement.unwrap_or(fit),
+        }))
     }
 
     pub(super) fn issue(&mut self, id: &str, reason: &str) {
@@ -379,25 +487,40 @@ impl<R: std::io::Read + std::io::Seek> Tree<'_, R> {
         }
     }
 
-    fn check_properties(&mut self, id: &str, source: &Value) {
-        let blur = &source["backgroundBlur"];
-        if !blur.is_null()
-            && blur != false
-            && !blur.as_array().is_some_and(Vec::is_empty)
-            && !blur.as_object().is_some_and(serde_json::Map::is_empty)
-        {
-            self.issue(id, "Размытие фона (backgroundBlur) не поддерживается");
+    /// Сохраняет форму фигуры, чтобы её можно было менять отдельно от фотографии.
+    fn figure_photo(
+        &mut self,
+        id: &str,
+        source: &Value,
+        kind: &Kind,
+        boolean: bool,
+    ) -> Option<Box<etch_core::media::Image>> {
+        // Прямоугольное изображение уже создано при разборе типа слоя.
+        if matches!(source["type"].as_str(), Some("rect" | "image")) {
+            return None;
         }
-        let fill = &source["fills"][0];
-        if source["type"] != "rect"
-            && source["type"] != "image"
-            && (!fill["fillImage"].is_null() || !source["fillImage"].is_null())
-        {
-            self.issue(
-                id,
-                "Изображение в заливке непрямоугольного слоя не перенесено",
-            );
+        let raw = [&source["fills"][0]["fillImage"], &source["fillImage"]]
+            .into_iter()
+            .find(|item| !item.is_null())?;
+        if !matches!(kind, Kind::Ellipse | Kind::Path { .. } | Kind::Board { .. }) && !boolean {
+            self.issue(id, "Изображение в заливке этого слоя не поддерживается");
+            return None;
         }
+        match self.photo_paint(id, source, raw) {
+            Ok(photo) => Some(photo),
+            Err(error) => {
+                self.issue(id, &error);
+                None
+            }
+        }
+    }
+}
+
+fn resolve_fill_hit(layer: &mut Layer, has_color: bool) {
+    if !layer.has_fill()
+        && (has_color || !layer.gradient.is_none() || !layer.additional_fills.is_empty())
+    {
+        layer.fill_hit = etch_core::gradient::FillHit::Transparent;
     }
 }
 
@@ -434,6 +557,61 @@ mod tests {
     use crate::penpot::{read, tests::archive};
     use etch_core::document::Kind;
     use serde_json::json;
+
+    /// Оба варианта ключа SVG задают правило вырезания внутренних контуров.
+    #[test]
+    fn embedded_paths_keep_both_svg_fill_rules() {
+        for (attrs, even_odd) in [
+            (json!({}), false),
+            (json!({"fillRule":"evenodd"}), true),
+            (json!({"fill-rule":"evenodd"}), true),
+        ] {
+            let input = archive(
+                1,
+                &["a", "b"],
+                &json!({"type":"path","svgAttrs":attrs,"content":"M240 87h70v24h-70Z M250 92h50v10h-50Z"}),
+            );
+            let preview = read(input, None).expect("path");
+            let Kind::Path { path } = &preview.document.layer("a").expect("layer").kind else {
+                panic!("expected path")
+            };
+            assert_eq!(path.even_odd(), even_odd);
+        }
+    }
+
+    /// Прозрачный градиент без резервного цвета по-прежнему принимает щелчок.
+    #[test]
+    fn a_fully_transparent_gradient_is_still_a_hotspot() {
+        let input = archive(
+            1,
+            &["a", "b"],
+            &json!({"fills":[{"fillOpacity":0,"fillColorGradient":{
+                "type":"linear","startX":0,"startY":0,"endX":1,"endY":0,
+                "stops":[{"offset":0,"color":"#000000"},{"offset":1,"color":"#FFFFFF"}]
+            }}]}),
+        );
+        let preview = read(input, None).expect("gradient");
+        let layer = preview.document.layer("a").expect("layer");
+        assert!(!layer.has_fill());
+        assert!(layer.hits_fill());
+    }
+
+    #[test]
+    fn transparent_paint_and_missing_paint_survive_a_round_trip_as_distinct_targets() {
+        for (fills, hit) in [
+            (json!([]), false),
+            (json!([{"fillColor":"#000000","fillOpacity":0}]), true),
+        ] {
+            let input = archive(1, &["a", "b"], &json!({"fills":fills}));
+            let preview = read(input, None).expect("import");
+            let saved = serde_json::to_vec(&preview.document).expect("save");
+            let restored: etch_core::document::Document =
+                serde_json::from_slice(&saved).expect("open");
+            let layer = restored.layer("a").expect("rectangle");
+            assert!(!layer.has_fill());
+            assert_eq!(layer.hits_fill(), hit);
+        }
+    }
 
     #[test]
     fn stacked_fills_keep_the_front_color_and_both_gradients_in_a_portable_copy() {

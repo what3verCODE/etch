@@ -42,8 +42,8 @@ enum Undo {
 #[derive(Default)]
 pub(super) struct Temporary {
     revision: Option<u64>,
-    press: Option<Undo>,
-    hover: Option<Undo>,
+    press: Vec<Undo>,
+    hover: Vec<Undo>,
     serial: u64,
 }
 
@@ -54,10 +54,24 @@ impl Temporary {
     }
 }
 
+const fn navigates(action: &Click) -> bool {
+    matches!(
+        action,
+        Click::Navigate {
+            target: Some(_),
+            ..
+        } | Click::Back
+            | Click::OpenUrl { .. }
+    )
+}
+
 impl Player {
     fn temporary_action(&mut self, editor: &Editor, action: Click, now: f64) -> Option<Undo> {
         let target = match &action {
-            Click::OpenOverlay { target, .. } => Some(target.as_str()),
+            Click::OpenOverlay {
+                target: Some(target),
+                ..
+            } => Some(target.as_str()),
             Click::CloseOverlay { target, .. } => target.as_deref(),
             _ => {
                 self.follow(editor, action, now);
@@ -96,24 +110,28 @@ impl Player {
         })
     }
 
-    fn release(&mut self, undo: Option<Undo>, now: f64, stale: bool) {
+    fn release(&mut self, actions: Vec<Undo>, now: f64, stale: bool) {
+        for undo in actions.into_iter().rev() {
+            self.release_action(undo, now, stale);
+        }
+    }
+
+    fn release_action(&mut self, undo: Undo, now: f64, stale: bool) {
         match undo {
-            Some(Undo::Remove { serial, animation }) => {
+            Undo::Remove { serial, animation } => {
                 // A second gesture may be temporarily hiding this very overlay.
                 for other in [&mut self.temporary.press, &mut self.temporary.hover] {
-                    if matches!(other,Some(Undo::Restore{overlay,..}) if overlay.serial == serial) {
-                        *other = None;
-                    }
+                    other.retain(|entry| !matches!(entry,Undo::Restore{overlay,..} if overlay.serial == serial));
                 }
                 if let Some(index) = self.overlays.iter().position(|o| o.serial == serial) {
                     self.close(index, animation.filter(|_| !stale), now);
                 }
             }
-            Some(Undo::Restore {
+            Undo::Restore {
                 index,
                 mut overlay,
                 animation,
-            }) if !stale => {
+            } if !stale => {
                 if let Some(active) = self
                     .overlays
                     .iter()
@@ -129,7 +147,7 @@ impl Player {
                 self.overlays
                     .insert(index.min(self.overlays.len()), *overlay);
             }
-            _ => (),
+            Undo::Restore { .. } => (),
         }
     }
 
@@ -141,17 +159,17 @@ impl Player {
             .is_some_and(|last| last != revision);
         let (focused, down) = ui.input(|input| (input.focused, input.pointer.primary_down()));
         if !focused || stale || !down {
-            let press = self.temporary.press.take();
+            let press = std::mem::take(&mut self.temporary.press);
             self.release(press, now, stale);
         }
         if !focused || stale {
-            let over = self.temporary.hover.take();
+            let over = std::mem::take(&mut self.temporary.hover);
             self.release(over, now, stale);
-            self.pressed = Click::None;
+            self.pressed.clear();
             if !focused {
                 self.hover = None;
             } else if let Some(old) = &mut self.hover {
-                old.leave = Click::None;
+                old.leave.clear();
             }
         }
     }
@@ -165,7 +183,11 @@ impl Player {
         now: f64,
     ) -> bool {
         let pointer = ui.input(|i| i.pointer.hover_pos());
-        if matches!(self.temporary.hover, Some(Undo::Restore { .. }))
+        if self
+            .temporary
+            .hover
+            .iter()
+            .any(|entry| matches!(entry, Undo::Restore { .. }))
             && let Some(old) = self.hover.as_ref()
             && pointer.is_some_and(|p| old.contains(editor, p))
         {
@@ -174,22 +196,24 @@ impl Player {
         if !response.contains_pointer() || !ui.input(|i| i.pointer.primary_pressed()) {
             return false;
         }
-        if events.press.is_none() {
-            self.pressed = events.click.clone();
+        if events.press.is_empty() {
+            self.pressed.clone_from(&events.click);
             return false;
         }
-        self.pressed = Click::None;
-        let changed = matches!(
-            events.press,
-            Click::Navigate { .. } | Click::Back | Click::OpenUrl { .. }
-        );
-        self.temporary.press =
-            self.temporary_action(editor, std::mem::take(&mut events.press), now);
+        self.pressed.clear();
+        let changed = events.press.iter().any(navigates);
+        self.temporary.press = events
+            .press
+            .drain(..)
+            .filter_map(|action| self.temporary_action(editor, action, now))
+            .collect();
         if !changed {
-            self.follow(editor, std::mem::take(&mut events.click), now);
+            for action in events.click.drain(..) {
+                self.follow(editor, action, now);
+            }
         }
         if !ui.input(|i| i.pointer.primary_down()) {
-            let press = self.temporary.press.take();
+            let press = std::mem::take(&mut self.temporary.press);
             self.release(press, now, false);
         }
         true
@@ -197,12 +221,11 @@ impl Player {
 
     pub(super) fn change_hover(&mut self, editor: &Editor, hover: Option<Hover>, now: f64) -> bool {
         if let Some(old) = self.hover.take() {
-            let navigating = matches!(
-                old.leave,
-                Click::Navigate { .. } | Click::Back | Click::OpenUrl { .. }
-            );
-            self.follow(editor, old.leave, now);
-            let held = self.temporary.hover.take();
+            let navigating = old.leave.iter().any(navigates);
+            for action in old.leave {
+                self.follow(editor, action, now);
+            }
+            let held = std::mem::take(&mut self.temporary.hover);
             self.release(held, now, false);
             if navigating {
                 return true;
@@ -213,11 +236,16 @@ impl Player {
         };
         let enter = new.enter.clone();
         let over = new.over.clone();
-        let triggered = !enter.is_none() || !over.is_none();
+        let triggered = !enter.is_empty() || !over.is_empty();
         self.hover = Some(new);
-        self.follow(editor, enter, now);
+        for action in enter {
+            self.follow(editor, action, now);
+        }
         if self.hover.is_some() && self.link.is_none() {
-            self.temporary.hover = self.temporary_action(editor, over, now);
+            self.temporary.hover = over
+                .into_iter()
+                .filter_map(|action| self.temporary_action(editor, action, now))
+                .collect();
         }
         triggered
     }

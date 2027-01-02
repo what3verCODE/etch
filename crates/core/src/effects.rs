@@ -3,6 +3,76 @@ use crate::document::{Bounds, Kind, Layer};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Blend {
+    #[default]
+    Normal,
+    Darken,
+    Multiply,
+    ColorBurn,
+    Lighten,
+    Screen,
+    ColorDodge,
+    Overlay,
+    SoftLight,
+    HardLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+
+impl Blend {
+    pub const ALL: [Self; 16] = [
+        Self::Normal,
+        Self::Darken,
+        Self::Multiply,
+        Self::ColorBurn,
+        Self::Lighten,
+        Self::Screen,
+        Self::ColorDodge,
+        Self::Overlay,
+        Self::SoftLight,
+        Self::HardLight,
+        Self::Difference,
+        Self::Exclusion,
+        Self::Hue,
+        Self::Saturation,
+        Self::Color,
+        Self::Luminosity,
+    ];
+
+    #[must_use]
+    pub const fn css(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Darken => "darken",
+            Self::Multiply => "multiply",
+            Self::ColorBurn => "color-burn",
+            Self::Lighten => "lighten",
+            Self::Screen => "screen",
+            Self::ColorDodge => "color-dodge",
+            Self::Overlay => "overlay",
+            Self::SoftLight => "soft-light",
+            Self::HardLight => "hard-light",
+            Self::Difference => "difference",
+            Self::Exclusion => "exclusion",
+            Self::Hue => "hue",
+            Self::Saturation => "saturation",
+            Self::Color => "color",
+            Self::Luminosity => "luminosity",
+        }
+    }
+
+    #[must_use]
+    pub const fn normal(&self) -> bool {
+        matches!(self, Self::Normal)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Effects {
@@ -10,6 +80,10 @@ pub struct Effects {
     pub shadows: Vec<Shadow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blur: Option<Blur>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_blur: Option<Blur>,
+    #[serde(skip_serializing_if = "Blend::normal")]
+    pub blend: Blend,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -69,23 +143,34 @@ impl Effects {
 
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.shadows.is_empty() && self.blur.is_none()
+        self.shadows.is_empty()
+            && self.blur.is_none()
+            && self.background_blur.is_none()
+            && self.blend.normal()
     }
 
     pub(crate) fn valid(&self) -> bool {
         self.shadows.len() <= Self::MAX_SHADOWS
             && self.shadows.iter().all(Shadow::valid)
             && self.blur.is_none_or(Blur::valid)
+            && self.background_blur.is_none_or(Blur::valid)
     }
 
     #[must_use]
     pub fn active(&self) -> bool {
-        self.blur_sigma() > 0. || self.shadows.iter().any(Shadow::visible)
+        !self.blend.normal() || self.blur_sigma() > 0. || self.shadows.iter().any(Shadow::visible)
     }
 
     #[must_use]
     pub fn blur_sigma(&self) -> f32 {
         self.blur
+            .filter(|blur| !blur.hidden)
+            .map_or(0., |blur| sigma(blur.radius))
+    }
+
+    #[must_use]
+    pub fn background_sigma(&self) -> f32 {
+        self.background_blur
             .filter(|blur| !blur.hidden)
             .map_or(0., |blur| sigma(blur.radius))
     }
@@ -188,7 +273,9 @@ impl Layer {
         if self.combination.is_mask() {
             return geometry;
         }
-        let strokes = self.visible_strokes().filter(|stroke| stroke.opacity > 0.);
+        let strokes = self
+            .visible_strokes()
+            .filter(|stroke| !stroke.glyphs && stroke.opacity > 0.);
         if let Some(path) = self.path() {
             let extent = path.paint_box(geometry);
             strokes
@@ -199,10 +286,12 @@ impl Layer {
                 .reduce(Bounds::union)
                 .unwrap_or(geometry)
         } else {
-            let margin = strokes
-                .map(|stroke| stroke.outset(stroke.alignment))
-                .fold(0., f32::max);
-            expand(geometry, margin)
+            let frame = strokes
+                .map(|stroke| stroke.outer_bounds(geometry))
+                .reduce(Bounds::union)
+                .unwrap_or(geometry);
+            self.text_overflow(geometry)
+                .map_or(frame, |ink| frame.union(ink))
         }
     }
 
@@ -292,7 +381,7 @@ mod tests {
         for shadow in invalid {
             rejects(Effects {
                 shadows: vec![shadow],
-                blur: None,
+                ..Effects::default()
             });
         }
         rejects(Effects {
@@ -301,10 +390,11 @@ mod tests {
                 radius: -1.,
                 hidden: true,
             }),
+            ..Effects::default()
         });
         rejects(Effects {
             shadows: vec![Shadow::default(); 17],
-            blur: None,
+            ..Effects::default()
         });
     }
 

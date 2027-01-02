@@ -2,7 +2,7 @@
 mod storage;
 
 use crate::{Command, Editor, Focus, Preferences, Zoom, style};
-use etch_core::protocol::Actor;
+use etch_core::{protocol::Actor, scene::Camera};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::Path, sync::mpsc::Sender};
 pub use storage::{Save, last_document, remember_last};
@@ -16,15 +16,20 @@ struct Options {
 
 impl Options {
     fn update(&mut self, before: Self, after: Self) {
-        let changed = |value: &mut bool, old: bool, new: bool| {
+        fn changed<T: Copy + PartialEq>(value: &mut T, old: T, new: T) {
             if old != new {
                 *value = new;
             }
-        };
+        }
         changed(&mut self.light, before.light, after.light);
         let (old, new) = (before.preferences, after.preferences);
         let stored = &mut self.preferences;
         changed(&mut stored.panels, old.panels, new.panels);
+        changed(
+            &mut stored.sidebar_width,
+            old.sidebar_width,
+            new.sidebar_width,
+        );
         changed(&mut stored.rulers, old.rulers, new.rulers);
         changed(&mut stored.dynamic, old.dynamic, new.dynamic);
         changed(
@@ -81,6 +86,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             panels: true,
+            sidebar_width: None,
             rulers: true,
             dynamic: true,
             guides: crate::Guides {
@@ -210,7 +216,7 @@ impl Position {
     fn valid(self) -> bool {
         self.x.abs() <= 20_000_000.
             && self.y.abs() <= 20_000_000.
-            && (0.01..=64.).contains(&self.zoom)
+            && (Camera::MIN_ZOOM..=Camera::MAX_ZOOM).contains(&self.zoom)
             && (1.0..=131_072.).contains(&self.width)
             && (1.0..=131_072.).contains(&self.height)
     }
@@ -228,7 +234,8 @@ impl Position {
 
 impl Editor {
     pub(super) fn remember_page(&mut self) {
-        if self.zoom.is_some() {
+        // Изоляция временная. В профиле остаётся вид страницы до её включения.
+        if self.zoom.is_some() || self.isolation.is_some() {
             return;
         }
         let Some(area) = self.viewport else { return };

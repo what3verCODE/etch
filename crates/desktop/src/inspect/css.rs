@@ -1,29 +1,93 @@
+mod grid;
 use super::{fills, outlines, paints};
 use crate::panels::decimal;
 use etch_core::{
     document::{Alignment, Kind, Layer, Pattern},
     effects::Style,
     gradient::Gradient,
-    layout::{Align, Direction, Edges, Justify, Layout, Track},
+    layout::{Align, Direction, Edges, GridDirection, Justify, Layout, Track},
     media::Fit,
     scene::{Item, Scene},
     text::{self, Decoration, LetterCase},
 };
 
 pub(super) fn blocks(item: &Item, scene: &Scene) -> [(&'static str, Vec<String>); 4] {
+    sections(item, scene, false)
+}
+
+fn sections(item: &Item, scene: &Scene, root: bool) -> [(&'static str, Vec<String>); 4] {
     [
-        ("РАЗМЕРЫ И ПОЛОЖЕНИЕ", geometry(item, scene)),
+        ("РАЗМЕРЫ И ПОЛОЖЕНИЕ", geometry(item, scene, root)),
         ("КОМПОНОВКА", layout(&item.layer.layout)),
         ("ОФОРМЛЕНИЕ", appearance(&item.layer)),
         ("ТИПОГРАФИКА", typography(&item.layer)),
     ]
 }
 
-fn geometry(item: &Item, scene: &Scene) -> Vec<String> {
+/// Селектор Penpot использует первые десять символов имени и последний блок UUID.
+fn selector(layer: &Layer) -> String {
+    let source = layer
+        .name
+        .chars()
+        .take(10)
+        .filter(|c| c.is_ascii_alphanumeric() || c.is_whitespace())
+        .collect::<String>();
+    let name = source
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_ascii_lowercase();
+    let id = layer
+        .id
+        .rsplit_once('-')
+        .filter(|(_, end)| layer.id.len() == 36 && end.len() == 12)
+        .map_or(layer.id.as_str(), |(_, end)| end);
+    let mut class = if name.is_empty() {
+        id.to_owned()
+    } else {
+        format!("{name}-{id}")
+    };
+    if class.starts_with(|c: char| c.is_ascii_digit() || c == '-') {
+        class.insert_str(0, "c-");
+    }
+    class
+}
+
+/// Вставка в таблицу стилей не должна позволять имени слоя закрыть комментарий или элемент style.
+pub fn write_rule(result: &mut String, item: &Item, scene: &Scene) {
+    if !result.is_empty() {
+        result.push_str("\n\n");
+    }
+    let layer = &item.layer;
+    let name = layer
+        .name
+        .replace("*/", "* /")
+        .replace('<', "\\3c ")
+        .replace(['\n', '\r'], " ");
+    result.push_str("/* ");
+    result.push_str(&name);
+    result.push_str(" */\n.");
+    result.push_str(&selector(layer));
+    result.push_str(" {\n");
+    let root = item.parent.is_none() && matches!(layer.kind, Kind::Board { .. });
+    for (_, rows) in sections(item, scene, root) {
+        for row in rows {
+            result.push_str("  ");
+            result.push_str(&row);
+            result.push('\n');
+        }
+    }
+    if root {
+        result.push_str("  z-index: 0;\n");
+    }
+    result.push('}');
+}
+
+fn geometry(item: &Item, scene: &Scene, root: bool) -> Vec<String> {
     let layer = &item.layer;
     let bounds = layer.bounds;
     let mut css = vec![];
-    if item.managed(scene) {
+    if root || item.managed(scene) {
         css.push("position: relative;".into());
         if layer.item.margin != Edges::default() {
             css.push(format!("margin: {};", edges(layer.item.margin)));
@@ -38,16 +102,30 @@ fn geometry(item: &Item, scene: &Scene) -> Vec<String> {
             css.push(format!("justify-self: {};", alignment(value)));
         }
         if grid && let Some(cell) = layer.item.cell {
-            css.push(format!(
-                "grid-column: {} / span {};",
-                cell.column, cell.column_span
-            ));
-            css.push(format!("grid-row: {} / span {};", cell.row, cell.row_span));
+            if let Some(name) = item
+                .parent
+                .and_then(|parent| grid::name(&scene.items[parent].layer.layout, cell))
+            {
+                css.push(format!("grid-area: {name};"));
+            } else {
+                css.push(format!(
+                    "grid-column: {} / span {};",
+                    cell.column, cell.column_span
+                ));
+                css.push(format!("grid-row: {} / span {};", cell.row, cell.row_span));
+            }
         }
     } else {
         css.push("position: absolute;".into());
         css.push(format!("left: {}px;", bounds.x));
         css.push(format!("top: {}px;", bounds.y));
+    }
+    if let Some(value) = layer.item.z_index
+        && item
+            .parent
+            .is_some_and(|parent| !scene.items[parent].layer.layout.is_free())
+    {
+        css.push(format!("z-index: {value};"));
     }
     css.push(format!("width: {}px;", bounds.width));
     css.push(format!("height: {}px;", bounds.height));
@@ -150,11 +228,19 @@ fn layout(value: &Layout) -> Vec<String> {
             columns,
             rows,
             settings,
+            direction,
+            ..
         } => {
             css.push("display: grid;".into());
+            if *direction == GridDirection::Column {
+                css.push("grid-auto-flow: column;".into());
+            }
             css.push(format!("grid-template-columns: {};", tracks(columns)));
             if !rows.is_empty() {
                 css.push(format!("grid-template-rows: {};", tracks(rows)));
+            }
+            if let Some(template) = grid::template(value) {
+                css.push(template);
             }
             if let Some(value) = settings.justify_items {
                 css.push(format!("justify-items: {};", alignment(value)));
@@ -260,8 +346,36 @@ fn background_gradient(
     format!("{header}, {stops})")
 }
 
+/// CSS рисует обводку по центру. Внешнюю половину можно оставить поверх фона, закрасив буквы после контура.
+fn glyph_strokes(layer: &Layer, css: &mut Vec<String>) {
+    let mut lines = outlines(layer).filter(|s| s.glyphs);
+    let Some(ink) = lines.next() else { return };
+    let solid = ink.solid_color() && ink.pattern == Pattern::Solid;
+    if solid {
+        let color = paint(&ink.color, ink.opacity);
+        let width = match ink.alignment {
+            Alignment::Outer => ink.width * 2.,
+            Alignment::Center | Alignment::Inner => ink.width,
+        };
+        css.push(format!("-webkit-text-stroke: {width}px {color};"));
+        if ink.alignment == Alignment::Outer {
+            css.push("paint-order: stroke fill;".into());
+        }
+    }
+    if !solid || ink.alignment == Alignment::Inner || lines.next().is_some() {
+        css.push("/* Для точной обводки букв скопируй SVG. */".into());
+    }
+}
+
 fn borders(layer: &Layer, css: &mut Vec<String>) -> Vec<String> {
-    let strokes = outlines(layer).collect::<Vec<_>>();
+    let mut strokes = Vec::new();
+    for stroke in outlines(layer).filter(|s| !s.glyphs) {
+        if stroke.image.is_some() {
+            css.push("/* Для обводки с изображением скопируй SVG. */".into());
+        } else {
+            strokes.push(stroke);
+        }
+    }
     if let [stroke] = strokes.as_slice() {
         let style = match stroke.pattern {
             Pattern::Dotted => "dotted",
@@ -269,13 +383,45 @@ fn borders(layer: &Layer, css: &mut Vec<String>) -> Vec<String> {
             Pattern::Solid => "solid",
         };
         let color = paint(&stroke.color, stroke.opacity);
-        css.push(format!("border: {}px {style} {color};", stroke.width));
+        if stroke.uneven() {
+            let [top, right, bottom, left] = stroke.widths();
+            css.push(format!("border-style: {style};"));
+            css.push(format!(
+                "border-width: {top}px {right}px {bottom}px {left}px;"
+            ));
+            css.push(format!("border-color: {color};"));
+        } else {
+            css.push(format!("border: {}px {style} {color};", stroke.width));
+        }
+        if let Some(ramp) = stroke.gradient.ramp() {
+            let paint = background_gradient(
+                layer,
+                ramp,
+                matches!(stroke.gradient, Gradient::Linear(_)),
+                stroke.opacity,
+            );
+            css.push(format!("border-image: {paint} 1;"));
+        }
         return Vec::new();
     }
     let mut shadows = Vec::new();
     for (i, stroke) in strokes.into_iter().enumerate() {
         let color = paint(&stroke.color, stroke.opacity);
-        if stroke.pattern != Pattern::Solid {
+        if let Some(ramp) = stroke.gradient.ramp() {
+            let paint = background_gradient(
+                layer,
+                ramp,
+                matches!(stroke.gradient, Gradient::Linear(_)),
+                stroke.opacity,
+            );
+            css.push(format!(
+                "/* Обводка {} · {} · {paint}. Для точного контура скопируй SVG. */",
+                i + 1,
+                paints::detail(stroke)
+            ));
+            continue;
+        }
+        if stroke.uneven() || stroke.pattern != Pattern::Solid {
             css.push(format!(
                 "/* Обводка {} · {} · {color}. Для точного контура скопируй SVG. */",
                 i + 1,
@@ -321,6 +467,16 @@ fn effects(layer: &Layer, css: &mut Vec<String>, mut shadows: Vec<String>) {
     if !shadows.is_empty() {
         css.push(format!("box-shadow: {};", shadows.join(", ")));
     }
+    if !layer.effects.blend.normal() {
+        css.push(format!("mix-blend-mode: {};", layer.effects.blend.css()));
+    }
+    if let Some(blur) = layer
+        .effects
+        .background_blur
+        .filter(|b| !b.hidden && b.radius > 0.)
+    {
+        css.push(format!("backdrop-filter: blur({}px);", blur.radius));
+    }
     if let Some(blur) = layer
         .effects
         .blur
@@ -333,10 +489,21 @@ fn effects(layer: &Layer, css: &mut Vec<String>, mut shadows: Vec<String>) {
 fn appearance(layer: &Layer) -> Vec<String> {
     let mut css = vec![];
     match &layer.kind {
-        Kind::Text { .. } => css.push(format!(
-            "color: {};",
-            paint(&layer.fill, layer.fill_opacity)
-        )),
+        Kind::Text { ranges, .. } => {
+            if layer.gradient.is_none() {
+                css.push(format!(
+                    "color: {};",
+                    paint(&layer.fill, layer.fill_opacity)
+                ));
+            } else {
+                css.push(format!("background: {};", background(layer)));
+                css.push("background-clip: text;".into());
+                css.push("color: transparent;".into());
+            }
+            if ranges.iter().any(|span| !span.style.gradient.is_none()) {
+                css.push("/* Для градиентов отдельных фрагментов скопируй SVG. */".into());
+            }
+        }
         Kind::Image { fit, .. } => {
             if let Fit::Crop(crop) = fit {
                 let region = crop.bounds();
@@ -348,14 +515,35 @@ fn appearance(layer: &Layer) -> Vec<String> {
                     "object-view-box: inset({top}% {right}% {bottom}% {left}%);"
                 ));
             }
+            if let Fit::Window { .. } = fit {
+                let area = fit.destination(etch_core::document::Bounds::new(0., 0., 1., 1.));
+                css.push("/* Изображение внутри рамки с overflow: hidden. */".into());
+                for (property, fraction) in [
+                    ("left", area.x),
+                    ("top", area.y),
+                    ("width", area.width),
+                    ("height", area.height),
+                ] {
+                    css.push(format!("{property}: {}%;", decimal(fraction * 100.)));
+                }
+            }
             let fit = match fit {
-                Fit::Cover => "cover",
+                Fit::Cover
+                | Fit::Window {
+                    keep_aspect_ratio: true,
+                    ..
+                } => "cover",
                 Fit::Contain => "contain",
-                Fit::Stretch | Fit::Crop(_) => "fill",
+                Fit::Stretch
+                | Fit::Crop(_)
+                | Fit::Window {
+                    keep_aspect_ratio: false,
+                    ..
+                } => "fill",
             };
             css.push(format!("object-fit: {fit};"));
         }
-        Kind::Group { .. } | Kind::SvgDefinitions if !layer.combination.is_boolean() => (),
+        Kind::Group { .. } | Kind::SvgDefinitions { .. } if !layer.combination.is_boolean() => (),
         _ => css.push(format!("background: {};", background(layer))),
     }
     if matches!(layer.kind, Kind::Ellipse) {
@@ -365,8 +553,9 @@ fn appearance(layer: &Layer) -> Vec<String> {
     } else if layer.radius > 0. {
         css.push(format!("border-radius: {}px;", layer.radius));
     }
+    glyph_strokes(layer, &mut css);
     let shadows = borders(layer, &mut css);
-    if !layer.layout.is_free() || outlines(layer).next().is_some() {
+    if !layer.layout.is_free() || outlines(layer).any(|s| !s.glyphs) {
         css.push("box-sizing: border-box;".into());
     }
     if layer.opacity < 1. {
@@ -378,6 +567,7 @@ fn appearance(layer: &Layer) -> Vec<String> {
 
 fn typography(layer: &Layer) -> Vec<String> {
     let Kind::Text {
+        text,
         family,
         size,
         weight,
@@ -406,10 +596,14 @@ fn typography(layer: &Layer) -> Vec<String> {
     }
     let align = match options.align {
         text::Align::Left => "left",
+        text::Align::Justify => "justify",
         text::Align::Right => "right",
         text::Align::Center => "center",
     };
     css.push(format!("text-align: {align};"));
+    if options.direction.right_to_left(text) {
+        css.push("direction: rtl;".into());
+    }
     match options.vertical_align {
         text::VerticalAlign::Top => (),
         text::VerticalAlign::Center => css.push("align-content: center;".into()),

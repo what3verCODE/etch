@@ -10,7 +10,7 @@ use std::{collections::HashMap, sync::Arc};
 #[derive(Default)]
 pub(super) struct Locations {
     paths: HashMap<String, Option<Location>>,
-    components: Option<Components>,
+    pub(super) components: Option<Components>,
     normalized: bool,
 }
 
@@ -93,6 +93,33 @@ impl Locations {
         result
     }
 
+    /// При короткой замене путь к экземпляру уже найден. Ищем изменённые слои только внутри него.
+    pub(super) fn remember_instance(
+        &mut self,
+        mut location: Location,
+        root: &Layer,
+        edits: &[Operation],
+    ) {
+        if !self.paths.is_empty() {
+            return;
+        }
+        for edit in edits {
+            match edit {
+                Operation::Delete { id }
+                | Operation::Reorder { id, .. }
+                | Operation::Set { id, .. }
+                | Operation::Insert { parent: id, .. } => {
+                    self.paths.insert(id.clone(), None);
+                }
+                _ => {}
+            }
+        }
+        self.paths.insert(root.id.clone(), Some(location.clone()));
+        self.visit(root.children(), Some(&root.id), &mut location);
+        // Локальный поиск не доказывает, что ID свободен во всём документе.
+        self.paths.retain(|_, path| path.is_some());
+    }
+
     fn reserve(&mut self, layer: &Layer, depth: u8) {
         if depth > 24 {
             return;
@@ -154,12 +181,41 @@ impl Locations {
         doc.locate(id)
     }
 
+    /// Только оригинал и его потомки могут служить источниками других слоёв.
+    pub(super) fn in_main(&self, doc: &Document, id: &str) -> bool {
+        if doc.pages.iter().any(|page| page.id == id) {
+            return false;
+        }
+        let Ok(location) = self.path(doc, id) else {
+            return false;
+        };
+        let mut layers = &doc.pages[location.page].layers[..];
+        for index in location.path {
+            let layer = &layers[index];
+            if layer.component.definition().is_some() {
+                return true;
+            }
+            layers = layer.children();
+        }
+        false
+    }
+
     pub(super) fn find(
         &mut self,
         doc: &Document,
         id: &str,
         access: Access<'_>,
     ) -> Result<Location, String> {
+        self.target(doc, id, access).map(|(location, _)| location)
+    }
+
+    /// Возвращает найденный слой вместе с путём, чтобы не обходить дерево повторно после проверки прав.
+    pub(super) fn target<'a>(
+        &mut self,
+        doc: &'a Document,
+        id: &str,
+        access: Access<'_>,
+    ) -> Result<(Location, &'a Layer), String> {
         let location = self.path(doc, id)?;
         let mut layers = doc.pages[location.page].layers.as_slice();
         for &index in &location.path {
@@ -180,7 +236,7 @@ impl Locations {
                 if locked && !access.allows_locked() {
                     return Err(format!("locked layer {id}"));
                 }
-                return Ok(location);
+                return Ok((location, layer));
             }
             if locked {
                 return Err(format!("locked ancestor of {id}"));
@@ -190,37 +246,67 @@ impl Locations {
         Err(format!("missing layer {id}"))
     }
 
-    pub(super) fn prepare_paints(
+    /// Фиксирует наследуемые части изменённой группы до обновления индекса компонентов.
+    pub(super) fn prepare_groups(
         &mut self,
         doc: &Document,
-        location: &Location,
-        id: &str,
+        layer: &Layer,
         fields: &mut super::Properties,
-    ) -> Result<(), String> {
-        if fields.edits_fill() || fields.edits_stroke() {
-            let mut layers = doc.pages[location.page].layers.as_slice();
-            for &index in &location.path {
-                let layer = &layers[index];
-                if layer.id == id && layer.component.source().is_some() {
-                    fields.keep_inherited_paints(layer, self.components(doc)?);
-                }
-                layers = layer.children();
+    ) -> Result<(Option<crate::layout::ItemLayout>, Vec<Attribute>), String> {
+        let placement = fields.item.is_some() || fields.width.is_some() || fields.height.is_some();
+        let inherited = layer.component.source().is_some()
+            && fields.component.is_none()
+            && fields.overrides.is_empty()
+            && (placement || fields.layout.is_some() || fields.edits_inherited_group(layer));
+        let components = inherited.then(|| self.components(doc)).transpose()?;
+        let item = placement.then(|| components.map_or(layer.item, |index| index.item(layer)));
+        let layout_changes = match (components, &fields.layout) {
+            (Some(index), Some(layout)) => layout.changed_attributes(&index.layout(layer)),
+            _ => Vec::new(),
+        };
+        let automatic = fields.text_options.is_none();
+        if matches!(layer.kind, crate::document::Kind::Text { .. }) {
+            let source =
+                components.map_or(layer, |index| index.origin(layer, Attribute::Typography));
+            fields.prepare_text(source, &doc.typographies);
+        }
+        if fields.edits_fill() {
+            let source = components.map_or(layer, |index| index.origin(layer, Attribute::Fill));
+            fields.prepare_color(doc, layer, source)?;
+        }
+        if let Some(index) = components {
+            fields.keep_inherited_groups(layer, index);
+        }
+        // При изменении размера или метрики параметры абзацев берутся с исходной подписи.
+        if automatic
+            && let Some(options) = &mut fields.text_options
+            && !options.paragraphs.is_empty()
+        {
+            let origin = |attr| components.map_or(layer, |index| index.origin(layer, attr));
+            if let (
+                crate::document::Kind::Text { text, .. },
+                crate::document::Kind::Text { text: copy, .. },
+            ) = (
+                &origin(Attribute::Typography).kind,
+                &origin(Attribute::Text).kind,
+            ) {
+                options.paragraphs =
+                    options
+                        .paragraphs
+                        .remap(text, fields.text.as_ref().unwrap_or(copy), None);
             }
         }
         // A newly declared main and its descendants were absent from the old index.
         if matches!(fields.component, Some(Component::Main(_))) {
             self.components = None;
         } else {
-            self.invalidate_source(id);
+            self.invalidate_source(&layer.id);
         }
-        Ok(())
+        Ok((item, layout_changes))
     }
 
     fn components(&mut self, doc: &Document) -> Result<&Components, String> {
-        Ok(match &mut self.components {
-            Some(index) => index,
-            empty @ None => empty.insert(Components::collect(doc)?),
-        })
+        Components::for_edit(&mut self.components, doc)
     }
 
     fn invalidate_source(&mut self, id: &str) {

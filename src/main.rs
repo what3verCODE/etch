@@ -46,17 +46,20 @@ fn run() -> Result<(), String> {
             Some("--document") if open.document.is_none() => open.document = Some(id(args.next())?),
             Some("--page") if open.page.is_none() => open.page = Some(id(args.next())?),
             Some("--layer") if open.layer.is_none() => open.layer = Some(id(args.next())?),
-            Some("--thread") if open.thread.is_none() => {
+            Some("--thread") if open.link.is_none() => {
                 let address = args.next().ok_or("expected an Etch discussion link")?;
-                open.thread = Some(
+                open.link = Some(open::Link::Thread(
                     address
                         .to_str()
                         .ok_or("invalid link")?
                         .parse::<ThreadLink>()?,
-                );
+                ));
             }
-            Some(link) if open.thread.is_none() && link.starts_with("etch://") => {
-                open.thread = Some(link.parse::<ThreadLink>()?);
+            Some(link) if link.trim_start().starts_with("etch://") => {
+                if open.link.is_some() {
+                    return Err("select one link".into());
+                }
+                open.link = Some(link.trim().parse()?);
             }
             _ if is_design_file(&arg) => {
                 if open.file.replace(PathBuf::from(arg)).is_some() {

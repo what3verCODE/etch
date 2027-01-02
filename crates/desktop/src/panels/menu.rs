@@ -3,7 +3,7 @@ use crate::{
     files::Dialog,
     style::{Icon, slot},
 };
-use eframe::egui::{self, Key, KeyboardShortcut, Modifiers, Rect, Ui};
+use eframe::egui::{self, Key, Modifiers, Rect, Ui};
 use etch_core::{document::Page, scene::Scene};
 
 #[derive(Clone, Copy)]
@@ -18,21 +18,14 @@ impl Binding {
         match self {
             Self::Go(key) => format!("G {}", key.name()),
             Self::Mouse(modifiers, gesture) => {
-                let keys = egui::ModifierNames::NAMES.format(&modifiers, ui.ctx().os().is_mac());
+                let keys = crate::style::keys(ui, modifiers);
                 if keys.is_empty() {
                     gesture.to_owned()
                 } else {
                     format!("{keys}+{gesture}")
                 }
             }
-            Self::Press(modifiers, key) => {
-                let shortcut = KeyboardShortcut::new(modifiers, key);
-                let names = egui::ModifierNames {
-                    is_short: true,
-                    ..egui::ModifierNames::NAMES
-                };
-                shortcut.format(&names, ui.ctx().os().is_mac())
-            }
+            Self::Press(modifiers, key) => crate::style::shortcut(ui, modifiers, key),
         }
     }
 
@@ -140,6 +133,7 @@ const MENU: &[Section] = &[
             ("Воспроизвести прототип", Go(Key::V), View),
             ("Осмотреть макет", Go(Key::I), View),
             ("Масштаб 100 %", Press(SHIFT, Key::Num0), View),
+            ("Изоляция выделения", Press(NONE, Key::F), View),
             ("Вместить страницу", Press(SHIFT, Key::Num1), View),
             (
                 "Приблизить выделение",
@@ -155,6 +149,7 @@ const MENU: &[Section] = &[
     (
         "Настройки",
         &[
+            ("Масштаб", Press(NONE, Key::K), EditPage),
             ("Сменить тему интерфейса", Press(ALT, Key::M), View),
             ("Линейки", Press(CTRL_SHIFT, Key::R), View),
             ("Направляющие и сетки", Press(CTRL, Key::Quote), View),
@@ -176,6 +171,16 @@ const REFERENCE: &[Section] = &[
         "Инструменты",
         &[
             ("Выделение", Press(NONE, Key::V), View),
+            (
+                "Приблизить под указателем",
+                Binding::Mouse(NONE, "Z + клик"),
+                View,
+            ),
+            (
+                "Отдалить под указателем",
+                Binding::Mouse(ALT, "Z + клик"),
+                View,
+            ),
             ("Рука", Press(NONE, Key::H), View),
             ("Доска", Press(NONE, Key::B), EditPage),
             ("Прямоугольник", Press(NONE, Key::R), EditPage),
@@ -186,6 +191,7 @@ const REFERENCE: &[Section] = &[
             ("Карандаш", Press(SHIFT, Key::C), EditPage),
             ("Текст", Press(NONE, Key::T), EditPage),
             ("Добавить изображение", Press(SHIFT, Key::K), EditPage),
+            ("Выбор цвета", Press(NONE, Key::I), EditPage),
             ("Комментарий", Press(NONE, Key::C), View),
         ],
     ),
@@ -226,8 +232,14 @@ const REFERENCE: &[Section] = &[
         "Выделение и оформление",
         &[
             ("Скопировать", Press(CTRL, Key::C), HasSelection),
+            ("Скопировать ссылку", Press(ALT.plus(SHIFT), Key::C), View),
             ("Вырезать", Press(CTRL, Key::X), EditSelection),
             ("Вставить", Press(CTRL, Key::V), EditPage),
+            (
+                "Вставить и заменить",
+                Press(CTRL_SHIFT, Key::V),
+                EditSelection,
+            ),
             (
                 "Скопировать свойства",
                 Press(CTRL_ALT, Key::C),
@@ -333,6 +345,7 @@ impl Editor {
         };
         let prefs = &self.preferences;
         match key {
+            Key::F if !m.command => self.isolation.is_some(),
             Key::Backslash if m.command => prefs.dynamic,
             Key::Backslash => prefs.panels,
             Key::R if m.command && m.shift => prefs.rulers,
@@ -369,6 +382,13 @@ impl Editor {
                 ui.menu_button(section, |ui| {
                     ui.spacing_mut().interact_size.y = 28.;
                     for &(label, shortcut, needs) in entries {
+                        let label = match shortcut {
+                            Press(m, Key::K) if m.is_none() && self.canvas.scale_content => {
+                                "Отключить пропорциональное масштабирование"
+                            }
+                            Press(m, Key::K) if m.is_none() => "Включить пропорциональный масштаб",
+                            _ => label,
+                        };
                         let item = egui::Button::new(label)
                             .shortcut_text(shortcut.label(ui))
                             .selected(self.marked(shortcut));

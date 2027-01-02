@@ -1,6 +1,9 @@
 //! Stroke alignment and vector endpoints, shared by picking and both renderers.
 mod hit;
 mod primitive;
+mod sides;
+
+pub use sides::Sides;
 
 use crate::{
     document::{Alignment, Bounds, Pattern, Stroke},
@@ -10,6 +13,33 @@ use kurbo::{BezPath, Circle, PathEl, Point, Rect, Shape as _, Vec2};
 use num_traits::ToPrimitive as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+/// Растр для одной линии. Данные хранятся в общей коллекции изображений документа.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Image {
+    pub asset: String,
+    #[serde(default)]
+    pub keep_aspect_ratio: bool,
+}
+
+impl Image {
+    /// Нормализованные координаты источника до расширения под внешнюю обводку.
+    #[must_use]
+    pub fn source(&self, photo: &crate::media::Raster, bounds: Bounds) -> [f32; 4] {
+        if !self.keep_aspect_ratio {
+            return [0., 0., 1., 1.];
+        }
+        let area = Bounds::new(0., 0., bounds.width, bounds.height);
+        let frame = photo.frame(area, crate::media::Fit::Cover);
+        [
+            -frame.x / frame.width,
+            -frame.y / frame.height,
+            area.width / frame.width,
+            area.height / frame.height,
+        ]
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -140,6 +170,18 @@ impl Stroke {
             Alignment::Center => self.width / 2.,
             Alignment::Outer => self.width,
         }
+    }
+
+    /// Размещает изображение с запасом для центральных и внешних линий, как в Penpot.
+    #[must_use]
+    pub fn image_bounds(&self, bounds: Bounds) -> Bounds {
+        let delta = 2. * self.outset(self.alignment);
+        Bounds::new(
+            bounds.x - delta,
+            bounds.y - delta,
+            delta.mul_add(2., bounds.width),
+            delta.mul_add(2., bounds.height),
+        )
     }
 
     /// Offset centerlines can collapse on small shapes. Dots need to keep
@@ -549,6 +591,103 @@ mod tests {
         layer.additional_strokes = serde_json::from_value(more).expect("more strokes");
         page.layers.push(Arc::new(layer));
         Scene::new(&page)
+    }
+
+    #[test]
+    fn side_dashes_leave_real_gaps_for_picking_and_finish_on_a_dash() {
+        let scene = primitive(
+            json!({"type":"rectangle"}),
+            json!({
+                "width":3,"alignment":"inner","sides":{"right":9,"bottom":8,"left":0},
+                "pattern":{"type":"dashed","dash":7,"gap":4}
+            }),
+            json!([]),
+        );
+        for (x, y, inside) in [
+            (21., 21., true),
+            (29., 21., false),
+            (32., 21., true),
+            (118., 21., true),
+            (111., 29., false),
+            (114., 34., true),
+            (21., 50., false),
+            (21., 95., true),
+            (29., 95., false),
+            (75., 95., false),
+            (70., 95., true),
+            (70., 90., false),
+        ] {
+            assert_eq!(scene.hit((x, y)).is_some(), inside, "{x} {y}");
+        }
+    }
+
+    #[test]
+    fn side_dots_are_cut_by_the_band_and_use_the_local_side_width() {
+        let scene = primitive(
+            json!({"type":"rectangle"}),
+            json!({
+                "width":5,"alignment":"inner","sides":{"right":12,"bottom":16,"left":3},
+                "pattern":{"type":"dotted"}
+            }),
+            json!([]),
+        );
+        for (x, y, inside) in [
+            (30., 24., true),
+            (35., 24., false),
+            (40., 24., true),
+            (30., 26., false),
+            (30., 19., false),
+            (111., 36., true),
+            (107., 36., false),
+            (80., 85., true),
+            (70., 85., false),
+        ] {
+            assert_eq!(scene.hit((x, y)).is_some(), inside, "{x} {y}");
+        }
+    }
+
+    #[test]
+    fn unequal_sides_extend_only_their_own_bounds_and_pick_even_with_zero_top() {
+        for (alignment, frame, hit, miss) in [
+            (
+                "outer",
+                Bounds::new(8., 20., 116., 86.),
+                [9., 123., 105.],
+                [7., 125., 107.],
+            ),
+            (
+                "center",
+                Bounds::new(14., 20., 108., 83.),
+                [15., 121., 102.],
+                [13., 123., 104.],
+            ),
+            (
+                "inner",
+                Bounds::new(20., 20., 100., 80.),
+                [21., 119., 99.],
+                [19., 121., 101.],
+            ),
+        ] {
+            let scene = primitive(
+                json!({"type":"rectangle"}),
+                json!({
+                    "width":0,"alignment":alignment,"sides":{"right":4,"bottom":6,"left":12}
+                }),
+                json!([]),
+            );
+            assert_eq!(scene.items[0].paint_extent(), frame);
+            for (p, expected) in [(hit, true), (miss, false)] {
+                for point in [(p[0], 60.), (p[1], 60.), (70., p[2])] {
+                    assert_eq!(
+                        scene.hit(point).is_some(),
+                        expected,
+                        "{alignment} {point:?}"
+                    );
+                }
+            }
+            assert!(scene.hit((70., 20.5)).is_none());
+            assert!(scene.hit((70., 60.)).is_none());
+        }
     }
 
     #[test]

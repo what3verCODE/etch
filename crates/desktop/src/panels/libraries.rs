@@ -1,3 +1,6 @@
+mod preview;
+pub use preview::LibraryUpdate;
+
 use crate::{After, Command, Editor};
 use eframe::egui::{self, Ui};
 use etch_core::{
@@ -22,7 +25,7 @@ impl Editor {
         let view = Arc::clone(&self.view);
         let doc = &view.state.document;
         let editable = self.actor.can_edit();
-        if !editable && links.is_empty() {
+        if !editable && links.is_empty() && doc.external_libraries.is_empty() {
             return;
         }
         egui::CollapsingHeader::new("БИБЛИОТЕКИ")
@@ -35,6 +38,17 @@ impl Editor {
                         .clicked()
                 {
                     self.send(Command::Catalog);
+                }
+                if !doc.external_libraries.is_empty() {
+                    ui.collapsing(format!("Не подключены   {}",doc.external_libraries.len()),|ui|{
+                        ui.weak("Чтобы восстановить связи, при повторном импорте приложи архивы библиотек.");
+                        egui::ScrollArea::vertical().id_salt(("pending",&doc.id)).max_height(96.).show(ui,|ui|{
+                            for (id, library) in &*doc.external_libraries {
+                                let name=library.name.as_deref().unwrap_or(id);
+                                ui.add(egui::Label::new(name).truncate()).on_hover_text(format!("{id} · {}",library.slug.as_deref().unwrap_or(name)));
+                            }
+                        });
+                    });
                 }
                 if !links.is_empty() {
                     egui::ScrollArea::vertical()
@@ -119,6 +133,10 @@ impl Editor {
             ))
             .clicked()
         {
+            return false;
+        }
+        if mode == Mode::Update {
+            self.send(Command::PreviewLibrary(source.id.clone()));
             return false;
         }
         self.submit(

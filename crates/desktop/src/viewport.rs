@@ -1,15 +1,21 @@
 mod component;
 pub use component::ComponentDrag;
 pub mod composite;
+mod grid_edit;
 mod grids;
 mod guides;
+mod layers;
+pub use layers::Layers;
 mod order;
 pub use order::{Phase, inside, paint_order};
 mod paint;
+mod picker;
+pub use picker::Picker;
 mod picking;
 mod presence;
 pub use presence::Presence;
 mod selection;
+mod spacing;
 
 use crate::{
     After, Editor, Rail, Tool, Zoom,
@@ -22,13 +28,98 @@ use eframe::egui::{
 use etch_core::{
     document::{Bounds, Kind, Layer, Page, new_id},
     edit::Operation,
-    scene::Scene,
+    scene::{Camera, Scene},
 };
 use std::sync::Arc;
 
+const SELECTION_PADDING: f32 = 40.;
+const PAGE_PADDING: f32 = 160.;
+
+pub struct Isolation {
+    pub(super) selection: Vec<String>,
+    pub(super) roots: Vec<String>,
+    pub(super) scene: Arc<Scene>,
+}
+
+impl Isolation {
+    /// Как в Penpot, вновь появившиеся объекты входят в изоляцию, удалённые из неё исчезают.
+    pub(super) fn refresh(self, before: &Arc<Scene>, current: &Arc<Scene>) -> Option<Self> {
+        if Arc::ptr_eq(before, current) {
+            return Some(self);
+        }
+        let focused: std::collections::HashSet<_> = self.roots.iter().collect();
+        let mut roots = Vec::new();
+        let mut depth = None;
+        for item in &current.items {
+            // Потомки уже входят в выделенную ветвь и не должны повторяться в списке слоёв.
+            if depth.is_some_and(|parent| item.depth > parent) {
+                continue;
+            }
+            depth = None;
+            let id = &item.layer.id;
+            if focused.contains(id) || before.get(id).is_none() {
+                roots.push(id.clone());
+                depth = Some(item.depth);
+            }
+        }
+        Self::new(current, roots, self.selection)
+    }
+
+    pub(super) fn new(
+        scene: &Scene,
+        mut roots: Vec<String>,
+        selection: Vec<String>,
+    ) -> Option<Self> {
+        roots.retain(|id| scene.get(id).is_some());
+        if roots.is_empty() {
+            return None;
+        }
+        roots.sort_unstable_by_key(|id| scene.index_of(id));
+        Some(Self {
+            scene: Arc::new(scene.isolated(&roots)),
+            selection,
+            roots,
+        })
+    }
+}
+
+impl Editor {
+    pub(super) fn active_scene(&self) -> Arc<Scene> {
+        Arc::clone(
+            self.isolation
+                .as_ref()
+                .map_or(&self.view.scenes[self.page], |mode| &mode.scene),
+        )
+    }
+
+    pub(super) fn toggle_isolation(&mut self, scene: &Scene) {
+        if let Some(mut mode) = self.isolation.take() {
+            let page = &self.view.scenes[self.page];
+            mode.selection.retain(|id| page.get(id).is_some());
+            self.canvas.selection = mode.selection;
+            self.restore_page();
+        } else {
+            let roots = self.canvas.roots(scene);
+            if roots.is_empty() {
+                return;
+            }
+            self.remember_page();
+            let selection = std::mem::take(&mut self.canvas.selection);
+            self.isolation = Isolation::new(scene, roots, selection);
+            self.zoom = Some(Zoom::Isolation);
+        }
+        self.update_rows();
+    }
+}
+
+pub const TOOLBAR_WIDTH: f32 = 460.;
+
 fn toolbar_rect(area: Rect, rulers: bool) -> Rect {
     let y = if rulers { 28.0 } else { 8.0 };
-    Rect::from_center_size(area.center_top() + vec2(0., y + 29.), vec2(460., 58.))
+    Rect::from_center_size(
+        area.center_top() + vec2(0., y + 29.),
+        vec2(TOOLBAR_WIDTH, 58.),
+    )
 }
 
 fn corners(bounds: Rect) -> [Pos2; 4] {
@@ -41,7 +132,7 @@ fn corners(bounds: Rect) -> [Pos2; 4] {
 }
 
 impl Editor {
-    pub(super) fn surface(&mut self, ui: &mut Ui, page: &Page, scene: &Scene) {
+    pub(super) fn surface(&mut self, ui: &mut Ui, page: &Page, scene: &Arc<Scene>) {
         let area = ui.max_rect();
         let editable = self.actor.can_edit() && page.library.is_none();
         let toolbar = if editable {
@@ -49,7 +140,7 @@ impl Editor {
         } else {
             Rect::NOTHING
         };
-        self.adjust_camera(area, scene);
+        self.adjust_camera(area, scene, ui.ctx().pointer_hover_pos());
         if let Some(route) = &mut self.route
             && let Some(camera) = route.position(area.size())
         {
@@ -61,18 +152,28 @@ impl Editor {
             Sense::click_and_drag(),
         );
         let placing = self.assets.drag.is_some();
-        if !placing
+        let picking = self.picker.is_some();
+        let editing_grid = !picking && self.grid_pointer(ui, &response, scene, page, toolbar);
+        if !picking
+            && !placing
+            && !editing_grid
             && self.route.is_none()
             && !self.connection_pointer(ui, &response, page, scene, toolbar)
         {
             self.pointer(ui, &response, page, scene, toolbar);
         }
         self.paint(ui, scene, page);
-        self.menu(&response, scene, page);
+        if editing_grid {
+            self.grid_overlay(ui, &response, scene, page);
+        } else if !picking {
+            self.menu(&response, scene, page);
+        }
         self.draw_guides(ui, area, page, scene);
         self.draw_snapping(ui, area);
         self.draw_path_editor(ui, area, scene);
-        self.draw_threads(ui, area, page, scene);
+        if !picking {
+            self.draw_threads(ui, area, page, scene);
+        }
         self.draw_connections(ui, page, scene, toolbar);
         self.show_participants(ui, page, &response, toolbar);
         if placing {
@@ -94,13 +195,18 @@ impl Editor {
             if self.preferences.rulers {
                 self.draw_rulers(ui, area);
             }
-            if editable {
+            if editing_grid {
+                self.grid_actions(ui, toolbar, scene);
+            } else if editable {
                 self.toolbar(ui, toolbar);
             }
         }
+        if picking {
+            self.pick_color(ui, &response, scene, toolbar);
+        }
     }
 
-    fn adjust_camera(&mut self, area: Rect, scene: &Scene) {
+    fn adjust_camera(&mut self, area: Rect, scene: &Scene, pointer: Option<Pos2>) {
         if let Some(old) = self.viewport
             && old.size() != area.size()
         {
@@ -120,16 +226,44 @@ impl Editor {
                     .camera
                     .zoom_at(area.width() / 2.0, area.height() / 2.0, scale);
             }
-            Some(Zoom::Selected) => {
-                if let Some(bounds) = self
-                    .canvas
-                    .selection
+            Some(Zoom::Step(factor)) => {
+                let point = pointer
+                    .filter(|p| area.contains(*p))
+                    .unwrap_or_else(|| area.center())
+                    - area.min;
+                let camera = &mut self.canvas.camera;
+                camera.zoom_at(point.x, point.y, camera.zoom * factor);
+            }
+            Some(mode @ (Zoom::Selected | Zoom::Isolation)) => {
+                let ids = if matches!(mode, Zoom::Isolation)
+                    && let Some(focus) = &self.isolation
+                {
+                    &focus.roots
+                } else {
+                    &self.canvas.selection
+                };
+                if let Some(bounds) = ids
                     .iter()
                     .filter_map(|id| scene.get(id))
                     .map(etch_core::scene::Item::extent)
                     .reduce(Bounds::union)
                 {
-                    self.canvas.fit(area, bounds);
+                    self.canvas.fit_bounds(area, bounds, SELECTION_PADDING);
+                }
+            }
+            Some(Zoom::All) => {
+                if let Some(bounds) = scene
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        item.parent
+                            .is_none_or(|i| scene.get(&scene.items[i].layer.id).is_none())
+                            && scene.get(&item.layer.id).is_some()
+                    })
+                    .map(etch_core::scene::Item::extent)
+                    .reduce(Bounds::union)
+                {
+                    self.canvas.fit_bounds(area, bounds, PAGE_PADDING);
                 }
             }
             Some(Zoom::Fit) => {
@@ -137,7 +271,13 @@ impl Editor {
                 let bounds = scene
                     .items
                     .iter()
-                    .filter(|item| item.parent.is_none())
+                    .filter(|item| {
+                        item.parent.is_none()
+                            || self.isolation.is_some()
+                                && item
+                                    .parent
+                                    .is_some_and(|i| scene.get(&scene.items[i].layer.id).is_none())
+                    })
                     .filter_map(|item| item.visible_bounds)
                     .reduce(Bounds::union)
                     .unwrap_or(fallback);
@@ -200,38 +340,84 @@ impl Editor {
         );
     }
 
+    fn magnify(&mut self, ui: &Ui, response: &Response, offset: egui::Vec2) -> bool {
+        if self.canvas.gesture.is_none()
+            && !ui.ctx().egui_wants_keyboard_input()
+            && ui.input(|input| {
+                input.focused
+                    && input.key_down(Key::Z)
+                    && !input.modifiers.command
+                    && !input.modifiers.ctrl
+            })
+        {
+            let decrease = ui.input(|input| input.modifiers.alt);
+            ui.ctx().set_cursor_icon(if decrease {
+                CursorIcon::ZoomOut
+            } else {
+                CursorIcon::ZoomIn
+            });
+            if response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
+                let camera = &mut self.canvas.camera;
+                camera.zoom_at(
+                    offset.x,
+                    offset.y,
+                    if decrease {
+                        camera.zoom / Camera::STEP
+                    } else {
+                        camera.zoom * Camera::STEP
+                    },
+                );
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Во время ввода текста остаются доступны только масштаб и прокрутка холста.
+    fn navigate_canvas(&mut self, ui: &Ui, offset: egui::Vec2) {
+        let (zoom, scroll) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta));
+        if (zoom - 1.).abs() > f32::EPSILON {
+            self.canvas
+                .camera
+                .zoom_at(offset.x, offset.y, self.canvas.camera.zoom * zoom);
+        } else if scroll != egui::Vec2::ZERO {
+            self.canvas.camera.pan(scroll.x, scroll.y);
+        }
+    }
+
     fn pointer(&mut self, ui: &Ui, response: &Response, page: &Page, scene: &Scene, toolbar: Rect) {
         if self.transform_interrupted(ui) {
             return;
         }
-        if self.inline.is_some()
-            || self.documents.is_some()
-            || self.dialog.is_some()
-            || response.context_menu_opened()
-        {
+        if self.documents.is_some() || self.dialog.is_some() || response.context_menu_opened() {
             return;
         }
         let Some(pos) = ui.input(|i| i.pointer.interact_pos()) else {
             return;
         };
         let area = response.rect;
-        let over =
-            response.contains_pointer() && (!self.preferences.panels || !toolbar.contains(pos));
+        let over = response.contains_pointer()
+            && (!self.preferences.panels || !toolbar.contains(pos))
+            && !self
+                .expand_sidebar_button(area)
+                .is_some_and(|rect| rect.contains(pos));
         let offset = pos - area.min;
+        if self.inline.is_some() {
+            if over && !egui::Popup::is_any_open(ui.ctx()) {
+                self.navigate_canvas(ui, offset);
+            }
+            return;
+        }
         let pan = ui.input(|i| i.key_down(Key::Space)) || self.canvas.tool == Tool::Pan;
         if matches!(self.canvas.gesture, Some(Gesture::Guide { .. })) {
             self.drag_guide(ui, page, scene, area, pos);
             return;
         }
+        if over && !pan && self.magnify(ui, response, offset) {
+            return;
+        }
         if over {
-            let (zoom, scroll) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta));
-            if (zoom - 1.).abs() > f32::EPSILON {
-                self.canvas
-                    .camera
-                    .zoom_at(offset.x, offset.y, self.canvas.camera.zoom * zoom);
-            } else if scroll != egui::Vec2::ZERO {
-                self.canvas.camera.pan(scroll.x, scroll.y);
-            }
+            self.navigate_canvas(ui, offset);
             let cursor = if pan {
                 CursorIcon::Grab
             } else if let Some((axis, _)) = self.guide_at(page, scene, area, pos) {
@@ -319,8 +505,7 @@ impl Editor {
                 && self.ruler(area, pos).is_none()
                 && (!self.preferences.panels
                     || !toolbar_rect(area, self.preferences.rulers).contains(pos));
-            self.canvas
-                .retarget(scene, page, area, pos, keys.shift, inside);
+            self.canvas.retarget(scene, page, area, pos, keys, inside);
             if self.canvas.drop_forbidden() {
                 ui.ctx().set_cursor_icon(CursorIcon::NotAllowed);
             }
@@ -370,10 +555,14 @@ impl Editor {
             return;
         }
         if self.canvas.tool == Tool::Move {
-            if self.begin_transform(scene, area, pos) {
+            if self.begin_transform(scene, area, pos) || self.begin_spacing(scene, area, pos) {
                 return;
             }
             if let Some(item) = self.canvas.pick(scene, point, keys.command) {
+                if keys.alt && keys.shift && self.canvas.selection.contains(&item.layer.id) {
+                    self.canvas.select(&item.layer.id, true);
+                    return;
+                }
                 if self.actor.can_edit() && page.library.is_none() && self.pending.is_none() {
                     self.canvas
                         .start_move(scene, &item.layer.id, pos, keys.shift, base);
@@ -396,7 +585,7 @@ impl Editor {
             let parent = board_at(scene, point, &page.id).to_owned();
             self.canvas.gesture = Some(Gesture::Draw {
                 start: pos,
-                current: pos,
+                rect: Rect::from_two_pos(pos, pos),
                 base,
                 parent,
             });
@@ -405,14 +594,11 @@ impl Editor {
 
     fn release(&mut self, scene: &Scene, area: Rect) {
         match self.canvas.gesture.as_ref() {
+            Some(Gesture::Spacing(_)) => self.finish_spacing(scene),
             Some(Gesture::Draw {
-                start,
-                current,
-                base,
-                parent,
+                rect, base, parent, ..
             }) => {
-                let rect = Rect::from_two_pos(*start, *current);
-                self.create(scene, area, rect, *base, parent.clone());
+                self.create(scene, area, *rect, *base, parent.clone());
                 self.canvas.cancel();
             }
             Some(Gesture::Area { start, current }) => {
@@ -423,16 +609,36 @@ impl Editor {
                 self.canvas.select_area(scene, bounds);
                 self.canvas.gesture = None;
             }
-            _ => {
-                if self.canvas.drop_forbidden() {
-                    self.canvas.gesture = None;
-                    self.flash("Сюда нельзя перенести выделенные слои");
-                    return;
-                }
-                if let Some((base, ops)) = self.canvas.finish(scene) {
-                    self.edit_at(base, "Изменить геометрию", ops, After::Stay);
-                }
-            }
+            _ => self.finish_move(scene, true),
+        }
+    }
+
+    /// Отпускание указателя выбирает копию, Escape после отпускания Alt только подтверждает её положение.
+    pub(super) fn finish_move(&mut self, scene: &Scene, select_copy: bool) {
+        if self.canvas.drop_forbidden() {
+            self.canvas.gesture = None;
+            self.flash("Сюда нельзя перенести выделенные слои");
+            return;
+        }
+        if let Some((base, ops)) = self.canvas.finish(scene, &self.view.state.document) {
+            let (label, after) = self
+                .canvas
+                .relocation()
+                .and_then(|drag| drag.duplicate_selection(scene))
+                .map_or(
+                    ("Изменить геометрию", After::Stay),
+                    |(source, ids)| {
+                        (
+                            "Дублировать слои",
+                            After::Duplicate {
+                                source,
+                                ids,
+                                select: select_copy,
+                            },
+                        )
+                    },
+                );
+            self.edit_at(base, label, ops, after);
         }
     }
 
@@ -495,72 +701,112 @@ impl Editor {
                     item.transform.inverse()
                 });
         let id = new_id();
+        let pointer = if point {
+            (x, y)
+        } else {
+            self.canvas.world(area, rect.center())
+        };
+        let slot = if let Some(board) = scene
+            .get(&parent)
+            .filter(|item| !item.layer.layout.is_free())
+        {
+            let Some(target) = crate::canvas::LayoutDrop::at(board, pointer, &[]) else {
+                self.flash("В сетке нет доступной ячейки");
+                return;
+            };
+            Some(target)
+        } else {
+            None
+        };
         let mut layer = Layer::new(&id, name, kind, bounds, fill);
         layer.transform = transform;
-        let layer = Arc::new(layer);
+        let item = layer.item;
+        let mut operations = vec![Operation::Insert {
+            parent,
+            index: slot.as_ref().and_then(crate::canvas::LayoutDrop::index),
+            layer: Arc::new(layer),
+        }];
+        if let Some(slot) = slot {
+            slot.assign(&mut operations, &id, item, &self.view.state.document);
+        }
         let after = if tool == Tool::Text {
             After::EditText(id)
         } else {
             After::Select(vec![id])
         };
-        self.edit_at(
-            base,
-            "Новый слой",
-            vec![Operation::Insert {
-                parent,
-                index: None,
-                layer,
-            }],
-            after,
+        self.edit_at(base, "Новый слой", operations, after);
+    }
+
+    /// Предлагает раскладки, доступные для редактируемого выделения.
+    fn layout_choices(&mut self, ui: &mut Ui, scene: &Scene, page: &Page) {
+        let grid = crate::style::shortcut(
+            ui,
+            egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+            Key::A,
         );
+        if ui.button("Flex    Shift+A").clicked() {
+            self.toggle_layout(scene, page, false);
+            ui.close();
+        }
+        if ui.button(format!("Grid    {grid}")).clicked() {
+            self.toggle_layout(scene, page, true);
+            ui.close();
+        }
     }
 
     pub(crate) fn menu(&mut self, response: &Response, scene: &Scene, page: &Page) {
         response.context_menu(|ui| {
+            let command = crate::style::keys(ui, egui::Modifiers::COMMAND);
             self.pick_menu(ui, response, scene);
-            self.properties_menu(ui, scene);
+            self.clipboard_menu(ui, scene, page);
             if self.actor.can_edit() && page.library.is_none() && !self.canvas.selection.is_empty()
             {
                 if self.selected(scene).is_some_and(|item| !item.locked)
-                    && ui.button("Переименовать    Alt+N").clicked()
+                    && ui
+                        .button(format!(
+                            "Переименовать    {}",
+                            crate::style::shortcut(ui, egui::Modifiers::ALT, Key::N)
+                        ))
+                        .clicked()
                 {
                     self.rename_selected(scene);
                     ui.close();
                 }
-                if self.selected(scene).is_some_and(|item| {
-                    matches!(item.layer.kind, Kind::Path { .. }) && !item.locked
-                }) && ui.button("Редактировать узлы    Enter").clicked()
+                if self
+                    .selected(scene)
+                    .is_some_and(|item| item.layer.can_edit_nodes() && !item.locked)
+                    && ui.button("Редактировать    Enter").clicked()
                 {
                     self.edit_content(scene);
                     ui.close();
                 }
-                if ui.button("Сгруппировать     Ctrl+G").clicked() {
+                self.flatten_button(ui, scene, true);
+                if ui
+                    .button(format!("Сгруппировать     {command}+G"))
+                    .clicked()
+                {
                     self.group(scene, page);
                     ui.close();
                 }
                 self.combination_menu(ui, scene, page);
-                if ui.button("Компонент или вариант    Ctrl+K").clicked() {
+                self.multi_component_menu(ui, scene, page);
+                if ui
+                    .button(format!("Компонент или вариант    {command}+K"))
+                    .clicked()
+                {
                     self.component_action(scene, page, false);
                     ui.close();
                 }
-                if ui.button("Flex    Shift+A").clicked() {
-                    self.toggle_layout(scene, page, false);
-                    ui.close();
+                if let Some(item) = self.selected(scene) {
+                    self.component_commands(ui, item, scene, page);
                 }
-                if ui.button("Grid    Ctrl+Shift+A").clicked() {
-                    self.toggle_layout(scene, page, true);
-                    ui.close();
-                }
+                self.layout_choices(ui, scene, page);
                 if self
                     .selected(scene)
                     .is_some_and(|item| matches!(item.layer.kind, Kind::Group { .. }))
                     && ui.button("Разгруппировать   Shift+G").clicked()
                 {
                     self.ungroup(scene, page);
-                    ui.close();
-                }
-                if ui.button("Дублировать       Ctrl+D").clicked() {
-                    self.duplicate(scene, page);
                     ui.close();
                 }
                 if ui.button("На передний план").clicked() {
@@ -577,16 +823,22 @@ impl Editor {
                 }
                 ui.separator();
             }
-            if ui.button("Отменить              Ctrl+Z").clicked() {
+            if ui
+                .button(format!("Отменить              {command}+Z"))
+                .clicked()
+            {
                 self.undo(false);
                 ui.close();
             }
-            if ui.button("Повторить             Ctrl+Y").clicked() {
+            if ui
+                .button(format!("Повторить             {command}+Y"))
+                .clicked()
+            {
                 self.undo(true);
                 ui.close();
             }
             if ui.button("Показать всё       Shift+1").clicked() {
-                self.zoom = Some(Zoom::Fit);
+                self.zoom = Some(Zoom::All);
                 ui.close();
             }
             if ui.button("Комментарии       C").clicked() {

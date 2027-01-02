@@ -31,10 +31,8 @@ impl TokenEditor {
     pub(super) fn new(doc: &Document) -> Self {
         let library = &doc.tokens;
         let set = library
-            .themes
-            .iter()
-            .find(|theme| theme.name == library.active)
-            .and_then(|theme| theme.sets.last())
+            .active_sets()
+            .last()
             .or_else(|| library.sets.first().map(|set| &set.name))
             .cloned()
             .unwrap_or_else(|| String::from("Базовые"));
@@ -59,10 +57,7 @@ impl TokenEditor {
 
     fn browse(&mut self, ui: &mut Ui) {
         let library = Arc::clone(&self.original);
-        let active = library
-            .themes
-            .iter()
-            .find(|theme| theme.name == library.active);
+        let active = library.active_sets();
         ui.heading("Управление токенами");
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Tokens, "Токены");
@@ -80,15 +75,23 @@ impl TokenEditor {
                     .max_height(280.)
                     .show(ui, |ui| {
                         for set in &library.sets {
-                            let enabled =
-                                active.is_some_and(|theme| theme.sets.contains(&set.name));
+                            let enabled = active.contains(&set.name);
                             ui.horizontal(|ui| {
                                 if ui.selectable_label(false, &set.name).clicked() {
-                                    self.start(Form::new(Some(&set.name), Entry::Set { enabled }));
+                                    // Поле формы меняет состав первой темы, индикатор учитывает все группы.
+                                    let member = library
+                                        .themes
+                                        .iter()
+                                        .find(|theme| theme.name == library.active)
+                                        .map_or(enabled, |theme| theme.sets.contains(&set.name));
+                                    self.start(Form::new(
+                                        Some(&set.name),
+                                        Entry::Set { enabled: member },
+                                    ));
                                 }
                                 ui.weak(format!("Токенов  {}", set.tokens.len()));
                                 if enabled {
-                                    ui.weak("В теме");
+                                    ui.weak("Активен");
                                 }
                             });
                         }
@@ -96,10 +99,11 @@ impl TokenEditor {
             }
             Tab::Themes => {
                 if ui.button("Новая тема").clicked() {
-                    let sets = active.map_or_else(Vec::new, |theme| theme.sets.clone());
+                    let sets = active;
                     self.start(Form::new(
                         None,
                         Entry::Theme {
+                            group: String::new(),
                             sets,
                             activate: false,
                         },
@@ -111,12 +115,13 @@ impl TokenEditor {
                         for theme in &library.themes {
                             ui.horizontal(|ui| {
                                 if ui
-                                    .selectable_label(theme.name == library.active, &theme.name)
+                                    .selectable_label(library.is_active(&theme.name), &theme.name)
                                     .clicked()
                                 {
                                     self.start(Form::new(
                                         Some(&theme.name),
                                         Entry::Theme {
+                                            group: theme.group.clone(),
                                             sets: theme.sets.clone(),
                                             activate: false,
                                         },
@@ -209,7 +214,7 @@ impl TokenEditor {
     pub fn show(&mut self, ui: &mut Ui, editor: &mut Editor) -> bool {
         let state = Arc::clone(&editor.view.state);
         let doc = &state.document;
-        if doc.id != self.document || !editor.actor.can_edit() {
+        if doc.id != self.document || !editor.actor.can_edit() || doc.tokens.is_external() {
             return true;
         }
         if self.submitted && editor.pending.is_none() {

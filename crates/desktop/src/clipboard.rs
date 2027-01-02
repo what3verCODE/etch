@@ -1,5 +1,6 @@
 //! Portable canvas clipboard. Text fields receive their own native paste events.
 
+mod formats;
 mod images;
 mod packet;
 mod properties;
@@ -18,16 +19,49 @@ use std::sync::{
     Arc,
     mpsc::{self, Receiver, TryRecvError},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+pub struct Duplicate {
+    source: String,
+    copy: String,
+    at: Instant,
+}
+
+impl Duplicate {
+    /// Повторяет последнее смещение, пока пользователь дублирует ту же пару соседей.
+    fn offset(&self, scene: &Scene, selected: &str) -> Option<(f32, f32)> {
+        const REPEAT_WINDOW: Duration = Duration::from_secs(10);
+        if self.at.elapsed() >= REPEAT_WINDOW || selected != self.source && selected != self.copy {
+            return None;
+        }
+        let source = scene.get(&self.source)?;
+        let copy = scene.get(&self.copy)?;
+        // После переноса в другой контейнер координаты уже заданы в разных системах отсчёта.
+        if source.parent != copy.parent {
+            return None;
+        }
+        let a = source.layer.bounds;
+        let b = copy.layer.bounds;
+        let steps = if selected == self.source { 2. } else { 1. };
+        Some(((b.x - a.x) * steps, (b.y - a.y) * steps))
+    }
+}
 
 enum Prepared {
     Copy(String),
+    Board(ColorImage),
+    Content {
+        payload: String,
+        message: &'static str,
+    },
     ReadBack {
         text: String,
         remove: Vec<Operation>,
     },
     Cut(Vec<Operation>),
     Insert(Paste),
+    Replace(String),
+    Image(Arc<ColorImage>),
     Properties(String),
     Style {
         operations: Vec<Operation>,
@@ -42,6 +76,7 @@ enum Stage {
 
 enum Read {
     Properties,
+    Replace,
     Confirm {
         text: String,
         remove: Vec<Operation>,
@@ -69,6 +104,12 @@ impl Stage {
                 });
                 let on_time = ctx.input(|input| input.time < *until);
                 match (request, event) {
+                    (Read::Replace, Some(Event::Paste(data))) if on_time => {
+                        Some(Ok(Prepared::Replace(data)))
+                    }
+                    (Read::Replace, Some(Event::PasteImage(image))) if on_time => {
+                        Some(Ok(Prepared::Image(image)))
+                    }
                     (Read::Properties, Some(Event::Paste(data)))
                         if on_time && data.starts_with(properties::MARKER) =>
                     {
@@ -84,6 +125,9 @@ impl Stage {
                         None
                     }
                     (Read::Properties, _) => Some(Err("В буфере обмена нет свойств Etch".into())),
+                    (Read::Replace, _) => {
+                        Some(Err("Буфер обмена не ответил. Выделение не изменено".into()))
+                    }
                     (Read::Confirm { .. }, _) => Some(Err(
                         "Буфер обмена не подтвердил запись. Слои остались на месте".into(),
                     )),
@@ -143,6 +187,34 @@ impl Editor {
         }
     }
 
+    /// Запрашивает буфер у окна и проверяет исходное выделение при получении ответа.
+    fn request_clipboard(&mut self, ctx: &Context, request: Read) {
+        if self.clipboard.is_some() {
+            self.flash("Буфер обмена ещё занят");
+            return;
+        }
+        self.error = None;
+        self.clipboard = Some(Pending::new(
+            self,
+            Stage::Read {
+                request,
+                until: ctx.input(|input| input.time + 2.0),
+            },
+        ));
+        ctx.send_viewport_cmd(ViewportCommand::RequestPaste);
+        ctx.request_repaint();
+    }
+
+    /// Ctrl+Shift+V заменяет одну цель только при вставке скопированных слоёв.
+    pub(crate) fn request_replace_paste(&mut self, ctx: &Context) {
+        if self.actor.can_edit()
+            && self.pending.is_none()
+            && self.view.state.document.pages[self.page].library.is_none()
+        {
+            self.request_clipboard(ctx, Read::Replace);
+        }
+    }
+
     pub(super) fn poll_clipboard(&mut self, ctx: &Context) {
         let Some(mut pending) = self.clipboard.take() else {
             return;
@@ -168,6 +240,14 @@ impl Editor {
             return;
         }
         match result {
+            Ok(Prepared::Board(image)) => {
+                ctx.copy_image(image);
+                self.flash("Изображение скопировано в буфер обмена");
+            }
+            Ok(Prepared::Content { payload, message }) => {
+                ctx.copy_text(payload);
+                self.flash(message);
+            }
             Ok(Prepared::Copy(text)) => {
                 self.flash(if text.starts_with(properties::MARKER) {
                     "Свойства скопированы"
@@ -192,6 +272,8 @@ impl Editor {
                 self.edit("Вырезать слои", operations, After::Select(Vec::new()));
             }
             Ok(Prepared::ReadBack { .. } | Prepared::Cut(_)) => self.flash("Вырезание отменено"),
+            Ok(Prepared::Replace(data)) => self.paste_clipboard(ctx, data, true),
+            Ok(Prepared::Image(image)) => self.paste_image(ctx, image),
             Ok(Prepared::Properties(data)) => self.paste_properties(ctx, data),
             Ok(Prepared::Style {
                 operations,
@@ -214,6 +296,49 @@ impl Editor {
         }
     }
 
+    /// Команды контекстного меню проходят те же проверки, что события системного буфера.
+    pub(super) fn clipboard_menu(&mut self, ui: &mut eframe::egui::Ui, scene: &Scene, page: &Page) {
+        use eframe::egui::{Key, Modifiers};
+        if !self.actor.can_inspect() {
+            return;
+        }
+        let editable = self.actor.can_edit() && page.library.is_none() && self.pending.is_none();
+        let entry = |ui: &mut eframe::egui::Ui, label: &str, keys: Modifiers, key: Key| {
+            let shortcut = crate::style::shortcut(ui, keys, key);
+            let clicked = ui.button(format!("{label}    {shortcut}")).clicked();
+            if clicked {
+                ui.close();
+            }
+            clicked
+        };
+        if !self.canvas.selection.is_empty() {
+            if entry(ui, "Скопировать", Modifiers::COMMAND, Key::C) {
+                self.copy_layers(ui.ctx(), scene, page, false);
+            }
+            if entry(
+                ui,
+                "Скопировать ссылку",
+                Modifiers::ALT | Modifiers::SHIFT,
+                Key::C,
+            ) {
+                self.copy_workspace_link(ui.ctx());
+            }
+            if editable && entry(ui, "Вырезать", Modifiers::COMMAND, Key::X) {
+                self.copy_layers(ui.ctx(), scene, page, true);
+            }
+        }
+        if editable && entry(ui, "Вставить", Modifiers::COMMAND, Key::V) {
+            ui.ctx().send_viewport_cmd(ViewportCommand::RequestPaste);
+        }
+        if editable
+            && !self.canvas.selection.is_empty()
+            && entry(ui, "Дублировать", Modifiers::COMMAND, Key::D)
+        {
+            self.duplicate(scene, page);
+        }
+        self.formats_menu(ui, scene);
+    }
+
     pub(super) fn copy_layers(&mut self, ctx: &Context, scene: &Scene, page: &Page, cut: bool) {
         if cut && !self.actor.can_edit() {
             return;
@@ -234,19 +359,64 @@ impl Editor {
         });
     }
 
+    /// Дублирует выделение через общую операцию документа, не затрагивая буфер обмена.
     pub(super) fn duplicate(&mut self, scene: &Scene, page: &Page) {
+        const BOARD_GAP: f32 = 50.;
         if !self.actor.can_edit() {
             return;
         }
-        let packet = Packet::capture(&self.view, page, scene, &self.canvas.roots(scene));
-        match packet.place(&self.view, page, scene, None) {
-            Ok(paste) => self.edit(
-                "Дублировать слои",
-                paste.operations,
-                After::Select(paste.ids),
-            ),
-            Err(error) => self.error = Some(error),
+        let mut roots: Vec<_> = self.canvas.root_items(scene).collect();
+        roots.sort_unstable_by_key(|item| scene.index_of(&item.layer.id));
+        let Some(first) = roots.first() else { return };
+        // Отдельную доску помещаем справа. Фигуры и экземпляры дублируем на месте.
+        let (dx, dy) = self
+            .last_duplicate
+            .as_ref()
+            .and_then(|last| last.offset(scene, &first.layer.id))
+            .unwrap_or_else(|| {
+                if matches!(first.layer.kind, Kind::Board { .. }) && first.layer.component.is_none()
+                {
+                    (first.layer.bounds.width + BOARD_GAP, 0.)
+                } else {
+                    (0., 0.)
+                }
+            });
+        let ids: Vec<_> = roots.iter().map(|_| new_id()).collect();
+        let copies = roots
+            .iter()
+            .zip(&ids)
+            .map(|(item, id)| (item.layer.id.clone(), id.clone()))
+            .collect();
+        self.edit(
+            "Дублировать слои",
+            vec![Operation::DuplicateLayers {
+                page: page.id.clone(),
+                copies,
+                dx,
+                dy,
+            }],
+            After::Duplicate {
+                source: first.layer.id.clone(),
+                ids,
+                select: true,
+            },
+        );
+    }
+
+    /// Меняет выделение после подтверждения вставки и появления всех слоёв на странице.
+    pub(super) fn confirm_selection(&mut self, ids: Vec<String>, source: Option<String>) {
+        let scene = &self.view.scenes[self.page];
+        if ids.iter().any(|id| scene.get(id).is_none()) {
+            return;
         }
+        if let (Some(source), Some(copy)) = (source, ids.first()) {
+            self.last_duplicate = Some(Duplicate {
+                source,
+                copy: copy.clone(),
+                at: Instant::now(),
+            });
+        }
+        self.canvas.selection = ids;
     }
 
     fn paste_position(&self, ctx: &Context) -> (f32, f32) {
@@ -259,22 +429,18 @@ impl Editor {
         })
     }
 
-    fn insertion_point(&self, ctx: &Context, scene: &Scene, page: &Page) -> (String, (f32, f32)) {
+    fn insertion_point(&self, ctx: &Context) -> (String, (f32, f32)) {
         let point = self.paste_position(ctx);
+        let scene = &self.view.scenes[self.page];
+        let page = &self.view.state.document.pages[self.page];
         crate::canvas::insertion_point(scene, &page.id, point, self.canvas.selected_board(scene))
     }
 
-    pub(super) fn paste_image(
-        &mut self,
-        ctx: &Context,
-        scene: &Scene,
-        page: &Page,
-        raw: Arc<ColorImage>,
-    ) {
+    pub(super) fn paste_image(&mut self, ctx: &Context, raw: Arc<ColorImage>) {
         if !self.actor.can_edit() {
             return;
         }
-        let (parent, (x, y)) = self.insertion_point(ctx, scene, page);
+        let (parent, (x, y)) = self.insertion_point(ctx);
         self.prepare_clipboard(ctx, move |view, _| {
             let image = Raster::from_rgba(
                 raw.resolution(),
@@ -321,13 +487,7 @@ impl Editor {
         });
     }
 
-    pub(super) fn paste_clipboard(
-        &mut self,
-        ctx: &Context,
-        scene: &Scene,
-        page: &Page,
-        text: String,
-    ) {
+    pub(super) fn paste_clipboard(&mut self, ctx: &Context, text: String, replace: bool) {
         if !self.actor.can_edit() || text.is_empty() {
             return;
         }
@@ -336,12 +496,15 @@ impl Editor {
             return;
         }
         if text.starts_with(packet::MARKER) {
-            let target = Target {
-                selected: self
-                    .canvas
-                    .selected_board(scene)
-                    .map(|item| item.layer.id.clone()),
-                point: self.paste_position(ctx),
+            let target = match self.canvas.selection.as_slice() {
+                [id] if replace => Target::Replace(id.clone()),
+                _ => Target::At {
+                    selected: self
+                        .canvas
+                        .selected_board(&self.view.scenes[self.page])
+                        .map(|item| item.layer.id.clone()),
+                    point: self.paste_position(ctx),
+                },
             };
             self.prepare_clipboard(ctx, move |view, index| {
                 let doc = &view.state.document;
@@ -349,14 +512,18 @@ impl Editor {
                     view,
                     &doc.pages[index],
                     &view.scenes[index],
-                    Some(&target),
+                    target,
                 )?;
                 doc.apply(&paste.operations)?;
                 Ok(Prepared::Insert(paste))
             });
             return;
         }
-        let (parent, local) = self.insertion_point(ctx, scene, page);
+        let (parent, local) = self.insertion_point(ctx);
+        if is_svg(&text) {
+            self.paste_svg(ctx, parent, local, text);
+            return;
+        }
         match text_layer(&text, local) {
             Ok(layer) => {
                 let id = layer.id.clone();
@@ -373,6 +540,28 @@ impl Editor {
             Err(error) => self.error = Some(error.into()),
         }
     }
+}
+
+/// Распознаёт начало SVG с необязательными XML-декларацией и комментариями.
+/// Полную проверку разметки выполняет импортёр вне потока интерфейса.
+fn is_svg(text: &str) -> bool {
+    let mut head = text
+        .trim_start()
+        .trim_start_matches('\u{feff}')
+        .trim_start();
+    if head.starts_with("<?xml")
+        && let Some((_, rest)) = head.split_once("?>")
+    {
+        head = rest.trim_start();
+    }
+    while let Some(comment) = head.strip_prefix("<!--") {
+        let Some((_, rest)) = comment.split_once("-->") else {
+            return false;
+        };
+        head = rest.trim_start();
+    }
+    head.strip_prefix("<svg")
+        .is_some_and(|tail| tail.starts_with('>') || tail.starts_with(char::is_whitespace))
 }
 
 fn text_layer(text: &str, (x, y): (f32, f32)) -> Result<Layer, &'static str> {

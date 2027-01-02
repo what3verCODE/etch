@@ -1,6 +1,10 @@
 //! Measure once in document coordinates, independently of zoom and display DPI.
-use super::{Align, Appearance, Growth, LetterCase, Measurement, PositionedLine, TextRange, spans};
+use super::{
+    Align, Appearance, Growth, LetterCase, Measurement, PositionedLine, TextOptions, TextRange,
+    spans,
+};
 use crate::document::{Bounds, Kind, Layer};
+mod justify;
 use fontdb::{Family, Query, Style, Weight};
 use harfrust::{Buffer, Font, ShapeOptions, ShaperFont};
 use num_traits::ToPrimitive as _;
@@ -11,14 +15,14 @@ use unicode_segmentation::UnicodeSegmentation as _;
 #[derive(Default)]
 pub struct Typesetter {
     fonts: HashMap<(String, u16, bool), Option<Font>>,
-    repeated: HashMap<String, Arc<Measurement>>,
+    repeated: HashMap<String, (Frame, Arc<Measurement>)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Frame {
     Imported,
     Natural,
-    Constrained,
+    Constrained { fill_height: bool },
 }
 
 fn font(family: &str, weight: u16, italic: bool) -> Option<Font> {
@@ -53,8 +57,22 @@ impl Typesetter {
         self.measure(layer, Frame::Imported)
     }
 
+    /// Измеряет очередную версию подписи, оставляя предыдущие варианты за пределами кэша страницы.
+    ///
+    /// # Errors
+    /// Возвращает ошибку для недопустимых метрик или размеров строки.
+    pub fn measure_draft(&mut self, layer: &mut Layer, constrained: bool) -> Result<(), String> {
+        self.repeated.clear();
+        if constrained {
+            self.constrain(layer)
+        } else {
+            self.measure(layer, Frame::Natural)
+        }
+    }
+
     pub(crate) fn constrain(&mut self, layer: &mut Layer) -> Result<(), String> {
-        self.measure(layer, Frame::Constrained)
+        let fill_height = layer.item.height == crate::layout::Sizing::Fill;
+        self.measure(layer, Frame::Constrained { fill_height })
     }
 
     pub(crate) fn reflow(&mut self, layer: &mut Arc<Layer>) -> Result<(), String> {
@@ -83,42 +101,85 @@ impl Typesetter {
         }
     }
 
+    /// Отсутствующие буквы измеряются тем же шрифтом, которым они будут напечатаны.
+    fn append_run(
+        &mut self,
+        text: &str,
+        style: Appearance<'_>,
+        output: &mut Vec<Cluster>,
+    ) -> Result<(), String> {
+        for (part, resolved) in self.font_runs(text, style) {
+            self.face(resolved)
+                .append(part, resolved.line_height, output)?;
+        }
+        Ok(())
+    }
+
     fn lines(
         &mut self,
         text: &str,
         ranges: &[TextRange],
+        options: &TextOptions,
         base: Appearance<'_>,
         limit: f32,
-    ) -> Result<Vec<PositionedLine>, String> {
+    ) -> Result<(Vec<PositionedLine>, f32, f32), String> {
+        let mut longest = 1_f32;
         let mut lines = Vec::new();
         let mut y = 0.;
         let mut offset = 0;
         for (index, paragraph) in text.split('\n').enumerate() {
+            let settings = options.paragraphs.at(index);
+            let default = base.in_paragraph(settings, None);
             let mut prefix = if index == 0 { "" } else { "\n" };
             let mut clusters = Vec::new();
             if paragraph.is_empty() || ranges.is_empty() {
-                self.face(base)
-                    .append(paragraph, base.line_height, &mut clusters)?;
+                self.append_run(paragraph, default, &mut clusters)?;
             } else {
                 for (part, style) in spans(paragraph, ranges, offset) {
-                    let style = base.with(style);
-                    self.face(style)
-                        .append(part, style.line_height, &mut clusters)?;
+                    let style = base.in_paragraph(settings, style);
+                    self.append_run(part, style, &mut clusters)?;
                 }
                 offset += paragraph.chars().count();
             }
             offset += 1;
-            for (part, width, leading, height) in wrap(paragraph, limit, &clusters) {
-                let baseline = y + f32::midpoint(leading, height);
+            let align = settings.align.unwrap_or(options.align);
+            let direction = settings.direction.unwrap_or(options.direction);
+            let rows = wrap(paragraph, limit, &clusters, align == Align::Justify);
+            let mut rows = rows.iter().peekable();
+            while let Some(row) = rows.next() {
+                let baseline = y + f32::midpoint(row.leading, row.height);
+                let mut bounds = Bounds::new(0., baseline, row.width.max(0.01), row.leading);
+                if align == Align::Justify && limit.is_finite() {
+                    if rows.peek().is_some()
+                        && row.justify(
+                            &mut lines,
+                            prefix,
+                            direction,
+                            Bounds {
+                                width: limit,
+                                ..bounds
+                            },
+                        )
+                    {
+                        longest = longest.max(limit);
+                        prefix = "";
+                        y += row.leading;
+                        continue;
+                    }
+                    if direction.right_to_left(paragraph) {
+                        bounds.x = limit - bounds.width;
+                    }
+                }
                 lines.push(PositionedLine {
-                    text: format!("{prefix}{part}"),
-                    bounds: Bounds::new(0., baseline, width.max(0.01), leading),
+                    text: format!("{prefix}{}", row.text),
+                    bounds,
                 });
+                longest = longest.max(bounds.width);
                 prefix = "";
-                y += leading;
+                y += row.leading;
             }
         }
-        Ok(lines)
+        Ok((lines, longest, y))
     }
 
     fn measure(&mut self, layer: &mut Layer, frame: Frame) -> Result<(), String> {
@@ -140,42 +201,44 @@ impl Typesetter {
         {
             return Err(format!("invalid text on {}", layer.id));
         }
-        if let Some(measured) = self.repeated.get(text)
+        // У одинаковых подписей в соседних кнопках могут совпадать рамки до расчёта, но различаться оси Fill.
+        if let Some((source, measured)) = self.repeated.get(text)
+            && *source == frame
             && measured.matches(layer)
         {
             layer.measured = Some(Arc::clone(measured));
             return Ok(());
         }
-        let limit = if options.growth == Growth::AutoWidth && frame != Frame::Constrained {
-            f32::INFINITY
-        } else {
-            layer.bounds.width
-        };
-        let mut lines = self.lines(
+        let limit =
+            if options.growth == Growth::AutoWidth && !matches!(frame, Frame::Constrained { .. }) {
+                f32::INFINITY
+            } else {
+                layer.bounds.width
+            };
+        let (mut lines, longest, height) = self.lines(
             text,
             &super::ranges::metric_ranges(layer, ranges),
+            options,
             layer.text_style().ok_or("missing text style")?,
             limit,
         )?;
-        let longest = lines
-            .iter()
-            .map(|line| line.bounds.width)
-            .fold(1_f32, f32::max);
-        let height = lines.iter().map(|line| line.bounds.height).sum();
         if frame != Frame::Imported && options.growth != Growth::Fixed {
             if options.growth == Growth::AutoWidth && frame == Frame::Natural {
                 layer.bounds.width = longest;
             }
-            if frame != Frame::Constrained || layer.item.height != crate::layout::Sizing::Fill {
+            if !matches!(frame, Frame::Constrained { fill_height: true }) {
                 layer.bounds.height = height;
             }
         }
         let offset = options.vertical_align.offset(layer.bounds.height, height);
+        let mut paragraph = 0;
         for line in &mut lines {
+            let (align, _) = options.line_options(line, &mut paragraph);
             line.bounds.y += offset;
             let space = layer.bounds.width - line.bounds.width;
-            line.bounds.x = match options.align {
+            line.bounds.x = match align {
                 Align::Left => 0.,
+                Align::Justify => line.bounds.x,
                 Align::Center => space / 2.,
                 Align::Right => space,
             };
@@ -187,7 +250,8 @@ impl Typesetter {
         if self.repeated.len() < 1024
             && let Kind::Text { text, .. } = &layer.kind
         {
-            self.repeated.insert(text.clone(), Arc::clone(measurement));
+            self.repeated
+                .insert(text.clone(), (frame, Arc::clone(measurement)));
         }
         Ok(())
     }
@@ -213,9 +277,14 @@ pub(super) fn line_metrics(font: &Font) -> Option<(f32, f32)> {
     ))
 }
 
-pub(super) fn shape(font: &Font, rendered: &str) -> Result<Buffer, String> {
+pub(super) fn shape(
+    font: &Font,
+    rendered: &str,
+    direction: harfrust::Direction,
+) -> Result<Buffer, String> {
     let mut buffer = Buffer::new();
     buffer.push_str(rendered);
+    buffer.set_direction(direction);
     buffer.guess_segment_properties();
     harfrust::shape(&ShaperFont::new(font), &mut buffer, ShapeOptions::new())
         .map_err(|e| format!("could not shape text: {e:?}"))?;
@@ -235,7 +304,7 @@ impl Face<'_> {
     fn advances(&self, rendered: &str) -> Result<Vec<f32>, String> {
         let mut widths = vec![0.; rendered.len() + 1];
         if let Some(font) = self.font {
-            let buffer = shape(font, rendered)?;
+            let buffer = shape(font, rendered, harfrust::Direction::Invalid)?;
             let scale = self.size / f32::from(font.units_per_em());
             for (glyph, position) in buffer.glyph_infos().iter().zip(buffer.glyph_positions()) {
                 let slot = &mut widths[glyph.cluster as usize];
@@ -311,7 +380,20 @@ struct Cluster {
     whitespace: bool,
 }
 
-fn wrap<'a>(text: &'a str, limit: f32, clusters: &[Cluster]) -> Vec<(&'a str, f32, f32, f32)> {
+struct Row<'a> {
+    text: &'a str,
+    clusters: &'a [Cluster],
+    width: f32,
+    leading: f32,
+    height: f32,
+}
+
+fn wrap<'a>(
+    text: &'a str,
+    limit: f32,
+    clusters: &'a [Cluster],
+    hanging_spaces: bool,
+) -> Vec<Row<'a>> {
     let mut breaks = unicode_linebreak::linebreaks(text).peekable();
     let mut rows = Vec::new();
     let mut start = 0;
@@ -323,11 +405,17 @@ fn wrap<'a>(text: &'a str, limit: f32, clusters: &[Cluster]) -> Vec<(&'a str, f3
         let line = &clusters[start..end];
         let leading = line.iter().map(|c| c.leading).fold(0., f32::max);
         let height = line.iter().map(|c| c.height).fold(0., f32::max);
-        (part, width, leading, height)
+        Row {
+            text: part,
+            clusters: line,
+            width,
+            leading,
+            height,
+        }
     };
     for (index, cluster) in clusters.iter().enumerate() {
         let next = cluster.advance;
-        if index > start && width + next > limit {
+        if index > start && width + next > limit && !(hanging_spaces && cluster.whitespace) {
             let (cut, measured) = preferred.take().unwrap_or((index, width));
             rows.push(row(start, cut, measured));
             start = cut;
@@ -458,6 +546,68 @@ mod tests {
         assert!(layer.positioned_lines().expect("wrap")[0].bounds.y < 60.);
     }
 
+    /// Два пустых абзаца смещают единственное слово целиком за пределы рамки.
+    #[test]
+    fn fixed_text_overflow_includes_the_only_word_after_two_blank_paragraphs() {
+        use crate::{
+            document::{Document, Page},
+            scene::Scene,
+        };
+        let kind = serde_json::from_value(json!({
+            "type":"text","text":"\n\nЗавтра","size":20,"line_height":1.5,
+            "options":{"growth":"fixed"}
+        }))
+        .expect("caption");
+        let text = Layer::new(
+            "caption",
+            "Caption",
+            kind,
+            Bounds::new(0., 0., 180., 45.),
+            "#2468AC",
+        );
+        let mut page = Page::new("one", "Caption");
+        page.layers.push(Arc::new(text));
+        let doc = Document::new("doc", "Document", vec![page]);
+        let scene = Scene::for_document(&doc, &doc.pages[0]).expect("scene");
+        assert_eq!(
+            scene.hit((18., 75.)).expect("last word").layer.id,
+            "caption"
+        );
+        assert!(scene.hit((18., 16.)).is_none());
+    }
+
+    /// По видимым строкам можно выбрать подпись за пределами её фиксированной рамки.
+    #[test]
+    fn fixed_text_overflow_uses_the_measured_rows_for_paint_and_pointer_hits() {
+        use crate::{
+            document::{Document, Page},
+            scene::Scene,
+        };
+        for align in ["top", "center", "bottom"] {
+            let mut layer = caption(align, 20.);
+            layer.bounds.x = 37.;
+            layer.bounds.y = 95.;
+            let frame = layer.bounds;
+            let mut page = Page::new("one", "Caption");
+            page.layers.push(Arc::new(layer));
+            let doc = Document::new("doc", "Document", vec![page]);
+            let scene = Scene::for_document(&doc, &doc.pages[0]).expect("caption");
+            let item = scene.get("caption").expect("visible");
+            assert_eq!(item.bounds, frame);
+            let ink = item.paint_extent();
+            assert!(ink.height > 60., "{align}: {ink:?}");
+            let rows = item.layer.positioned_lines().expect("positions");
+            assert_eq!(rows.len(), 2);
+            for row in rows {
+                let x = frame.x + row.bounds.x + row.bounds.width / 2.;
+                let y = frame.y + row.bounds.y - row.bounds.height / 2.;
+                assert!(scene.hit((x, y)).is_some(), "{align}: {x}, {y}");
+                assert!(scene.hit((frame.x + 5., y)).is_none());
+            }
+            assert!(scene.hit((frame.x + 5., frame.y + 10.)).is_none());
+        }
+    }
+
     #[test]
     fn vertical_alignment_in_a_short_text_mask_cannot_reveal_hidden_lines_outside_the_frame() {
         use crate::{
@@ -501,6 +651,57 @@ mod tests {
         assert!(extent.height > 5.);
         assert!((0..140).all(|x: u16| scene.hit((f32::from(x), 30.)).is_none()));
         assert!((0..140).any(|x: u16| scene.hit((f32::from(x), 75.)).is_some()));
+    }
+
+    /// Изменение ширины и высоты слоя считает базовые линии, а не количество слов в них.
+    #[test]
+    fn justified_auto_height_counts_rows_once_and_keeps_neighbors_after_switching_growth() {
+        let text = "Заказ\nСрок доставки зависит от времени оформления заказа.\nИтого";
+        let kind = serde_json::from_value(json!({
+            "type":"text","text":text,"size":16,"line_height":1.25,
+            "options":{"growth":"auto_height","paragraphs":[
+                {"index":1,"align":"justify"},{"index":2,"align":"right"}
+            ]}
+        }))
+        .expect("caption");
+        let mut layer = Arc::new(Layer::new(
+            "card",
+            "Delivery",
+            kind,
+            Bounds::new(0., 0., 170., 40.),
+            "#000000",
+        ));
+        let mut typesetter = Typesetter::default();
+        typesetter.reflow(&mut layer).expect("wrapped card");
+        let lines = layer.positioned_lines().expect("positions");
+        let mut height = 0.;
+        let mut expanded = false;
+        for row in lines.chunk_by(|a, b| (a.bounds.y - b.bounds.y).abs() < 0.01) {
+            height += 20.;
+            if row.len() > 1 {
+                let word = row
+                    .iter()
+                    .rfind(|word| !word.text.trim().is_empty())
+                    .expect("word");
+                assert!((word.bounds.x + word.bounds.width - 170.).abs() < 0.01);
+                expanded = true;
+            }
+        }
+        assert!(expanded);
+        assert!((layer.bounds.height - height).abs() < 0.01);
+        assert!(lines[0].bounds.x.abs() < 0.01);
+        let last = lines.last().expect("total");
+        assert_eq!(last.text, "\nИтого");
+        assert!((last.bounds.x + last.bounds.width - 170.).abs() < 0.01);
+        let Kind::Text { options, .. } = &mut Arc::make_mut(&mut layer).kind else {
+            panic!("text")
+        };
+        options.growth = Growth::AutoWidth;
+        typesetter.reflow(&mut layer).expect("natural width");
+        let natural = layer.positioned_lines().expect("natural");
+        assert_eq!(natural.len(), 3);
+        assert!((layer.bounds.height - 60.).abs() < 0.01);
+        assert!((natural[1].bounds.width - layer.bounds.width).abs() < 0.01);
     }
 
     #[test]

@@ -6,8 +6,10 @@ mod component;
 mod inspector;
 mod layers;
 pub use layers::Layers;
+pub use layers::branch_rows;
 mod layout;
 mod libraries;
+pub use libraries::LibraryUpdate;
 mod menu;
 pub use menu::ShortcutHelp;
 mod pages;
@@ -79,7 +81,85 @@ fn tabs(ui: &Ui, area: Rect, labels: &[&str], selected: usize, colors: Palette) 
     chosen
 }
 
+/// Видимость и текущая точка захвата живут до закрытия окна. Выбранная ширина относится к профилю.
+#[derive(Default)]
+pub enum Sidebar {
+    #[default]
+    Open,
+    Resizing(f32),
+    Collapsed,
+}
+
+/// Для узких окон оставляем исходную адаптивную ширину и место под инструменты.
+fn sidebar_limits(window: f32) -> (f32, f32) {
+    let base = (window * 0.22).clamp(228., 318.);
+    let limit = (window - base - crate::viewport::TOOLBAR_WIDTH).clamp(base, 500.);
+    (base, limit)
+}
+
 impl Editor {
+    pub(super) fn panel_widths(&self, window: f32) -> (f32, f32) {
+        if !self.preferences.panels {
+            return (0., 0.);
+        }
+        let (base, limit) = sidebar_limits(window);
+        let width = if matches!(self.sidebar, Sidebar::Collapsed) {
+            0.
+        } else {
+            self.preferences
+                .sidebar_width
+                .map_or(base, |w| f32::from(w).clamp(base, limit))
+        };
+        (width, base)
+    }
+
+    pub(super) fn expand_sidebar_button(&self, center: Rect) -> Option<Rect> {
+        (self.preferences.panels && matches!(self.sidebar, Sidebar::Collapsed))
+            .then(|| slot(center, 12., 48., 32., 44.))
+    }
+
+    /// Разделитель перекрывает край холста и сохраняет смещение места захвата внутри ручки.
+    pub(super) fn sidebar_handle(&mut self, ui: &Ui, center: Rect) {
+        use num_traits::ToPrimitive as _;
+        if !self.preferences.panels {
+            return;
+        }
+        if let Some(arrow) = self.expand_sidebar_button(center) {
+            ui.painter().rect_filled(arrow, 7, self.colors.panel);
+            if Icon::Right
+                .button(ui, arrow, "Расширить боковую панель", false, self.colors)
+                .clicked()
+            {
+                self.sidebar = Sidebar::Open;
+            }
+            return;
+        }
+        let edge = slot(center, 0., 52., 8., (center.height() - 52.).max(0.));
+        let id = ui.make_persistent_id("left_sidebar_resize");
+        let drag = ui
+            .interact(edge, id, egui::Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+        if drag.hovered() || drag.dragged() {
+            ui.painter().vline(
+                edge.left(),
+                edge.y_range(),
+                egui::Stroke::new(1.5, self.colors.accent),
+            );
+        }
+        if drag.drag_started() {
+            self.sidebar = Sidebar::Resizing(center.left() - ui.max_rect().left());
+        }
+        if let Some(delta) = drag.total_drag_delta()
+            && let Sidebar::Resizing(width) = self.sidebar
+        {
+            let (base, limit) = sidebar_limits(ui.max_rect().width());
+            self.preferences.sidebar_width = (width + delta.x).round().clamp(base, limit).to_u16();
+            ui.ctx().request_repaint();
+        } else {
+            self.sidebar = Sidebar::Open;
+        }
+    }
+
     fn switch_search_panel(&mut self, field: &egui::Response) {
         let (key, next) = match self.library {
             Library::Layers => (Key::I, Library::Assets),
@@ -100,6 +180,13 @@ impl Editor {
         let area = ui.max_rect();
         let colors = self.colors;
         self.file_header(ui, area, page, scene);
+        let collapse = slot(area, area.width() - 40., 52., 28., 36.);
+        if Icon::Left
+            .button(ui, collapse, "Свернуть боковую панель", false, colors)
+            .clicked()
+        {
+            self.sidebar = Sidebar::Collapsed;
+        }
         let active = if self.rail == Rail::History {
             2
         } else {
@@ -107,7 +194,7 @@ impl Editor {
         };
         if let Some(tab) = tabs(
             ui,
-            slot(area, 12., 52., area.width() - 24., 36.),
+            slot(area, 12., 52., area.width() - 56., 36.),
             &["СЛОИ", "РЕСУРСЫ", "ИСТОРИЯ"],
             active,
             colors,
@@ -233,12 +320,17 @@ impl Editor {
             slot(area, 12., 98., area.width() - 24., area.height() - 111.),
             "properties",
         );
+        if self.swap_panel(&mut panel, page, scene) {
+            return;
+        }
         if self.rail == Rail::Comments {
             self.comments(&mut panel, page);
             return;
         }
+        // Автопрокрутка к типографике на время ввода не сдвигает свойства следующего выделения.
+        let editing_text = self.rail == Rail::Design && self.inline.is_some();
         ScrollArea::vertical()
-            .id_salt(("rail", active))
+            .id_salt(("rail", active, editing_text))
             .show(&mut panel, |ui| {
                 ui.set_min_width(ui.available_width());
                 match self.rail {
@@ -255,15 +347,17 @@ impl Editor {
     }
 
     fn snapping_controls(&mut self, ui: &mut Ui) {
+        let shift = crate::style::keys(ui, egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT));
+        let snap = crate::style::shortcut(ui, egui::Modifiers::COMMAND, Key::Backslash);
         ui.checkbox(&mut self.preferences.dynamic, "Выравнивание по объектам")
-            .on_hover_text("Ctrl+\\    Чтобы временно отключить привязки, удерживай Alt.");
+            .on_hover_text(snap);
         ui.checkbox(&mut self.preferences.guides.snap, "Привязка к направляющим")
-            .on_hover_text("Ctrl+Shift+G    К видимым направляющим линеек.");
+            .on_hover_text(format!("{shift}+G    К видимым направляющим линеек."));
         ui.checkbox(
             &mut self.preferences.guides.grids,
             "Привязка к сеткам досок",
         )
-        .on_hover_text("Ctrl+Shift+'    К линиям видимой сетки своей доски.");
+        .on_hover_text(format!("{shift}+'    К линиям видимой сетки своей доски."));
         ui.checkbox(&mut self.preferences.pixels.snap, "Привязка к пикселям")
             .on_hover_text("Переключить клавишей запятой");
         ui.checkbox(&mut self.preferences.pixels.visible, "Пиксельная сетка")
@@ -284,19 +378,45 @@ impl Editor {
             egui::Color32::BLACK,
         );
         if hit(ui, avatar, "theme", "Тема")
-            .on_hover_text("Сменить тему   Alt+M")
+            .on_hover_text(format!(
+                "Сменить тему   {}",
+                crate::style::shortcut(ui, egui::Modifiers::ALT, Key::M)
+            ))
             .clicked()
         {
             self.toggle_theme(ui.ctx());
         }
         let mut zoom = section(ui, slot(area, origin.max(42.), 10., 64., 32.), "zoom");
-        zoom.menu_button(
-            RichText::new(format!("{:.0}%", self.canvas.camera.zoom * 100.)).size(12.),
-            |ui| {
+        let scale = self.canvas.camera.zoom;
+        let percentage = format!("{:.0}%", scale * 100.);
+        let button = zoom.button(RichText::new(&percentage).size(12.));
+        egui::Popup::menu(&button)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.horizontal(|ui| {
+                    for (icon, label, factor) in [
+                        (Icon::Minus, "Отдалить", 1. / etch_core::scene::Camera::STEP),
+                        (Icon::Plus, "Приблизить", etch_core::scene::Camera::STEP),
+                    ] {
+                        let rect = ui.allocate_space(vec2(28., 28.)).1;
+                        if icon.button(ui, rect, label, false, colors).clicked() {
+                            self.zoom = Some(Zoom::Exact(scale * factor));
+                        }
+                        if icon == Icon::Minus {
+                            ui.add_sized(vec2(52., 28.), egui::Label::new(&percentage));
+                        }
+                    }
+                    if ui.button("Сброс").on_hover_text("Shift+0").clicked() {
+                        self.zoom = Some(Zoom::Exact(1.));
+                        ui.close();
+                    }
+                });
                 for (label, command) in [
-                    ("100%     Shift+0", Zoom::Exact(1.0)),
-                    ("Показать всё     Shift+1", Zoom::Fit),
-                    ("К выделению     Shift+2", Zoom::Selected),
+                    (
+                        "Масштабировать, чтобы всё вместилось     Shift+1",
+                        Zoom::All,
+                    ),
+                    ("Масштабировать до выбранного     Shift+2", Zoom::Selected),
                 ] {
                     if ui.button(label).clicked() {
                         self.zoom = Some(command);
@@ -307,15 +427,17 @@ impl Editor {
                 ui.checkbox(&mut self.preferences.rulers, "Линейки");
                 ui.checkbox(
                     &mut self.preferences.guides.visible,
-                    "Сетки и направляющие    Ctrl+'",
+                    format!(
+                        "Сетки и направляющие    {}",
+                        crate::style::shortcut(ui, egui::Modifiers::COMMAND, Key::Quote)
+                    ),
                 );
                 self.snapping_controls(ui);
                 if ui.button("Скрыть панели    \\").clicked() {
                     self.preferences.panels = false;
                     ui.close();
                 }
-            },
-        );
+            });
         let mut x = area.width() - 116.;
         for (icon, label, rail) in [
             (Icon::Comment, "Комментарии  C", Rail::Comments),
@@ -350,12 +472,16 @@ impl Editor {
                 return;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                for (icon, name, redo) in [
-                    (Icon::Redo, "Повторить  Ctrl+Y", true),
-                    (Icon::Undo, "Отменить  Ctrl+Z", false),
+                for (icon, label, key, redo) in [
+                    (Icon::Redo, "Повторить", Key::Y, true),
+                    (Icon::Undo, "Отменить", Key::Z, false),
                 ] {
+                    let name = format!(
+                        "{label}  {}",
+                        crate::style::shortcut(ui, egui::Modifiers::COMMAND, key)
+                    );
                     let rect = ui.allocate_space(vec2(28., 28.)).1;
-                    if icon.button(ui, rect, name, false, self.colors).clicked() {
+                    if icon.button(ui, rect, &name, false, self.colors).clicked() {
                         self.undo(redo);
                     }
                 }

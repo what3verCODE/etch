@@ -11,9 +11,12 @@ pub(super) struct Pool {
     sets: BTreeSet<String>,
     tokens: BTreeSet<String>,
     files: BTreeSet<String>,
+    groups: BTreeSet<String>,
+    themes: BTreeSet<String>,
 }
 
-fn unique(used: &mut BTreeSet<String>, base: &str) -> String {
+/// Выбирает свободное имя в пределах ограничения формата Etch.
+pub(super) fn unique(used: &mut BTreeSet<String>, base: &str) -> String {
     let mut suffix = String::new();
     let mut counter = used.len();
     loop {
@@ -28,13 +31,23 @@ fn unique(used: &mut BTreeSet<String>, base: &str) -> String {
 }
 
 impl Pool {
+    /// Сохраняет за потребителем исходные имена всех подключённых палитр.
+    pub(super) fn reserve(&mut self, provider: &Library) {
+        for set in &provider.sets {
+            self.tokens.extend(set.tokens.keys().cloned());
+        }
+    }
+
     pub(super) fn qualify(
         &mut self,
         file: &FileInfo,
         library: &mut Library,
         report: &mut Report,
+        local: bool,
     ) -> Names {
-        let prefix = if file.id == report.source {
+        let prefix = if local {
+            unique(&mut self.files, &format!("Локальные/{}", file.name))
+        } else if file.id == report.source {
             String::new()
         } else {
             let display = file.name.trim();
@@ -86,25 +99,69 @@ impl Pool {
                 set.tokens.insert(names[&name].clone(), token);
             }
         }
-        let mut used = BTreeSet::new();
-        let active = std::mem::take(&mut library.active);
+        let mut groups = Names::new();
+        let mut active = Vec::new();
         for theme in &mut library.themes {
-            let current = theme.name == active;
-            theme.name = unique(&mut used, &qualify(&theme.name, '/'));
+            let current =
+                theme.name == library.active || library.additional_active.contains(&theme.name);
+            theme.name = unique(&mut self.themes, &qualify(&theme.name, '/'));
+            let group = groups
+                .entry(theme.group.clone())
+                .or_insert_with(|| unique(&mut self.groups, &qualify(&theme.group, '/')));
+            theme.group.clone_from(group);
             if current {
-                library.active.clone_from(&theme.name);
+                active.push(theme.name.clone());
             }
             for set in &mut theme.sets {
                 let scoped = &sets[set.as_str()];
                 set.clone_from(scoped);
             }
         }
+        let mut active = active.into_iter();
+        library.active = active.next().unwrap_or_default();
+        library.additional_active = active.collect();
+        if let Some(selected) = &mut library.manual {
+            for set in selected {
+                set.clone_from(&sets[set.as_str()]);
+            }
+        }
         names
     }
 }
 
-// Etch activates one theme, while Penpot can activate one per group. Include
-// the whole product so that switching one group can preserve every other one.
+/// Считает варианты, а не их произведение. Даже за пределами формата сохраняет наборы и результат.
+pub(super) fn limit(library: &mut Library, report: &mut Report) {
+    if library.themes.len() <= MAX_THEMES {
+        return;
+    }
+    report.warn(
+        None,
+        None,
+        &format!("Тем больше {MAX_THEMES}. Сохранены активные наборы и первые доступные варианты."),
+    );
+    let selected = library.active_themes();
+    if selected.len() > MAX_THEMES {
+        library.manual = Some(library.active_sets());
+        library.active.clear();
+        library.additional_active.clear();
+        library.themes.truncate(MAX_THEMES);
+        return;
+    }
+    let mut remaining = MAX_THEMES - selected.len();
+    let selected: BTreeSet<_> = selected.into_iter().map(str::to_owned).collect();
+    library.themes.retain(|theme| {
+        if selected.contains(&theme.name) {
+            true
+        } else if remaining > 0 {
+            remaining -= 1;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+/// Переносит выбор независимых файлов без предварительного перечисления сочетаний групп.
 pub(super) fn combine(all: &mut Library, mut source: Library, report: &mut Report) {
     if source.is_empty() {
         return;
@@ -113,87 +170,40 @@ pub(super) fn combine(all: &mut Library, mut source: Library, report: &mut Repor
         *all = source;
         return;
     }
-    all.sets.extend(source.sets);
-    let mut primary = std::mem::take(&mut all.themes);
-    if primary.len().saturating_mul(source.themes.len()) > MAX_THEMES {
-        report.warn(None, None, &format!(
-            "Сочетаний тем больше {MAX_THEMES}. Сохранены исходное сочетание и все наборы токенов."
-        ));
-        primary.retain(|theme| theme.name == all.active);
-        source.themes.retain(|theme| theme.name == source.active);
-    }
-    let mut used: BTreeSet<_> = primary.iter().map(|theme| theme.name.clone()).collect();
-    let ordered = source
-        .themes
-        .iter()
-        .filter(|theme| theme.name == source.active)
-        .chain(
-            source
-                .themes
-                .iter()
-                .filter(|theme| theme.name != source.active),
-        );
-    for other in ordered {
-        let default = other.name == source.active;
-        for current in &primary {
-            let mut choice = current.clone();
-            choice.sets.extend_from_slice(&other.sets);
-            if !default {
-                choice.name = unique(&mut used, &format!("{} · {}", choice.name, other.name));
-            }
-            all.themes.push(choice);
-        }
-    }
-}
-
-pub(super) fn groups(
-    themes: Vec<Theme>,
-    membership: Vec<(&str, bool)>,
-    order: &[String],
-    report: &mut Report,
-) -> Result<(Vec<Theme>, String), String> {
-    let mut groups = Vec::<(&str, Library)>::new();
-    for (theme, (name, active)) in themes.into_iter().zip(membership) {
-        let index = groups
+    if let (Some(left), Some(right)) = (&mut all.manual, &mut source.manual) {
+        left.append(right);
+    } else {
+        // При смешении именованных и ручных палитр сохраняем независимый выбор второго файла.
+        let mut names = all
+            .themes
             .iter()
-            .position(|(key, _)| *key == name)
-            .unwrap_or_else(|| {
-                groups.push((name, Library::default()));
-                groups.len() - 1
-            });
-        let group = &mut groups[index].1;
-        if active {
-            if !group.active.is_empty() {
-                return Err(format!("В группе «{name}» несколько активных тем"));
-            }
-            group.active.clone_from(&theme.name);
-        }
-        group.themes.push(theme);
-    }
-    let mut combined = Library::default();
-    for (name, mut group) in groups {
-        if group.active.is_empty() {
-            let mut used = group
-                .themes
-                .iter()
-                .map(|theme| theme.name.clone())
-                .collect();
-            group.active = unique(&mut used, &format!("{name}/Выключено"));
-            group.themes.push(Theme {
-                name: group.active.clone(),
-                sets: Vec::new(),
-            });
-        }
-        combine(&mut combined, group, report);
-    }
-    // Sets shared by several groups apply just once at their original position.
-    for choice in &mut combined.themes {
-        let selected: BTreeSet<_> = choice.sets.iter().collect();
-        choice.sets = order
-            .iter()
-            .filter(|set| selected.contains(set))
-            .cloned()
+            .chain(&source.themes)
+            .map(|theme| theme.name.clone())
             .collect();
+        for catalog in [&mut *all, &mut source] {
+            if let Some(sets) = catalog.manual.take()
+                && !sets.is_empty()
+            {
+                let group = catalog
+                    .themes
+                    .first()
+                    .map_or_else(String::new, |theme| theme.group.clone());
+                catalog.active = unique(&mut names, "Активные наборы");
+                catalog.themes.push(Theme {
+                    name: catalog.active.clone(),
+                    group,
+                    sets,
+                });
+            }
+        }
+        if all.active.is_empty() {
+            all.active = source.active;
+        } else if !source.active.is_empty() {
+            all.additional_active.push(source.active);
+        }
+        all.additional_active.extend(source.additional_active);
     }
-    Ok((combined.themes, combined.active))
+    all.sets.extend(source.sets);
+    all.themes.extend(source.themes);
+    limit(all, report);
 }

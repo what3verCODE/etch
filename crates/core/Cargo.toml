@@ -23,6 +23,8 @@ rstar.workspace = true
 schemars.workspace = true
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json.workspace = true
+unicode-bidi.workspace = true
+unicode-bidi-mirroring.workspace = true
 unicode-linebreak.workspace = true
 unicode-segmentation.workspace = true
 uuid = { workspace = true, features = ["v4"] }

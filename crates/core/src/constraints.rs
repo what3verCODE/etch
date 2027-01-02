@@ -81,7 +81,7 @@ impl Layer {
             height,
             ..self.bounds
         };
-        preview.resize_in_layout(bounds, None)?;
+        preview.resize_in_layout(bounds, Some(&mut crate::text::Typesetter::default()))?;
         Ok(preview)
     }
 

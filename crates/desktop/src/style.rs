@@ -3,11 +3,69 @@ use eframe::egui::{
     Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 use etch_core::{document::Kind, scene::Scene};
-use fontdb::{Family, Query, Weight};
+use fontdb::{Family, Query, Style, Weight};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub const ACCENT: Color = Color::from_rgb(0, 122, 235);
+
+/// Форматирует модификаторы средствами egui с учётом порядка и названий клавиш на платформе окна.
+pub fn keys(ui: &Ui, modifiers: egui::Modifiers) -> String {
+    egui::ModifierNames::NAMES.format(&modifiers, ui.ctx().os().is_mac())
+}
+
+/// Клавиатурные подсказки кнопок и меню используют те же сочетания, что обработчики.
+pub fn shortcut(ui: &Ui, modifiers: egui::Modifiers, key: egui::Key) -> String {
+    let name = match key {
+        egui::Key::Quote => "'",
+        _ => key.symbol_or_name(),
+    };
+    let keys = keys(ui, modifiers);
+    if keys.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{keys}+{name}")
+    }
+}
+
+/// Создаёт новую ось градиента и сохраняет точки цвета при смене его типа.
+pub fn gradient(
+    color: &str,
+    current: &etch_core::gradient::Gradient,
+    radial: bool,
+) -> etch_core::gradient::Gradient {
+    use etch_core::gradient::{Gradient, Ramp, Stop};
+    let mut ramp = Ramp {
+        start: if radial { [0.5, 0.5] } else { [0., 0.5] },
+        end: [1., 0.5],
+        width: 1.,
+        stops: vec![
+            Stop {
+                offset: 0.,
+                color: color.into(),
+                opacity: 1.,
+            },
+            Stop {
+                offset: 1.,
+                color: if color.eq_ignore_ascii_case("#FFFFFF") {
+                    "#101112"
+                } else {
+                    "#FFFFFF"
+                }
+                .into(),
+                opacity: 1.,
+            },
+        ],
+    };
+    if let Some(previous) = current.ramp() {
+        ramp.stops.clone_from(&previous.stops);
+    }
+    if radial {
+        Gradient::Radial(ramp)
+    } else {
+        Gradient::Linear(ramp)
+    }
+}
 
 pub fn icon() -> egui::IconData {
     let mut rgba = Vec::with_capacity(64 * 64 * 4);
@@ -70,12 +128,18 @@ impl Palette {
     };
 }
 
+/// Для базового прямого шрифта интерфейс уже загрузил обычную и жирную насыщенность.
+const fn uses_document_font(family: &str, weight: u16, italic: bool) -> bool {
+    !family.is_empty() || italic || !matches!(weight, 400 | 700)
+}
+
 pub struct Fonts {
-    requests: BTreeSet<(String, u16)>,
+    requests: BTreeSet<(String, u16, bool)>,
     pub definitions: FontDefinitions,
 }
 
 impl Fonts {
+    /// Переиспользует загруженные шрифты, пока совпадают гарнитуры, веса и наклоны.
     pub fn for_scenes(
         scenes: &[Arc<Scene>],
         previous: Option<&Arc<Self>>,
@@ -85,34 +149,40 @@ impl Fonts {
             let Kind::Text {
                 family,
                 weight,
+                options,
                 ranges,
                 ..
             } = &item.layer.kind
             else {
                 continue;
             };
-            if !family.is_empty() {
-                names.insert((family.as_str(), *weight));
-            }
-            for range in ranges {
-                let name = range.style.family.as_deref().unwrap_or(family);
-                if !name.is_empty() {
-                    names.insert((name, range.style.weight.unwrap_or(*weight)));
-                }
-            }
+            let base = (family.as_str(), *weight, options.italic);
+            let overrides = ranges.iter().map(|range| {
+                let local = &range.style;
+                (
+                    local.family.as_deref().unwrap_or(family),
+                    local.weight.unwrap_or(*weight),
+                    local.italic.unwrap_or(options.italic),
+                )
+            });
+            names.extend(
+                std::iter::once(base)
+                    .chain(overrides)
+                    .filter(|&(name, weight, italic)| uses_document_font(name, weight, italic)),
+            );
         }
         if let Some(old) = previous
             && old
                 .requests
                 .iter()
-                .map(|(f, b)| (f.as_str(), *b))
+                .map(|(family, weight, italic)| (family.as_str(), *weight, *italic))
                 .eq(names.iter().copied())
         {
             return Ok(Arc::clone(old));
         }
         let requests = names
             .into_iter()
-            .map(|(name, weight)| (name.to_owned(), weight))
+            .map(|(name, weight, italic)| (name.to_owned(), weight, italic))
             .collect();
         let definitions = fonts(&requests)?;
         Ok(Arc::new(Self {
@@ -122,21 +192,28 @@ impl Fonts {
     }
 }
 
-fn fonts(requests: &BTreeSet<(String, u16)>) -> Result<FontDefinitions, String> {
+/// Загружает выбранный файл и его индекс в коллекции. При отсутствии курсива fontdb
+/// возвращает прямой шрифт, для которого окно сохраняет искусственный наклон.
+fn load_face(names: &[&str], weight: Weight, italic: bool) -> Option<(Arc<FontData>, bool)> {
     let db = etch_exchange::fonts::database();
-    let load = |names: &[&str], weight| {
-        let families: Vec<_> = names.iter().copied().map(Family::Name).collect();
-        let id = db.query(&Query {
-            families: &families,
-            weight,
-            ..Query::default()
-        })?;
-        db.with_face_data(id, |bytes, index| {
-            let mut font = FontData::from_owned(bytes.to_vec());
-            font.index = index;
-            Arc::new(font)
-        })
-    };
+    let families: Vec<_> = names.iter().copied().map(Family::Name).collect();
+    let id = db.query(&Query {
+        families: &families,
+        weight,
+        style: if italic { Style::Italic } else { Style::Normal },
+        ..Query::default()
+    })?;
+    let slanted = db.face(id)?.style != Style::Normal;
+    db.with_face_data(id, |bytes, index| {
+        let mut font = FontData::from_owned(bytes.to_vec());
+        font.index = index;
+        (Arc::new(font), slanted)
+    })
+}
+
+/// В окно попадают только варианты, которые использует текущая проекция документа.
+fn fonts(requests: &BTreeSet<(String, u16, bool)>) -> Result<FontDefinitions, String> {
+    let load = |names: &[&str], weight| load_face(names, weight, false).map(|(font, _)| font);
     let sans = [
         "Segoe UI",
         "Arial",
@@ -167,14 +244,31 @@ fn fonts(requests: &BTreeSet<(String, u16)>) -> Result<FontDefinitions, String> 
         FontFamily::Name("strong".into()),
         vec!["bold".into(), "ui".into()],
     );
-    for (name, weight) in requests {
-        let family = family_id(name, *weight);
+    // В Penpot к основному начертанию добавляется прямой Noto Sans 400 для кириллицы.
+    let replacement = if let Some(face) = load(&["Noto Sans"], Weight::NORMAL) {
+        fonts.font_data.insert("fallback".into(), face);
+        "fallback"
+    } else {
+        "ui"
+    };
+    for (name, weight, italic) in requests {
+        let names = if name.is_empty() {
+            &sans[..]
+        } else {
+            &[name.as_str()]
+        };
+        let face = load_face(names, Weight(*weight), *italic);
+        let has_italic = *italic && face.as_ref().is_some_and(|(_, slanted)| *slanted);
+        let family = family_id(name, *weight, has_italic);
         let mut order = vec![if *weight >= 600 {
             "bold".to_owned()
         } else {
             "ui".to_owned()
         }];
-        if let Some(face) = load(&[name], Weight(*weight)) {
+        if let Some((face, _)) = face {
+            if !name.is_empty() && order[0] != replacement {
+                order.insert(0, replacement.into());
+            }
             fonts.font_data.insert(family.clone(), face);
             order.insert(0, family.clone());
         }
@@ -194,29 +288,68 @@ fn fonts(requests: &BTreeSet<(String, u16)>) -> Result<FontDefinitions, String> 
     Ok(fonts)
 }
 
-fn family_id(family: &str, weight: u16) -> String {
-    format!("document:{weight}:{family}")
+/// Имя в кеше окна отличает реальный курсив от прямого начертания того же веса.
+fn family_id(family: &str, weight: u16, italic: bool) -> String {
+    let kind = if italic {
+        "document-italic"
+    } else {
+        "document"
+    };
+    format!("{kind}:{weight}:{family}")
 }
 
-pub fn text_font(size: f32, weight: u16, family: &str) -> FontId {
-    if family.is_empty() {
-        font(size, weight >= 600)
-    } else {
-        FontId::new(size, FontFamily::Name(family_id(family, weight).into()))
+/// При ручном вводе раньше загрузки нового начертания можно использовать имеющееся прямое.
+pub fn text_font(
+    fonts: &Fonts,
+    style: etch_core::text::Appearance<'_>,
+    scale: f32,
+) -> (FontId, bool) {
+    let size = (style.size * scale).clamp(0.1, 512.);
+    for italic in [true, false] {
+        if italic && !style.italic || !uses_document_font(style.family, style.weight, italic) {
+            continue;
+        }
+        let family = FontFamily::Name(family_id(style.family, style.weight, italic).into());
+        if fonts.definitions.families.contains_key(&family) {
+            return (FontId::new(size, family), style.italic && !italic);
+        }
+    }
+    (font(size, style.weight >= 600), style.italic)
+}
+
+/// В egui обратный порядок кластеров нарушает соответствие между символами и глифами.
+pub fn append_text(job: &mut egui::text::LayoutJob, text: &str, format: egui::TextFormat) {
+    use egui::epaint::text::{ByteIndex, LayoutSection};
+    let mut start = ByteIndex(job.text.len());
+    job.text.push_str(text);
+    if !etch_core::text::Direction::Ltr.needs_reordering(text) {
+        job.sections
+            .push(LayoutSection::new(start..ByteIndex(job.text.len()), format));
+        return;
+    }
+    // Обычный append склеивает соседние участки одинакового цвета и снова меняет порядок букв.
+    for segment in etch_core::text::display_segments(text) {
+        let end = start + segment.len();
+        job.sections
+            .push(LayoutSection::new(start..end, format.clone()));
+        start = end;
     }
 }
 
+/// Общий способ рисования букв на холсте и в открытом поле.
 pub fn text_format(
+    fonts: &Fonts,
     style: etch_core::text::Appearance<'_>,
     scale: f32,
     tint: Color,
 ) -> egui::TextFormat {
     use etch_core::text::Decoration;
-    let size = (style.size * scale).clamp(0.1, 512.);
-    let mut format = egui::TextFormat::simple(text_font(size, style.weight, style.family), tint);
+    let (font, synthetic_italic) = text_font(fonts, style, scale);
+    let size = font.size;
+    let mut format = egui::TextFormat::simple(font, tint);
     format.line_height = Some(size * style.line_height);
     format.extra_letter_spacing = style.tracking * scale;
-    format.italics = style.italic;
+    format.italics = synthetic_italic;
     let line = Stroke::new((size / 15.).max(0.5), tint);
     match style.decoration {
         Decoration::None => (),
@@ -301,8 +434,11 @@ pub enum Icon {
     History,
     Play,
     Search,
+    Filter,
     Plus,
+    Minus,
     Down,
+    Left,
     Right,
     File,
     Eye,
@@ -488,6 +624,17 @@ impl Pen<'_> {
         self.path(&[(8., 3.), (17., 3.), (17., 12.)]);
     }
 
+    fn plus(&self) {
+        self.line(3., 10., 17., 10.);
+        self.line(10., 3., 10., 17.);
+    }
+
+    fn filter(&self) {
+        self.line(2., 5., 18., 5.);
+        self.line(5., 10., 15., 10.);
+        self.line(8., 15., 12., 15.);
+    }
+
     fn pencil(&self) {
         self.path(&[
             (3., 17.),
@@ -554,11 +701,11 @@ impl Icon {
                 pen.circle(8.5, 8.5, 6.);
                 pen.line(13., 13., 18., 18.);
             }
-            Self::Plus => {
-                pen.line(3., 10., 17., 10.);
-                pen.line(10., 3., 10., 17.);
-            }
+            Self::Filter => pen.filter(),
+            Self::Minus => pen.line(3., 10., 17., 10.),
+            Self::Plus => pen.plus(),
             Self::Down => pen.path(&[(4., 7.), (10., 13.), (16., 7.)]),
+            Self::Left => pen.path(&[(13., 4.), (7., 10.), (13., 16.)]),
             Self::Right => pen.path(&[(7., 4.), (13., 10.), (7., 16.)]),
             Self::File => {
                 pen.path(FILE);

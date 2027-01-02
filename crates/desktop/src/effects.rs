@@ -12,9 +12,21 @@ use etch_core::{
 use std::{collections::HashMap, sync::Arc};
 
 fn needs_texture(layer: &Layer, paths: &crate::vectors::Paths) -> bool {
-    layer.effects.active()
+    layer
+        .children()
+        .iter()
+        .any(|child| !child.effects.blend.normal() || child.effects.background_sigma() > 0.)
+        || layer.effects.active()
         || layer.image_mask().is_some()
-        || (layer.opacity < 1. && (!layer.children().is_empty() || layer.has_stroke()))
+        || matches!(&layer.kind, etch_core::document::Kind::Text {ranges,..}
+            if !layer.gradient.is_none() || ranges.iter().any(|r| !r.style.gradient.is_none()))
+        || layer
+            .visible_strokes()
+            .any(|line| line.glyphs && line.opacity > 0.)
+        || (layer.opacity < 1.
+            && (!layer.children().is_empty()
+                || layer.has_stroke()
+                || (!layer.additional_fills.is_empty() && layer.fill_images().next().is_some())))
         || paths
             .get(&layer.id)
             .is_some_and(|mesh| mesh.needs_texture())
@@ -54,11 +66,21 @@ pub enum Display<'a> {
 impl Textures {
     /// An edited child must follow the pointer or text caret before a new
     /// composite is available. Keep unrelated filtered groups cached.
-    pub fn display(&self, id: &str, canvas: &Canvas, inline: Option<&str>) -> Display<'_> {
+    pub fn display(
+        &self,
+        id: &str,
+        scene: &Scene,
+        canvas: &Canvas,
+        inline: Option<&str>,
+    ) -> Display<'_> {
         let texture = self.layers.get(id);
         let Some(root) = texture.map(|t| &t.layer).or_else(|| self.included.get(id)) else {
             return Display::Live;
         };
+        // В изоляции текстура родителя может остаться за пределами выбранной ветви.
+        if texture.is_none() && scene.get(&root.id).is_none() {
+            return Display::Live;
+        }
         let included = |target: &str| {
             self.included
                 .get(target)
@@ -67,6 +89,7 @@ impl Textures {
         let dragging = match canvas.gesture.as_ref().or(canvas.pending.as_ref()) {
             Some(Gesture::Move { ids, .. }) => ids.iter().any(|target| included(target)),
             Some(Gesture::Transform(drag)) => drag.ids().any(included),
+            Some(Gesture::Spacing(drag)) => included(&drag.next.id),
             _ => false,
         };
         if dragging || inline.is_some_and(included) {
@@ -118,25 +141,67 @@ impl Textures {
                         .is_some_and(|last| Arc::ptr_eq(image, last))
                 })
         });
-        for layer in roots {
-            let texture = if let Some(old) =
-                previous.and_then(|view| view.effects.layers.get(&layer.id))
+        roots.retain(|layer| {
+            if let Some(old) = previous.and_then(|view| view.effects.layers.get(&layer.id))
                 && Arc::ptr_eq(layer, &old.layer)
             {
-                Arc::clone(old)
-            } else {
-                let preview = etch_exchange::effect_preview(document, layer, textures.budget)
-                    .map_err(|error| format!("Эффекты слоя «{}». {error}", layer.name))?;
-                let pixels = ColorImage::from_rgba_unmultiplied(preview.size, &preview.rgba);
-                Arc::new(Texture {
-                    layer: Arc::clone(layer),
-                    frame: preview.frame,
-                    picture: Picture::from_pixels(pixels),
-                })
-            };
-            textures.layers.insert(layer.id.clone(), texture);
-        }
+                textures.layers.insert(layer.id.clone(), Arc::clone(old));
+                return false;
+            }
+            true
+        });
+        textures.render(document, &roots)?;
         Ok(textures)
+    }
+
+    /// Независимые поддеревья делят один бюджет пикселей. Уже готовые текстуры сюда не попадают.
+    fn render(&mut self, document: &Document, layers: &[&Arc<Layer>]) -> Result<(), String> {
+        const MAX_WORKERS: usize = 4;
+        let budget = self.budget;
+        let render = |layer: &&Arc<Layer>| {
+            let preview = etch_exchange::effect_preview(document, layer, budget)
+                .map_err(|error| format!("Эффекты слоя «{}». {error}", layer.name))?;
+            let pixels = ColorImage::from_rgba_unmultiplied(preview.size, &preview.rgba);
+            let texture = Texture {
+                layer: Arc::clone(layer),
+                frame: preview.frame,
+                picture: Picture::from_pixels(pixels),
+            };
+            Ok::<_, String>((layer.id.clone(), Arc::new(texture)))
+        };
+        // Не создаём потоки для одиночных правок и маленьких документов.
+        if layers.len() < MAX_WORKERS {
+            for layer in layers {
+                let (id, texture) = render(layer)?;
+                self.layers.insert(id, texture);
+            }
+            return Ok(());
+        }
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_WORKERS));
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            // Соседние слои одной страницы часто имеют одинаковую стоимость. Делим их между потоками.
+            for start in 0..workers {
+                let job = std::thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        layers
+                            .iter()
+                            .skip(start)
+                            .step_by(workers)
+                            .map(render)
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .map_err(|why| format!("Не удалось запустить подготовку эффектов. {why}"))?;
+                jobs.push(job);
+            }
+            for job in jobs {
+                let textures = job
+                    .join()
+                    .map_err(|_| "Поток подготовки эффектов завершился аварийно")??;
+                self.layers.extend(textures);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -241,6 +306,31 @@ mod tests {
     }
 
     #[test]
+    fn isolating_a_child_of_a_composited_group_paints_it_without_the_parent() {
+        let view = View::build(sample(), None).expect("prepare effects");
+        let ctx = egui::Context::default();
+        let canvas = Canvas::default();
+        let scene = view.scenes[0].isolated(&["child".into()]);
+        let area = Rect::from_min_max(pos2(0., 0.), pos2(40., 20.));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for item in scene.visible(Bounds::new(0., 0., 40., 20.)) {
+                view.paint_layer(
+                    &canvas,
+                    ui.painter(),
+                    area,
+                    &scene,
+                    item,
+                    crate::viewport::Phase::Whole,
+                );
+            }
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|clip| {
+            matches!(&clip.shape,egui::Shape::Rect(rect) if rect.fill == egui::Color32::BLUE)
+        }));
+    }
+
+    #[test]
     fn dragging_a_child_shows_its_moved_shape_before_the_filtered_group_is_rebuilt() {
         let view = View::build(sample(), None).expect("prepare effects");
         let ctx = egui::Context::default();
@@ -279,6 +369,51 @@ mod tests {
             }),
             "the child should follow the pointer during a drag"
         );
+    }
+
+    #[test]
+    fn preparing_multiple_effects_preserves_every_layer_and_its_own_pixels() {
+        // Больше 16 слоёв делят общий бюджет. Последний поток получает неполную порцию.
+        const COUNT: u16 = 19;
+        let mut state = (*sample()).clone();
+        let page = &mut state.document.pages[0];
+        let first = Arc::clone(&page.layers[0]);
+        for i in 1..COUNT {
+            let mut layer = (*first).clone();
+            layer.id = format!("shadow-{i}");
+            layer.kind = Kind::Rectangle;
+            layer.effects.shadows[0].x = f32::from(i);
+            page.layers.push(Arc::new(layer));
+        }
+        let view = View::build(Arc::new(state), None).expect("effects");
+        let ctx = egui::Context::default();
+        for layer in &view.state.document.pages[0].layers {
+            let expected = etch_exchange::effect_preview(
+                &view.state.document,
+                layer,
+                16_777_216 / u32::from(COUNT),
+            )
+            .expect("individual preview");
+            let texture = &view.effects.layers[&layer.id];
+            assert_eq!(texture.frame, expected.frame);
+            let mut id = None;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                id = texture.picture.texture(ui.ctx());
+            });
+            let delta = output
+                .textures_delta
+                .set
+                .get(&id.expect("texture"))
+                .and_then(|changes| changes.first())
+                .expect("uploaded");
+            let egui::ImageData::Color(pixels) = &delta.image;
+            let pixels = Arc::clone(pixels);
+            output.textures_delta.clear();
+            assert_eq!(
+                pixels.as_ref(),
+                &egui::ColorImage::from_rgba_unmultiplied(expected.size, &expected.rgba)
+            );
+        }
     }
 
     #[test]

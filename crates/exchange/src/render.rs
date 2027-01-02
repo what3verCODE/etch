@@ -42,6 +42,12 @@ pub struct Export<'a> {
     pub size: Size,
 }
 
+fn raster_pixels(svg: &str) -> Result<([usize; 2], Vec<u8>), String> {
+    let pixels = output::render_raster(svg, false)?;
+    let size = [pixels.width() as usize, pixels.height() as usize];
+    Ok((size, pixels.take_demultiplied()))
+}
+
 fn page_bounds(scene: &Scene) -> Bounds {
     scene
         .items
@@ -97,7 +103,34 @@ impl Export<'_> {
     /// # Errors
     /// Returns selection, layout or rendering errors.
     pub fn svg(&self, document: &Document) -> Result<String, String> {
-        Drawing::new(document, self.page)?.export(self)
+        Drawing::new(document, self.page)?.export(self, Format::Svg)
+    }
+
+    /// Возвращает размер и RGBA-пиксели изолированного выделения для системного буфера.
+    ///
+    /// # Errors
+    /// Возвращает ошибку для недопустимой области, проекции или растеризации.
+    pub fn rgba_with_scene(
+        &self,
+        document: &Document,
+        project: impl FnOnce(&Page) -> Result<Arc<Scene>, String>,
+    ) -> Result<([usize; 2], Vec<u8>), String> {
+        let drawing = Drawing::projected(document, self.page, project)?;
+        raster_pixels(&drawing.export(self, Format::Png)?)
+    }
+
+    /// Экспортирует выделение без фона и соседей через проекцию нужной ревизии.
+    ///
+    /// # Errors
+    /// Возвращает ошибку проекции, выбора слоёв или кодирования.
+    pub fn render_with_scene(
+        &self,
+        document: &Document,
+        format: Format,
+        project: impl FnOnce(&Page) -> Result<Arc<Scene>, String>,
+    ) -> Result<Vec<u8>, String> {
+        let drawing = Drawing::projected(document, self.page, project)?;
+        output::encode(format, drawing.export(self, format)?, None)
     }
 
     /// # Errors
@@ -108,7 +141,9 @@ impl Export<'_> {
         path: &Path,
         quality: Option<u8>,
     ) -> Result<(), String> {
-        output::save(path, self.svg(document)?, quality)
+        let format = Format::from_path(path)?;
+        let svg = Drawing::new(document, self.page)?.export(self, format)?;
+        output::save(path, svg, quality)
     }
 }
 
@@ -174,7 +209,8 @@ impl Region {
             }
             .save(document, path, None);
         }
-        output::save(path, self.svg(document)?, None)
+        let svg = self.render(document, Format::from_path(path)?)?;
+        output::save(path, svg, None)
     }
 
     /// Returns the canvas within the requested bounds, including overlapping layers.
@@ -182,7 +218,12 @@ impl Region {
     /// # Errors
     /// Rejects missing regions and allocations outside the export limits.
     pub fn svg(&self, document: &Document) -> Result<String, String> {
-        self.canvas(document, |page| {
+        self.render(document, Format::Svg)
+    }
+
+    /// Проецирует текущую страницу с учётом формата результата.
+    fn render(&self, document: &Document, format: Format) -> Result<String, String> {
+        self.canvas(document, format, |page| {
             Scene::for_document(document, page).map(Arc::new)
         })
     }
@@ -190,6 +231,7 @@ impl Region {
     fn canvas(
         &self,
         document: &Document,
+        format: Format,
         project: impl FnOnce(&Page) -> Result<Arc<Scene>, String>,
     ) -> Result<String, String> {
         if self.document != document.id {
@@ -202,13 +244,27 @@ impl Region {
             (None, Some(bounds)) => bounds,
             (None, None) => page_bounds(&drawing.scene),
         };
-        drawing.svg(area, Size::Scale(self.scale.unwrap_or(1.)), &[])
+        drawing.svg(area, Size::Scale(self.scale.unwrap_or(1.)), &[], format)
     }
 
     /// # Errors
     /// Returns region, rendering, or PNG encoding errors.
     pub fn png(&self, document: &Document) -> Result<Vec<u8>, String> {
-        output::png(&self.svg(document)?)
+        output::png(&self.render(document, Format::Png)?)
+    }
+
+    /// Возвращает размер и RGBA-пиксели холста с фоном страницы и перекрывающими слоями.
+    /// Проекция должна соответствовать переданной версии документа.
+    ///
+    /// # Errors
+    /// Возвращает ошибку для недопустимой области, проекции или растеризации.
+    pub fn rgba_with_scene(
+        &self,
+        document: &Document,
+        project: impl FnOnce(&Page) -> Result<Arc<Scene>, String>,
+    ) -> Result<([usize; 2], Vec<u8>), String> {
+        let svg = self.canvas(document, Format::Png, project)?;
+        raster_pixels(&svg)
     }
 
     /// Renders the canvas with a reusable projection of the requested page.
@@ -221,7 +277,20 @@ impl Region {
         document: &Document,
         project: impl FnOnce(&Page) -> Result<Arc<Scene>, String>,
     ) -> Result<Vec<u8>, String> {
-        output::png(&self.canvas(document, project)?)
+        self.render_with_scene(document, Format::Png, project)
+    }
+
+    /// Возвращает область холста с фоном и перекрывающими слоями без записи на диск.
+    ///
+    /// # Errors
+    /// Возвращает ошибку проекции, выбора области или кодирования.
+    pub fn render_with_scene(
+        &self,
+        document: &Document,
+        format: Format,
+        project: impl FnOnce(&Page) -> Result<Arc<Scene>, String>,
+    ) -> Result<Vec<u8>, String> {
+        output::encode(format, self.canvas(document, format, project)?, None)
     }
 }
 
@@ -255,12 +324,23 @@ impl<'a> Drawing<'a> {
         })
     }
 
-    fn export(&self, request: &Export<'_>) -> Result<String, String> {
+    fn export(&self, request: &Export<'_>, format: Format) -> Result<String, String> {
         let roots = request.roots(&self.scene)?;
-        self.svg(selection_bounds(&self.scene, &roots), request.size, &roots)
+        self.svg(
+            selection_bounds(&self.scene, &roots),
+            request.size,
+            &roots,
+            format,
+        )
     }
 
-    fn svg(&self, area: Bounds, size: Size, roots: &[&Item]) -> Result<String, String> {
+    fn svg(
+        &self,
+        mut area: Bounds,
+        size: Size,
+        roots: &[&Item],
+        format: Format,
+    ) -> Result<String, String> {
         let dimensions = size.dimensions(area)?;
         let isolated;
         let scene = if roots.is_empty() {
@@ -269,6 +349,9 @@ impl<'a> Drawing<'a> {
             // Project the resolved subtrees in page coordinates, without the
             // clipping and opacity of containers outside the selection.
             let mut page = Page::new("export", "Export");
+            // У resvg точность сглаживания углов зависит от абсолютных координат.
+            // Для растра задаём начало отсчёта так же, как в текстуре холста.
+            let local = matches!(format, Format::Png | Format::Jpeg | Format::Webp);
             for item in roots {
                 let mut layer = Arc::clone(&item.layer);
                 if layer.export.hide_fill {
@@ -276,18 +359,26 @@ impl<'a> Drawing<'a> {
                     board.fill_opacity = 0.;
                     board.additional_fills.clear();
                 }
-                if item.parent.is_some() {
+                if local || item.parent.is_some() {
                     let root = Arc::make_mut(&mut layer);
                     root.bounds = item.bounds;
+                    if local {
+                        root.bounds.x -= area.x;
+                        root.bounds.y -= area.y;
+                    }
                     root.transform = item.transform;
                 }
                 page.layers.push(layer);
+            }
+            if local {
+                area.x = 0.;
+                area.y = 0.;
             }
             isolated = Scene::new(&page);
             &isolated
         };
         let background = roots.is_empty().then_some(self.page.background.as_str());
-        encode_svg(self.document, scene, area, dimensions, background)
+        encode_svg(self.document, scene, area, dimensions, background, format)
     }
 }
 
@@ -297,6 +388,7 @@ fn encode_svg(
     area: Bounds,
     [width, height]: [u16; 2],
     background: Option<&str>,
+    format: Format,
 ) -> Result<String, String> {
     let mut svg = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="{} {} {} {}" preserveAspectRatio="none">"#,
@@ -312,7 +404,15 @@ fn encode_svg(
     }
     let mut artwork = Artwork {
         document,
+        format,
+        pixel: matches!(format, Format::Png | Format::Jpeg | Format::Webp).then(|| {
+            [
+                area.width / f32::from(width),
+                area.height / f32::from(height),
+            ]
+        }),
         images: std::collections::HashSet::new(),
+        fonts: etch_core::text::Typesetter::default(),
         index: 0,
     };
     artwork.paint(&mut svg, scene, area)?;
@@ -322,12 +422,27 @@ fn encode_svg(
 
 struct Artwork<'a> {
     document: &'a Document,
+    format: Format,
+    pixel: Option<[f32; 2]>,
     images: std::collections::HashSet<String>,
+    fonts: etch_core::text::Typesetter,
     index: usize,
 }
 
 impl Artwork<'_> {
+    /// Отдельный ресурс SVG на одно видимое изображение, в том числе для общих обводок.
+    fn embed(&mut self, svg: &mut String, asset: &str) -> Result<(), String> {
+        if self.images.insert(asset.to_owned()) {
+            let picture = self.document.images.get(asset).ok_or("missing image")?;
+            svg.push_str("<defs>");
+            embed_photo(svg, asset, picture).map_err(|e| e.to_string())?;
+            svg.push_str("</defs>");
+        }
+        Ok(())
+    }
+
     fn paint(&mut self, svg: &mut String, scene: &Scene, area: Bounds) -> Result<(), String> {
+        let start = svg.len();
         let mut containers: Vec<strokes::Container<'_>> = Vec::new();
         for item in scene.visible(area) {
             if item.under_effect {
@@ -342,6 +457,11 @@ impl Artwork<'_> {
             let mut opacity = containers
                 .last()
                 .map_or(item.opacity, |container| container.opacity(item));
+            // В растровом экспорте Penpot смешивает слой с фоном после округления альфы до байта.
+            // Относительную непрозрачность дочернего слоя вычисляем до этого округления.
+            if self.pixel.is_some() {
+                opacity = etch_core::scene::raster_opacity(opacity);
+            }
             let index = self.index;
             self.index += 1;
             let composite = item.layer.effects.active() && !item.layer.children().is_empty();
@@ -349,20 +469,41 @@ impl Artwork<'_> {
                 containers.push(strokes::Container::open(svg, item, index, scene, opacity)?);
                 opacity = 1.;
             }
-            let source = item.layer.image_mask().unwrap_or(&item.layer);
-            if let Kind::Image { asset, .. } = &source.kind
-                && self.images.insert(asset.clone())
-            {
-                let picture = self.document.images.get(asset).ok_or("missing image")?;
-                write!(svg,r#"<defs><image id="asset-{asset}" width="1" height="1" preserveAspectRatio="none" href="data:{};base64,{}"/></defs>"#,picture.mime(),picture.encoded()).map_err(|e|e.to_string())?;
+            let backdrop =
+                effects::backdrop(&svg[start..], containers.len(), item, index, opacity)?;
+            let mask = item.layer.image_mask();
+            if !matches!(self.format, Format::Svg) || mask.is_some() {
+                for (asset, _) in mask.unwrap_or(&item.layer).fill_images() {
+                    self.embed(svg, asset)?;
+                }
+            }
+            if !composite {
+                for (slot, line) in item.layer.visible_strokes().rev().enumerate() {
+                    if let Some(ink) = &line.image {
+                        self.embed(svg, &ink.asset)?;
+                        let photo = self
+                            .document
+                            .images
+                            .get(&ink.asset)
+                            .ok_or("missing image")?;
+                        strokes::image_pattern(svg, item.bounds, (index, slot), line, ink, photo)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
             }
             let clips = clip(svg, item, index, scene, self.document).map_err(|e| e.to_string())?;
+            svg.push_str(&backdrop);
+            let blend = item.layer.effects.blend;
+            if !blend.normal() {
+                write!(svg, r#"<g style="mix-blend-mode:{}">"#, blend.css())
+                    .map_err(|e| e.to_string())?;
+            }
             if composite {
                 self.composite(svg, item, index, opacity)?;
             } else {
-                append(svg, item, index, self.document, opacity).map_err(|e| e.to_string())?;
+                append(svg, item, index, self, opacity).map_err(|e| e.to_string())?;
             }
-            for _ in 0..clips {
+            for _ in 0..clips + usize::from(!blend.normal()) {
                 svg.push_str("</g>");
             }
         }
@@ -403,6 +544,85 @@ fn matrix(item: &Item) -> String {
     format!(r#" transform="matrix({xx} {xy} {yx} {yy} {tx} {ty})""#)
 }
 
+/// Записывает исходные пиксели один раз. Размер и положение определяет использующая их группа.
+fn embed_photo(
+    svg: &mut String,
+    asset: &str,
+    picture: &etch_core::media::Raster,
+) -> std::fmt::Result {
+    write!(
+        svg,
+        r#"<image id="asset-{asset}" width="1" height="1" preserveAspectRatio="none" href="data:{};base64,{}"/>"#,
+        picture.mime(),
+        picture.encoded()
+    )
+}
+
+/// Одинаково ограничивает фотографию в слое и в альфа-маске.
+/// При подгонке по пропорциям края снимка могут выходить за область размещения.
+fn image_use(
+    svg: &mut String,
+    document: &Document,
+    inline: Option<&mut std::collections::HashSet<String>>,
+    (asset, fit): (&str, etch_core::media::Fit),
+    bounds: Bounds,
+    opacity: f32,
+    key: impl std::fmt::Display,
+) -> std::fmt::Result {
+    let picture = document.images.get(asset).ok_or(std::fmt::Error)?;
+    let frame = picture.frame(bounds, fit);
+    let slice = matches!(
+        fit,
+        etch_core::media::Fit::Window {
+            keep_aspect_ratio: true,
+            ..
+        }
+    );
+    if slice {
+        let Bounds {
+            x,
+            y,
+            width,
+            height,
+        } = fit.destination(bounds);
+        write!(
+            svg,
+            r#"<clipPath id="window-{key}"><rect x="{x}" y="{y}" width="{width}" height="{height}"/></clipPath><g clip-path="url(#window-{key})">"#
+        )?;
+    }
+    if let Some(embedded) = inline {
+        // Penpot воспринимает отдельный image внутри defs как ещё один слой в начале координат.
+        // Первая заливка содержит исходник, последующие ссылаются только на его пиксели.
+        let sizing = match fit {
+            etch_core::media::Fit::Cover => r#" data-etch-fit="cover""#,
+            etch_core::media::Fit::Contain => r#" data-etch-fit="contain""#,
+            _ => "",
+        };
+        write!(
+            svg,
+            r#"<g fill="none" fill-opacity="1" opacity="{opacity}"{sizing} transform="translate({} {}) scale({} {})">"#,
+            frame.x, frame.y, frame.width, frame.height
+        )?;
+        if embedded.insert(asset.to_owned()) {
+            embed_photo(svg, asset, picture)?;
+        } else {
+            // При раскрытии use редактор наследует opacity группы второй раз без явного значения.
+            write!(svg, r##"<use href="#asset-{asset}" opacity="1"/>"##)?;
+        }
+        svg.push_str("</g>");
+    } else {
+        write!(
+            svg,
+            r##"<use href="#asset-{asset}" opacity="{opacity}" transform="translate({} {}) scale({} {})"/>"##,
+            frame.x, frame.y, frame.width, frame.height
+        )?;
+    }
+    if slice {
+        svg.push_str("</g>");
+    }
+    Ok(())
+}
+
 fn clip(
     svg: &mut String,
     item: &Item,
@@ -420,11 +640,6 @@ fn clip(
                 && let Kind::Image { asset, fit } = &layer.kind
             {
                 let mask = scene.get(&layer.id).ok_or(std::fmt::Error)?;
-                let frame = document
-                    .images
-                    .get(asset)
-                    .ok_or(std::fmt::Error)?
-                    .frame(mask.bounds, *fit);
                 let Bounds {
                     x,
                     y,
@@ -433,14 +648,19 @@ fn clip(
                 } = mask.extent();
                 write!(
                     svg,
-                    r##"<defs><mask id="alpha{key}" mask-type="alpha" maskUnits="userSpaceOnUse" x="{x}" y="{y}" width="{width}" height="{height}"><g{}><use href="#asset-{asset}" opacity="{}" transform="translate({} {}) scale({} {})"/></g></mask></defs><g mask="url(#alpha{key})">"##,
+                    r#"<defs><mask id="alpha{key}" mask-type="alpha" maskUnits="userSpaceOnUse" x="{x}" y="{y}" width="{width}" height="{height}"><g{}>"#,
                     matrix(mask),
-                    layer.opacity * layer.fill_opacity,
-                    frame.x,
-                    frame.y,
-                    frame.width,
-                    frame.height
                 )?;
+                image_use(
+                    svg,
+                    document,
+                    None,
+                    (asset, *fit),
+                    mask.bounds,
+                    layer.opacity * layer.fill_opacity,
+                    &key,
+                )?;
+                write!(svg, r#"</g></mask></defs><g mask="url(#alpha{key})">"#)?;
                 groups += 1;
             }
             let data = path.placed(board.layer.path_bounds(board.bounds)).to_svg();
@@ -472,7 +692,7 @@ fn append(
     svg: &mut String,
     item: &Item,
     index: usize,
-    document: &Document,
+    artwork: &mut Artwork<'_>,
     opacity: f32,
 ) -> std::fmt::Result {
     let mut groups = 1;
@@ -499,27 +719,32 @@ fn append(
         matrix(item)
     )?;
     if matches!(layer.kind, Kind::Text { .. }) {
-        let Bounds {
-            x,
-            y,
-            width,
-            height,
-        } = item.bounds;
-        write!(
-            svg,
-            r#"<clipPath id="text{index}"><rect x="{x}" y="{y}" width="{width}" height="{height}"{}/></clipPath><g clip-path="url(#text{index})">"#,
-            strokes::contour(item, index)
-        )?;
-        groups += 1;
+        let contour = strokes::contour(item, index);
+        if layer.text_overflow(item.bounds).is_none() {
+            write!(svg, r#"<clipPath id="text{index}">"#)?;
+            rectangle(svg, item, 0., &contour)?;
+            write!(svg, r#"</clipPath><g clip-path="url(#text{index})">"#)?;
+            groups += 1;
+        } else if !contour.is_empty() {
+            // Отдельная обводка старой рамки использует её контур и не обрезает сами буквы.
+            svg.push_str("<defs>");
+            rectangle(svg, item, 0., &contour)?;
+            svg.push_str("</defs>");
+        }
     }
-    draw(svg, item, index, document)?;
+    draw(svg, item, index, artwork)?;
     for _ in 0..groups {
         svg.push_str("</g>");
     }
     Ok(())
 }
 
-fn append_text(svg: &mut String, item: &Item) -> std::fmt::Result {
+fn append_text(
+    svg: &mut String,
+    item: &Item,
+    paint_runs: Option<usize>,
+    artwork: &mut Artwork<'_>,
+) -> std::fmt::Result {
     use etch_core::text::{Align, Decoration};
     let Kind::Text {
         options, ranges, ..
@@ -534,25 +759,57 @@ fn append_text(svg: &mut String, item: &Item) -> std::fmt::Result {
     } else {
         Decoration::None
     };
+    if let Some(index) = paint_runs {
+        for range in ranges.iter().filter(|r| !r.style.gradient.is_none()) {
+            let _paint = fills::paint(
+                svg,
+                item.bounds,
+                format_args!("span{index}-{}", range.start),
+                &item.layer.fill,
+                &range.style.gradient,
+            )?;
+        }
+    }
     svg.push_str("<g");
     typography::attributes(svg, style, decoration)?;
     svg.push_str(r#" xml:space="preserve">"#);
     let mut cursor = etch_core::text::RunCursor::default();
     let lines = item.layer.layout_lines().map_err(|_| std::fmt::Error)?;
+    let mut paragraph = 0;
     for line in lines.iter() {
-        let (anchor, offset) = match options.align {
-            Align::Left => ("start", 0.),
+        let (align, reading) = options.line_options(line, &mut paragraph);
+        let rtl = reading.right_to_left(line.text.trim_start_matches('\n'));
+        let native = rtl && matches!(artwork.format, Format::Svg);
+        let direction = if native { r#" direction="rtl""# } else { "" };
+        let (anchor, offset) = match align {
+            Align::Left | Align::Justify => (if native { "end" } else { "start" }, 0.),
             Align::Center => ("middle", line.bounds.width / 2.),
-            Align::Right => ("end", line.bounds.width),
+            Align::Right => (if native { "start" } else { "end" }, line.bounds.width),
         };
         write!(
             svg,
-            r#"<text x="{}" y="{}" text-anchor="{anchor}" dominant-baseline="ideographic" textLength="{}" lengthAdjust="spacingAndGlyphs">"#,
+            r#"<text x="{}" y="{}" text-anchor="{anchor}"{direction} dominant-baseline="ideographic" textLength="{}" lengthAdjust="spacingAndGlyphs">"#,
             x + line.bounds.x + offset,
             y + line.bounds.y,
             line.bounds.width,
         )?;
-        typography::content(svg, &line.text, style, ranges, &mut cursor)?;
+        // usvg задаёт абзацу направление LTR. Только для внутреннего преобразования
+        // изолируем исходную строку в RTL, сохраняя текст в самостоятельном SVG без вставок.
+        if rtl && !native {
+            svg.push_str("&#x2067;");
+        }
+        typography::content(
+            svg,
+            &line.text,
+            style,
+            ranges,
+            &mut cursor,
+            paint_runs,
+            &mut artwork.fonts,
+        )?;
+        if rtl && !native {
+            svg.push_str("&#x2069;");
+        }
         svg.push_str("</text>");
     }
     svg.push_str("</g>");
@@ -588,34 +845,52 @@ fn rectangle(svg: &mut String, item: &Item, offset: f32, attrs: &str) -> std::fm
     )
 }
 
-fn draw(svg: &mut String, item: &Item, index: usize, document: &Document) -> std::fmt::Result {
+fn draw(
+    svg: &mut String,
+    item: &Item,
+    index: usize,
+    artwork: &mut Artwork<'_>,
+) -> std::fmt::Result {
     let layer = &item.layer;
     match &layer.kind {
-        Kind::SvgDefinitions => svg.push_str("<defs/>"),
+        Kind::SvgDefinitions { .. } => svg.push_str("<defs/>"),
         Kind::Group { .. } => {
             if layer.combination.is_boolean()
                 && let Some(path) = layer.path()
             {
-                strokes::path(svg, item, index, path)?;
+                strokes::path(svg, item, index, path, artwork)?;
             }
         }
-        Kind::Path { path } => strokes::path(svg, item, index, path)?,
-        Kind::Rectangle | Kind::Board { .. } | Kind::Ellipse => {
-            fills::stack(svg, item, index, |out| {
-                primitive(out, item, 0., &strokes::contour(item, index))
-            })?;
+        Kind::Path { path } => strokes::path(svg, item, index, path, artwork)?,
+        Kind::Rectangle | Kind::Board { .. } | Kind::Ellipse | Kind::Image { .. } => {
+            let contour = strokes::contour(item, index);
+            if let Some(pixel) = artwork.pixel
+                && layer.inset_fill()
+            {
+                // Маска второй обводки использует исходные границы фигуры.
+                if !contour.is_empty() {
+                    svg.push_str("<defs>");
+                    primitive(svg, item, 0., &contour)?;
+                    svg.push_str("</defs>");
+                }
+                let path = layer.raster_fill_path(item.bounds, pixel);
+                if !path.is_empty() {
+                    fills::stack(svg, item, index, artwork, |out| {
+                        write!(out, r#"<path d="{}"/>"#, path.to_svg())
+                    })?;
+                }
+            } else {
+                fills::stack(svg, item, index, artwork, |out| {
+                    primitive(out, item, 0., &contour)
+                })?;
+            }
         }
-        Kind::Image { asset, fit } => {
-            let rect = document.images[asset].frame(item.bounds, *fit);
-            write!(svg, r#"<clipPath id="crop{index}">"#)?;
-            rectangle(svg, item, 0., &strokes::contour(item, index))?;
-            write!(
-                svg,
-                r##"</clipPath><g clip-path="url(#crop{index})"><use href="#asset-{asset}" opacity="{}" transform="translate({} {}) scale({} {})"/></g>"##,
-                layer.fill_opacity, rect.x, rect.y, rect.width, rect.height
-            )?;
+        Kind::Text { .. } => {
+            append_text(svg, item, Some(index), artwork)?;
+            if layer.visible_strokes().any(|s| s.glyphs) {
+                strokes::glyph_masks(svg, item, index, artwork)?;
+            }
         }
-        Kind::Text { .. } => append_text(svg, item)?,
     }
     if !matches!(layer.kind, Kind::Path { .. } | Kind::Group { .. }) && !strokes::split(item) {
         strokes::outline(svg, item, index)?;
@@ -648,6 +923,80 @@ mod tests {
     use super::*;
     use etch_core::document::Layer;
     use resvg::tiny_skia;
+
+    /// На краях 8-битной альфы проверяем смешивание со светлой и тёмной подложкой.
+    #[test]
+    fn raster_opacity_uses_byte_alpha_without_rounding_the_stored_or_vector_value() {
+        let mut page = Page::new("one", "Swatches");
+        for (index, (x, ink, opacity, paper)) in [
+            (0., "#B1B2B5", 0.83, Some("#FFFFFF")),
+            (8., "#B1B2B5", 0.83, Some("#202848")),
+            (16., "#7F8081", 0.5, Some("#000000")),
+            (24., "#B1B2B5", 0.83, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let frame = Bounds::new(x, 0., 8., 8.);
+            if let Some(color) = paper {
+                page.layers.push(Arc::new(Layer::new(
+                    &format!("paper{index}"),
+                    "Paper",
+                    Kind::Rectangle,
+                    frame,
+                    color,
+                )));
+            }
+            let mut plate = Layer::new(&format!("ink{index}"), "Ink", Kind::Rectangle, frame, ink);
+            plate.opacity = opacity;
+            page.layers.push(Arc::new(plate));
+        }
+        let doc = Document::new("doc", "Opacity", vec![page]);
+        let request = Region {
+            document: "doc".into(),
+            page: "one".into(),
+            layer: None,
+            bounds: Some(Bounds::new(0., 0., 32., 8.)),
+            scale: Some(1.),
+        };
+        let svg = request.svg(&doc).expect("vector");
+        assert!(svg.contains(r#" opacity="0.83""#));
+        let raster =
+            tiny_skia::Pixmap::decode_png(&request.png(&doc).expect("PNG")).expect("image");
+        for (x, expected) in [
+            (4, [190, 191, 193, 255]),
+            (12, [153, 155, 163, 255]),
+            (20, [64, 64, 65, 255]),
+            // Область холста сохраняет фон страницы.
+            (28, [186, 187, 190, 255]),
+        ] {
+            let pixel = raster.pixel(x, 4).expect("swatch");
+            assert_eq!(
+                [pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()],
+                expected,
+                "at {x}"
+            );
+        }
+        let isolated = Export {
+            page: "one",
+            layers: &["ink3".into()],
+            size: Size::Scale(1.),
+        }
+        .render_with_scene(&doc, Format::Png, |page| {
+            Scene::for_document(&doc, page).map(Arc::new)
+        })
+        .expect("isolated");
+        let tile = tiny_skia::Pixmap::decode_png(&isolated).expect("image");
+        let pixel = tile.pixel(4, 4).expect("transparent paper");
+        assert_eq!(
+            [pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()],
+            [147, 148, 150, 212]
+        );
+        assert_eq!(
+            doc.layer("ink0").expect("ink").opacity.to_bits(),
+            0.83_f32.to_bits()
+        );
+    }
 
     #[test]
     fn isolated_arrows_have_complete_ink_bounds_and_consistent_svg_png_and_hit_testing() {
@@ -779,6 +1128,7 @@ mod tests {
         )
         .expect("hole");
         let paint = |color: &str, opacity| Fill {
+            image: None,
             color: color.into(),
             opacity,
             gradient: Gradient::None,
@@ -842,6 +1192,7 @@ mod tests {
             let mut layer = Layer::new(id, id, kind, bounds, "#FF0000");
             layer.fill_opacity = 0.;
             layer.additional_fills.push(Fill {
+                image: None,
                 color: color.to_owned(),
                 opacity: 1.,
                 gradient: Gradient::None,
@@ -1073,6 +1424,62 @@ mod tests {
         let png = render(&doc, "cut.png");
         assert_eq!((png.width(), png.height()), (10, 80));
         assert_eq!(png.pixel(2, 5).expect("boolean paint").green(), 255);
+    }
+
+    /// При сжатии по горизонтали граница между строками исходника остаётся резкой.
+    #[test]
+    fn scaling_an_image_on_one_axis_preserves_the_pixels_of_the_other() {
+        use etch_core::media::{Fit, Raster};
+        let pixels = (0..170 * 85).map(|i| {
+            let (x, y) = (i % 170, i / 170);
+            if (5..165).contains(&x) && (5..80).contains(&y) {
+                [177, 178, 181, 255]
+            } else {
+                [0, 0, 0, 255]
+            }
+        });
+        let photo = Raster::from_rgba([170, 85], pixels).expect("photo");
+        let mut page = Page::new("one", "Shapes");
+        let shape = Layer::new(
+            "sample",
+            "Sample",
+            Kind::Image {
+                asset: "asset".into(),
+                fit: Fit::Stretch,
+            },
+            Bounds::new(247., 296., 85., 85.),
+            "#FFFFFF",
+        );
+        page.layers.push(Arc::new(shape));
+        let mut doc = Document::new("test", "Test", vec![page]);
+        doc.images.insert("asset".into(), Arc::new(photo));
+        let request = Export {
+            page: "one",
+            layers: &["sample".into()],
+            size: Size::default(),
+        };
+        let raw = request
+            .render_with_scene(&doc, Format::Png, |p| Ok(Arc::new(Scene::new(p))))
+            .expect("render");
+        let img = tiny_skia::Pixmap::decode_png(&raw).expect("png");
+        assert_eq!((img.width(), img.height()), (85, 85));
+        // Экспортёр SVG Penpot округляет полутона к чётному, WebAssembly — вверх.
+        let mut wasm_diff = 0;
+        for (i, pixel) in img.pixels().iter().enumerate() {
+            let (x, y) = (i % 85, i / 85);
+            let black = !(5..80).contains(&y) || !(2..83).contains(&x);
+            let (svg, wasm) = if black {
+                ([0, 0, 0, 255], [0, 0, 0, 255])
+            } else if x == 2 || x == 82 {
+                ([88, 89, 90, 255], [89, 89, 91, 255])
+            } else {
+                ([177, 178, 181, 255], [177, 178, 181, 255])
+            };
+            let actual = [pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()];
+            assert_eq!(actual, svg, "({x},{y})");
+            wasm_diff += usize::from(actual != wasm);
+        }
+        assert_eq!(wasm_diff, 150);
     }
 
     #[test]

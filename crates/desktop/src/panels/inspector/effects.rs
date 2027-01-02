@@ -1,5 +1,5 @@
 use super::{Editor, Inspector, Layer, Properties, Ui, decimal, section_title};
-use etch_core::effects::{Blur, Effects, Shadow, Style};
+use etch_core::effects::{Blend, Blur, Effects, Shadow, Style};
 
 struct Fields<'a> {
     inspector: &'a mut Inspector,
@@ -31,7 +31,7 @@ impl Fields<'_> {
         });
     }
 
-    fn blur(&mut self, ui: &mut Ui, id: &str, blur: &mut Blur) -> bool {
+    fn blur(&mut self, ui: &mut Ui, id: &str, label: &str, blur: &mut Blur) -> bool {
         let remove = ui
             .horizontal_wrapped(|ui| {
                 let label = if blur.hidden {
@@ -45,7 +45,7 @@ impl Fields<'_> {
                 ui.small_button("Убрать размытие").clicked()
             })
             .inner;
-        self.number(ui, id, "Размытие слоя", &mut blur.radius);
+        self.number(ui, id, label, &mut blur.radius);
         remove
     }
 
@@ -79,19 +79,43 @@ impl Fields<'_> {
 
     fn stack(&mut self, ui: &mut Ui, layer: &Layer, effects: &mut Effects) {
         section_title(ui, "ЭФФЕКТЫ");
+        let blend = eframe::egui::ComboBox::from_label("Наложение")
+            .selected_text(effects.blend.css())
+            .show_ui(ui, |ui| {
+                for mode in Blend::ALL {
+                    ui.selectable_value(&mut effects.blend, mode, mode.css());
+                }
+            })
+            .response;
+        blend.widget_info(|| {
+            eframe::egui::WidgetInfo::labeled(
+                eframe::egui::Role::ComboBox,
+                blend.enabled(),
+                "Наложение",
+            )
+        });
         ui.horizontal_wrapped(|ui| {
             if effects.shadows.len() < Effects::MAX_SHADOWS && ui.small_button("+ Тень").clicked()
             {
                 effects.shadows.insert(0, Shadow::default());
+            }
+            if effects.background_blur.is_none() && ui.small_button("+ Размытие фона").clicked()
+            {
+                effects.background_blur = Some(Blur::default());
             }
             if effects.blur.is_none() && ui.small_button("+ Размытие").clicked() {
                 effects.blur = Some(Blur::default());
             }
         });
         if let Some(blur) = &mut effects.blur
-            && self.blur(ui, &layer.id, blur)
+            && self.blur(ui, &layer.id, "Размытие слоя", blur)
         {
             effects.blur = None;
+        }
+        if let Some(blur) = &mut effects.background_blur
+            && self.blur(ui, &layer.id, "Размытие фона", blur)
+        {
+            effects.background_blur = None;
         }
         let count = effects.shadows.len();
         let mut removed = None;
@@ -144,6 +168,7 @@ impl Editor {
         });
         if fields.invalid
             || !effects.shadows.iter().all(Shadow::valid)
+            || !effects.background_blur.is_none_or(Blur::valid)
             || !effects.blur.is_none_or(Blur::valid)
         {
             self.error = Some("Проверь цвет, непрозрачность (0–100 %), смещение (±100000), размытие (0–1024) и расширение (±1024)".into());

@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+adler2.workspace = true
 base64.workspace = true
 constant_time_eq.workspace = true
 etch-core.workspace = true

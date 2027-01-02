@@ -1,9 +1,12 @@
 //! Explicit snapshots of components from another document.
 
 mod changes;
+mod external;
 mod resources;
 mod validation;
 
+pub(crate) use external::validate_external;
+pub use external::{ExternalInstance, ExternalLibrary};
 pub(crate) use validation::validate;
 
 use crate::{
@@ -33,6 +36,8 @@ pub struct Link {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     typographies: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    colors: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     images: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     groups: BTreeMap<String, String>,
@@ -43,6 +48,23 @@ impl Link {
     #[must_use]
     pub fn component_id(&self, original: &str) -> Option<&str> {
         self.components.get(original).map(String::as_str)
+    }
+
+    /// Идентификатор компонента в документе, из которого сделан снимок.
+    #[must_use]
+    pub fn original_component(&self, local: &str) -> Option<&str> {
+        self.components
+            .iter()
+            .find_map(|(id, copy)| (copy == local).then_some(id.as_str()))
+    }
+
+    #[must_use]
+    pub fn contains_color(&self, id: &str) -> bool {
+        self.colors.values().any(|local| local == id)
+    }
+
+    pub fn color_ids(&self) -> impl Iterator<Item = &str> {
+        self.colors.values().map(String::as_str)
     }
 
     pub fn typography_ids(&self) -> impl Iterator<Item = &str> {
@@ -60,6 +82,13 @@ pub fn linked(document: &Document) -> impl Iterator<Item = &Link> {
 pub(crate) fn protect(before: &Document, after: &Document) -> Result<(), String> {
     for page in &before.pages {
         let Some(link) = &page.library else { continue };
+        if link
+            .colors
+            .values()
+            .any(|id| before.colors.get(id) != after.colors.get(id))
+        {
+            return Err("linked library color is read-only until unlinked".into());
+        }
         if link
             .typographies
             .values()
@@ -136,8 +165,24 @@ impl Link {
     }
 
     fn action(&self, action: &mut Click, library: &str) -> Result<(), String> {
+        if let Click::OpenOverlay {
+            relative_to: Some(anchor),
+            ..
+        } = action
+        {
+            *anchor = self.member(anchor)?;
+        }
         match action {
-            Click::Navigate { target, page, .. } | Click::OpenOverlay { target, page, .. } => {
+            Click::Navigate {
+                target: Some(target),
+                page,
+                ..
+            }
+            | Click::OpenOverlay {
+                target: Some(target),
+                page,
+                ..
+            } => {
                 *target = self.member(target)?;
                 *page = Some(library.to_owned());
             }
@@ -148,6 +193,8 @@ impl Link {
             Click::Back
             | Click::None
             | Click::OpenUrl { .. }
+            | Click::Navigate { target: None, .. }
+            | Click::OpenOverlay { target: None, .. }
             | Click::CloseOverlay { target: None, .. } => {}
         }
         Ok(())
@@ -230,7 +277,7 @@ pub fn sync(
             roots(&page.layers, &mut mains);
         }
     }
-    if mains.is_empty() {
+    if mains.is_empty() && source.typographies.is_empty() && source.colors.is_empty() {
         return Err("library has no local components".into());
     }
     let mut link = Link {
@@ -239,6 +286,7 @@ pub fn sync(
         layers: BTreeMap::new(),
         components: BTreeMap::new(),
         typographies: BTreeMap::new(),
+        colors: BTreeMap::new(),
         images: BTreeMap::new(),
         groups: BTreeMap::new(),
     };
@@ -307,6 +355,59 @@ mod tests {
                 "bounds":{"x":200,"y":200,"width":8,"height":8},"fill":"#DD1111"}}
         ])).expect("fixture");
         doc.apply(&ops).expect("source").document
+    }
+
+    #[test]
+    fn library_colors_update_only_their_own_links_even_without_components() {
+        let color = |hex: &str| Operation::SetColor {
+            id: "blue".into(),
+            color: Some(crate::document::NamedColor {
+                name: "Brand".into(),
+                color: hex.into(),
+                opacity: 1.,
+            }),
+        };
+        let source = Document::new("source", "Colors", vec![Page::new("p", "Page")])
+            .apply(&[color("#001122")])
+            .expect("palette")
+            .document;
+        let local = Document::starter()
+            .apply(&[color("#001122")])
+            .expect("local")
+            .document;
+        let linked = sync(&local, &source, 1, Mode::Link).expect("link").document;
+        let key = super::linked(&linked).next().expect("library").colors["blue"].clone();
+        assert_ne!(key, "blue");
+        let applied = linked
+            .apply(&[Operation::set(
+                "a".into(),
+                crate::edit::Properties {
+                    fill_color_ref: Some(key.clone()),
+                    ..Default::default()
+                },
+            )])
+            .expect("apply")
+            .document;
+        let changed = source.apply(&[color("#445566")]).expect("edit").document;
+        let updated = sync(&applied, &changed, 2, Mode::Update)
+            .expect("update")
+            .document;
+        assert_eq!(updated.colors["blue"].color, "#001122");
+        let page = updated
+            .pages
+            .iter()
+            .find(|p| p.id == "sample")
+            .expect("page");
+        let scene = crate::scene::Scene::for_document(&updated, page).expect("projection");
+        assert_eq!(scene.get("a").expect("linked shape").layer.fill, "#445566");
+        assert!(
+            updated
+                .apply(&[Operation::SetColor {
+                    id: key,
+                    color: None
+                }])
+                .is_err()
+        );
     }
 
     #[test]
@@ -457,7 +558,7 @@ mod tests {
         let main = &library.layers[0];
         let caption = &main.children()[0];
         assert!(
-            matches!(&caption.click,crate::prototype::Click::Navigate{target,page,..} if target==&main.id && page.as_ref()==Some(&library.id))
+            matches!(&caption.click,crate::prototype::Click::Navigate{target:Some(target),page,..} if target==&main.id && page.as_ref()==Some(&library.id))
         );
         for event in &caption.interactions {
             assert_eq!(event.action().target(), Some(main.id.as_str()));
@@ -477,6 +578,50 @@ mod tests {
             doc.layer("copy").expect("copy").children()[0].click,
             caption.click
         );
+    }
+
+    #[test]
+    fn stroke_images_are_validated_and_remapped_alongside_library_media() {
+        let photo = Arc::new(
+            crate::media::Raster::from_rgba([1, 1], [[0, 0, 255, 255]].into_iter())
+                .expect("raster"),
+        );
+        let add = Operation::AddImage {
+            id: "ink".into(),
+            image: photo,
+        };
+        let stroke = |image: &str| {
+            serde_json::from_value::<Operation>(json!({
+            "op":"set", "id":"button","fields":{
+                "stroke":{"image":{"asset":image},"width":3},
+                "additional_strokes":[{"image":{"asset":"ink","keep_aspect_ratio":true},"width":1,"hidden":true}]
+            }
+        })).expect("stroke")
+        };
+        let origin = source().apply(&[add]).expect("image").document;
+        assert!(origin.apply(&[stroke("missing")]).is_err());
+        let source = origin
+            .apply(&[stroke("ink")])
+            .expect("stroke image")
+            .document;
+        assert!(
+            source
+                .apply(&[Operation::RemoveImage { id: "ink".into() }])
+                .is_err()
+        );
+        let link = sync(&Document::starter(), &source, 1, Mode::Link).expect("link");
+        let doc = &link.document;
+        let board = &doc.pages.last().expect("library").layers[0];
+        let image = doc.images.keys().next().expect("local media");
+        assert_ne!(image, "ink");
+        assert_eq!(doc.images.len(), 1);
+        assert_eq!(doc.images[image], source.images["ink"]);
+        for stroke in board.strokes() {
+            assert_eq!(
+                serde_json::to_value(stroke).expect("stroke")["image"]["asset"],
+                image.as_str()
+            );
+        }
     }
 
     #[test]
@@ -609,7 +754,8 @@ mod tests {
     }
 
     #[test]
-    fn only_referenced_typography_is_imported_protected_updated_and_released() {
+    fn shared_typography_is_imported_protected_updated_and_released_even_without_a_component_reference()
+     {
         let style = |id: &str, weight: u16| -> Operation {
             serde_json::from_value(json!({"op":"set_typography","id":id,"style":{"name":"Button","family":"Inter","size":16,
                 "weight":weight,"line_height":1.25,"tracking":0}})).expect("style")
@@ -635,7 +781,13 @@ mod tests {
         };
         let id = options.style.as_ref().expect("remapped typography");
         assert_ne!(id, "body");
-        assert_eq!(linked.typographies.len(), consumer.typographies.len() + 1);
+        assert_eq!(linked.typographies.len(), consumer.typographies.len() + 2);
+        assert!(
+            linked
+                .typographies
+                .values()
+                .any(|style| style.weight == 500 && style.library.as_deref() == Some("source"))
+        );
         assert_eq!(linked.typographies["body"].weight, 350);
         assert_eq!(linked.typographies[id].weight, 600);
         assert_eq!(linked.typographies[id].library.as_deref(), Some("source"));
@@ -650,7 +802,20 @@ mod tests {
             json!({"op":"set","id":"caption","fields":{"text_options":{}}}),
         )
         .expect("unlink style");
-        let unstyled = source.apply(&[removed]).expect("remove reference").document;
+        let unstyled = source
+            .apply(&[
+                removed,
+                Operation::SetTypography {
+                    id: "body".into(),
+                    style: None,
+                },
+                Operation::SetTypography {
+                    id: "private-style".into(),
+                    style: None,
+                },
+            ])
+            .expect("remove styles")
+            .document;
         let cleaned = sync(&linked, &unstyled, 4, Mode::Update)
             .expect("release style")
             .document;

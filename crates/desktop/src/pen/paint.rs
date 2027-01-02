@@ -9,6 +9,23 @@ use etch_core::{
 };
 use kurbo::{PathSeg, Point};
 
+impl Drag {
+    fn apply_preview(&self, nodes: &mut Nodes) -> bool {
+        match self {
+            Self::Node(drag) => drag
+                .preview
+                .as_ref()
+                .is_none_or(|action| action.apply(nodes).is_ok()),
+            Self::Bend(bend) => !bend.dragging() || bend.apply(nodes),
+            Self::Segment(segment) => segment
+                .preview
+                .as_ref()
+                .is_none_or(|action| action.apply(nodes).is_ok()),
+            Self::Area(_) => true,
+        }
+    }
+}
+
 fn line_preview(
     p: &Painter,
     tool: Tool,
@@ -50,20 +67,26 @@ fn outline(
     contour: &Contour,
     screen: impl Fn(Point) -> Pos2,
     selected: impl Fn(usize) -> bool,
+    segment: impl Fn(usize) -> bool,
     freehand: bool,
 ) {
     let edge = Stroke::new(1.5, ACCENT);
     for (index, node) in contour.nodes.iter().enumerate() {
+        let stroke = if segment(index) {
+            Stroke::new(2., ACCENT)
+        } else {
+            edge
+        };
         match contour.segment(index) {
             Some(PathSeg::Line(line)) => {
-                p.line_segment([screen(line.p0), screen(line.p1)], edge);
+                p.line_segment([screen(line.p0), screen(line.p1)], stroke);
             }
             Some(PathSeg::Cubic(curve)) => {
                 p.add(CubicBezierShape::from_points_stroke(
                     [curve.p0, curve.p1, curve.p2, curve.p3].map(&screen),
                     false,
                     Color32::TRANSPARENT,
-                    edge,
+                    stroke,
                 ));
             }
             _ => (),
@@ -91,6 +114,35 @@ fn outline(
     }
 }
 
+/// Подсказывает, как добавлять и вычитать узлы из рамки выделения.
+fn node_hint(ui: &Ui) -> String {
+    let subtract = crate::style::keys(
+        ui,
+        eframe::egui::Modifiers::COMMAND.plus(eframe::egui::Modifiers::SHIFT),
+    );
+    format!(
+        "Рамка  Выбрать     Shift  Добавить     {subtract}  Вычесть\nJ  Соединить концы     K  Разорвать в узлах\nK на соседних узлах  Удалить сегмент между ними\nC  Сгладить     X  Угол     +  Вставить узел     Esc  Готово"
+    )
+}
+
+fn draw_marquee(p: &Painter, edit: &super::Editing, zoom: f32, world: impl Fn((f32, f32)) -> Pos2) {
+    if let Some(Drag::Area(selection)) = &edit.drag
+        && let Some(rect) = selection.rect(zoom)
+    {
+        let rect = Rect::from_min_max(
+            world((rect.min.x, rect.min.y)),
+            world((rect.max.x, rect.max.y)),
+        );
+        p.rect(
+            rect,
+            0,
+            ACCENT.gamma_multiply(0.12),
+            Stroke::new(1., ACCENT),
+            StrokeKind::Inside,
+        );
+    }
+}
+
 impl Editor {
     pub(crate) fn draw_path_editor(&self, ui: &Ui, area: Rect, scene: &Scene) {
         let p = ui.painter();
@@ -108,6 +160,7 @@ impl Editor {
                     );
                 }
                 "Потяни, чтобы провести линию     •     Shift  Шаг 15°     •     Esc  Отменить"
+                    .to_owned()
             }
             Some(Mode::Draw(drawing)) => {
                 let freehand = self.canvas.tool == Tool::Pencil;
@@ -118,6 +171,7 @@ impl Editor {
                     contour,
                     screen,
                     |i| i + 1 == contour.nodes.len(),
+                    |_| false,
                     freehand,
                 );
                 if !freehand
@@ -129,6 +183,9 @@ impl Editor {
                 {
                     let start = screen(last.point);
                     let handle = screen(last.outgoing.unwrap_or(last.point));
+                    let (x, y) = self.canvas.world(area, next);
+                    let pointer = Point::new(f64::from(x), f64::from(y));
+                    let next = screen(self.pen_point(contour, pointer, ui.input(|i| i.modifiers)));
                     p.add(CubicBezierShape::from_points_stroke(
                         [start, handle, next, next],
                         false,
@@ -139,18 +196,16 @@ impl Editor {
                 if freehand {
                     return;
                 }
-                "Enter  Завершить     •     Первый узел  Замкнуть     •     Esc  Отменить"
+                "Shift  Шаг 15°     •     Enter  Завершить     •     Первый узел  Замкнуть     •     Esc  Отменить"
+                    .to_owned()
             }
             Some(Mode::Edit(edit)) => {
                 let Some(item) = scene.get(&edit.id) else {
                     return;
                 };
-                let Some(mut nodes) = Nodes::for_layer(&item.layer) else {
-                    return;
-                };
-                if let Some(Drag::Node(drag)) = &edit.drag
-                    && let Some(action) = &drag.preview
-                    && action.apply(&mut nodes).is_err()
+                let mut nodes = Nodes::for_path(&edit.source, item.layer.bounds);
+                if let Some(drag) = &edit.drag
+                    && !drag.apply_preview(&mut nodes)
                 {
                     return;
                 }
@@ -160,33 +215,33 @@ impl Editor {
                         p,
                         contour,
                         screen,
-                        |index| edit.selected.contains(&[part, index]),
+                        |index| edit.selected.nodes.contains(&[part, index]),
+                        |index| {
+                            edit.selected.segments.contains(&[
+                                [part, index],
+                                [part, (index + 1) % contour.nodes.len()],
+                            ])
+                        },
                         false,
                     );
                 }
-                if let Some(Drag::Area(selection)) = &edit.drag
-                    && let Some(rect) = selection.rect(camera.zoom)
-                {
-                    let rect = Rect::from_min_max(
-                        world((rect.min.x, rect.min.y)),
-                        world((rect.max.x, rect.max.y)),
-                    );
-                    p.rect(
-                        rect,
-                        0,
-                        ACCENT.gamma_multiply(0.12),
-                        Stroke::new(1., ACCENT),
-                        StrokeKind::Inside,
-                    );
+                if let Some(marker) = edit.marker {
+                    p.circle(screen(marker), 4., Color32::WHITE, Stroke::new(1., ACCENT));
                 }
-                "Рамка  Выбрать     Shift  Добавить     Ctrl+Shift  Вычесть\nJ  Соединить концы     K  Разорвать в узлах\nK на соседних узлах  Удалить сегмент между ними\nC  Сгладить     X  Угол     +  Вставить узел     Esc  Готово"
+                draw_marquee(p, edit, camera.zoom, world);
+                node_hint(ui)
             }
             None if self.canvas.tool == Tool::Pen => {
-                "Щелчок  Новый узел     •     Потяни, чтобы задать изгиб"
+                "Щелчок  Новый узел     •     Потяни, чтобы задать изгиб".to_owned()
             }
             None => return,
         };
-        let galley = p.layout_no_wrap(hint.into(), FontId::proportional(12.), self.colors.text);
+        self.paint_path_hint(p, area, hint);
+    }
+
+    /// Размещает подсказку текущего инструмента у нижней границы холста.
+    fn paint_path_hint(&self, p: &Painter, area: Rect, hint: String) {
+        let galley = p.layout_no_wrap(hint, FontId::proportional(12.), self.colors.text);
         let rect = Rect::from_center_size(
             area.center_bottom() - vec2(0., 20. + galley.size().y / 2.),
             galley.size(),

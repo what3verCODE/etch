@@ -53,6 +53,72 @@ impl<'a> Images<'a> {
 }
 
 impl<'a> Import<'a> {
+    /// Восстанавливает только одиночное встроенное изображение с исходным кадрированием Etch.
+    pub(super) fn stroke_image(
+        &mut self,
+        pattern: Element<'a>,
+        bounds: etch_core::document::Bounds,
+    ) -> Result<Box<etch_core::stroke::Image>, String> {
+        self.charge(pattern.range().len())?;
+        let incompatible = "Изменённый образец обводки SVG не поддерживается";
+        let keep_aspect_ratio = match pattern.attribute("data-etch-cover") {
+            Some("true") => true,
+            Some("false") => false,
+            _ => return Err(incompatible.into()),
+        };
+        let mut children = pattern
+            .children()
+            .filter(super::roxmltree::Node::is_element);
+        let tile = children.next().ok_or(incompatible)?;
+        if children.next().is_some()
+            || !tile.has_tag_name("use")
+            || pattern.has_attribute("patternTransform")
+            || pattern.attribute("patternUnits") != Some("userSpaceOnUse")
+            || pattern.attribute("preserveAspectRatio") != Some("none")
+            || tile.attributes().any(|a| a.name() != "href")
+        {
+            return Err(incompatible.into());
+        }
+        let target = href(tile)
+            .and_then(|v| v.strip_prefix('#'))
+            .and_then(|id| self.by_id.get(id))
+            .copied()
+            .ok_or(incompatible)?;
+        if !target.has_tag_name("image")
+            || target.attribute("width") != Some("1")
+            || target.attribute("height") != Some("1")
+            || target.attribute("preserveAspectRatio") != Some("none")
+            || target.attributes().any(|a| {
+                !matches!(
+                    a.name(),
+                    "id" | "href" | "width" | "height" | "preserveAspectRatio"
+                )
+            })
+        {
+            return Err(incompatible.into());
+        }
+        let (asset, _) = self.images.load(href(target).ok_or(incompatible)?)?;
+        let ink = Box::new(etch_core::stroke::Image {
+            asset,
+            keep_aspect_ratio,
+        });
+        let photo = self.images.assets.get(&ink.asset).ok_or(incompatible)?;
+        let mut coords = pattern
+            .attribute("viewBox")
+            .ok_or(incompatible)?
+            .split_ascii_whitespace();
+        if !ink.source(photo, bounds).iter().all(|expected| {
+            coords
+                .next()
+                .and_then(|v| v.parse::<f32>().ok())
+                .is_some_and(|v| (v - expected).abs() <= 0.00001)
+        }) || coords.next().is_some()
+        {
+            return Err(incompatible.into());
+        }
+        Ok(ink)
+    }
+
     pub(super) fn image(
         &mut self,
         node: Element<'a>,

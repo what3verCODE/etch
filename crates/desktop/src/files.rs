@@ -2,13 +2,16 @@ pub mod browser;
 mod choice;
 mod crop;
 mod export;
+mod images;
+pub use images::Batch;
 mod portable;
+mod replace;
 mod svg;
 
 use crate::{After, Editor, Zoom};
 use eframe::egui::{self, Context, Key, Ui};
 use etch_core::{
-    document::{Bounds, Document, Kind, Layer, new_id},
+    document::{Document, Kind},
     edit::Operation,
     media::{self, Raster},
     protocol::Action,
@@ -25,10 +28,11 @@ use std::{
 };
 
 pub enum Job {
-    Image {
-        doc: String,
-        base: u64,
-        id: String,
+    Cancelled,
+    Images(Batch),
+    Replacement {
+        target: replace::Target,
+        asset: String,
         operations: Vec<Operation>,
     },
     Preview(Box<Preview>),
@@ -65,6 +69,17 @@ pub enum Dialog {
     },
 }
 
+/// Ограничивает размер ещё при чтении файла и проверяет исходное изображение.
+fn read_image(path: &std::path::Path) -> Result<Arc<Raster>, String> {
+    use std::io::Read;
+    let file = File::open(path).map_err(|e| format!("Не удалось открыть изображение. {e}"))?;
+    let mut data = Vec::new();
+    file.take(media::MAX_BYTES as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| format!("Не удалось прочитать изображение. {e}"))?;
+    Raster::from_bytes(&data).map(Arc::new)
+}
+
 impl Editor {
     fn work(
         &mut self,
@@ -97,7 +112,7 @@ impl Editor {
             return;
         }
         if matches!(ext.as_str(), "png" | "webp" | "jpg" | "jpeg") {
-            self.place(ctx, path, dropped);
+            self.place_images(ctx, vec![path], dropped);
             return;
         }
         if ext == "svg" {
@@ -113,68 +128,6 @@ impl Editor {
             } else {
                 choice::open(file)
             }
-        });
-    }
-
-    fn place(&mut self, ctx: &Context, path: PathBuf, dropped: bool) {
-        let Some(area) = self.viewport else {
-            return;
-        };
-        let doc = self.view.state.document.id.clone();
-        let point = ctx
-            .input(|i| i.pointer.hover_pos())
-            .filter(|p| dropped && area.contains(*p))
-            .unwrap_or_else(|| area.center());
-        let (x, y) = self.canvas.world(area, point);
-        let scene = &self.view.scenes[self.page];
-        let parent =
-            crate::canvas::board_at(scene, (x, y), &self.view.state.document.pages[self.page].id)
-                .to_owned();
-        let (x, y) = scene.get(&parent).map_or((x, y), |item| item.local((x, y)));
-        let max_side = area.width().min(area.height()) * 0.6 / self.canvas.camera.zoom;
-        let base = self.view.state.revision;
-        self.work(ctx, true, move || {
-            use std::io::Read;
-            let file =
-                File::open(&path).map_err(|e| format!("Не удалось открыть изображение. {e}"))?;
-            let mut data = Vec::new();
-            file.take(media::MAX_BYTES as u64 + 1)
-                .read_to_end(&mut data)
-                .map_err(|e| e.to_string())?;
-            let image = Arc::new(Raster::from_bytes(&data)?);
-            let [w, h] = image.dimensions();
-            let scale = (max_side / w.max(h)).min(1.);
-            let (width, height) = ((w * scale).round().max(1.), (h * scale).round().max(1.));
-            let bounds = Bounds::new(
-                (x - width / 2.).round(),
-                (y - height / 2.).round(),
-                width,
-                height,
-            );
-            let name = path
-                .file_stem()
-                .and_then(std::ffi::OsStr::to_str)
-                .unwrap_or("Изображение");
-            let id = new_id();
-            let asset = new_id();
-            let kind = Kind::Image {
-                asset: asset.clone(),
-                fit: media::Fit::Cover,
-            };
-            let layer = Arc::new(Layer::new(&id, name, kind, bounds, "#FFFFFF"));
-            Ok(Job::Image {
-                doc,
-                base,
-                id,
-                operations: vec![
-                    Operation::AddImage { id: asset, image },
-                    Operation::Insert {
-                        parent,
-                        layer,
-                        index: None,
-                    },
-                ],
-            })
         });
     }
 
@@ -200,7 +153,11 @@ impl Editor {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button("Экспорт…")
-                .on_hover_text("Ctrl+Shift+E")
+                .on_hover_text(crate::style::shortcut(
+                    ui,
+                    egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+                    Key::E,
+                ))
                 .clicked()
             {
                 self.open_export();
@@ -220,7 +177,11 @@ impl Editor {
             if self.actor.can_inspect()
                 && ui
                     .button("Сохранить копию .etch…")
-                    .on_hover_text("Ctrl+Shift+S")
+                    .on_hover_text(crate::style::shortcut(
+                        ui,
+                        egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+                        Key::S,
+                    ))
                     .clicked()
             {
                 self.open_copy();
@@ -255,21 +216,13 @@ impl Editor {
 
     fn completed_file(&mut self, ctx: &Context, job: Job) -> Option<Dialog> {
         match job {
-            Job::Image {
-                doc,
-                base,
-                id,
+            Job::Cancelled => {}
+            Job::Images(batch) => batch.insert(self),
+            Job::Replacement {
+                target,
+                asset,
                 operations,
-            } => {
-                if doc == self.view.state.document.id {
-                    self.edit_at(
-                        base,
-                        "Добавить изображение",
-                        operations,
-                        After::Select(vec![id]),
-                    );
-                }
-            }
+            } => target.apply(self, asset, operations),
             Job::Choose(form) => return Some(Dialog::Choose(form)),
             Job::Portable(preview) => {
                 return Some(Dialog::Portable {
@@ -297,14 +250,21 @@ impl Editor {
     }
 
     pub(super) fn files(&mut self, ctx: &Context) {
-        if self.dialog.is_none()
-            && let Some(path) =
-                ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()))
-        {
-            if self.documents.is_some() && !self.view.catalog_only {
-                self.dismiss_catalog();
+        if self.dialog.is_none() {
+            let files = ctx.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
+            if !files.is_empty() {
+                if self.documents.is_some() && !self.view.catalog_only {
+                    self.dismiss_catalog();
+                }
+                if let [file] = files.as_slice() {
+                    self.import_file(ctx, file.path().to_path_buf(), true);
+                } else if self.view.catalog_only {
+                    self.error = Some("Открой документ, чтобы добавить изображения".into());
+                } else {
+                    let paths = files.iter().map(|file| file.path().to_path_buf()).collect();
+                    self.place_images(ctx, paths, true);
+                }
             }
-            self.import_file(ctx, path, true);
         }
         let Some(mut dialog) = self.dialog.take() else {
             return;
@@ -459,6 +419,16 @@ impl Editor {
         }
         if !report.libraries.is_empty() {
             ui.label(format!("Библиотеки на отдельных страницах   {}. Изменения в исходном Penpot не синхронизируются.",report.libraries.len()));
+        }
+        if !report.remapped_ids.is_empty() {
+            let count: usize = report
+                .remapped_ids
+                .values()
+                .map(std::collections::BTreeMap::len)
+                .sum();
+            ui.label(format!(
+                "Совпадающих ID из разных файлов разделено   {count}"
+            ));
         }
         if report.themes > 0 {
             ui.label(format!(

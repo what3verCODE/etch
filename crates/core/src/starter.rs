@@ -131,7 +131,7 @@ fn listing() -> Arc<Layer> {
                 cover,
             ),
             Click::Navigate {
-                target: "event".into(),
+                target: Some("event".into()),
                 page: None,
                 preserve_scroll: false,
                 animation: None,
@@ -140,7 +140,7 @@ fn listing() -> Arc<Layer> {
         action(
             text("event1", "Форма звука", [20.0, 310.0], 20.0, true, INK),
             Click::Navigate {
-                target: "event".into(),
+                target: Some("event".into()),
                 page: None,
                 preserve_scroll: false,
                 animation: None,
@@ -290,6 +290,7 @@ fn themes() -> Library {
         .into(),
     };
     let theme = |name: &str| Theme {
+        group: String::new(),
         name: name.into(),
         sets: vec![name.into()],
     };
@@ -300,6 +301,7 @@ fn themes() -> Library {
         ],
         themes: vec![theme("Ультрафиолет"), theme("Коралл")],
         active: "Ультрафиолет".into(),
+        ..Library::default()
     }
 }
 

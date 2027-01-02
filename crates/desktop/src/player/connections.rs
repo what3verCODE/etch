@@ -13,7 +13,7 @@ use std::sync::Arc;
 pub struct Connection {
     source: String,
     origin: String,
-    trigger: Trigger,
+    trigger: Handle,
     before: Click,
     start: Pos2,
     current: Pos2,
@@ -33,6 +33,7 @@ pub(super) enum Trigger {
 impl Trigger {
     pub(super) const fn event(event: &Interaction) -> Self {
         match event {
+            Interaction::Click { .. } => Self::Click,
             Interaction::MouseEnter { .. } => Self::Enter,
             Interaction::MouseLeave { .. } => Self::Leave,
             Interaction::MousePress { .. } => Self::Press,
@@ -52,31 +53,61 @@ impl Trigger {
         };
         bounds.right_center() + vec2(12., offset)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Handle {
+    event: Trigger,
+    index: Option<usize>,
+    repeat: usize,
+}
+
+impl Handle {
+    fn handle(self, bounds: Rect) -> Pos2 {
+        use num_traits::ToPrimitive as _;
+        self.event.handle(bounds) + vec2(22. * self.repeat.to_f32().unwrap_or_default(), 0.)
+    }
 
     fn fields(self, layer: &Layer, action: Click) -> Properties {
         let mut fields = Properties::default();
-        if self == Self::Click {
-            fields.click = Some(action);
-        } else {
+        if let Some(i) = self.index {
             let mut events = layer.interactions.clone();
             if action.is_none() {
-                events.retain(|event| Self::event(event) != self);
-            } else if let Some(event) = events.iter_mut().find(|event| Self::event(event) == self) {
-                *event.action_mut() = action;
+                events.remove(i);
+            } else {
+                *events[i].action_mut() = action;
             }
             fields.interactions = Some(events);
+        } else {
+            fields.click = Some(action);
         }
         fields
     }
 }
 
-fn links(layer: &Layer) -> impl Iterator<Item = (Trigger, &Click)> {
-    std::iter::once((Trigger::Click, &layer.click)).chain(
-        layer
-            .interactions
-            .iter()
-            .map(|event| (Trigger::event(event), event.action())),
-    )
+fn links(layer: &Layer) -> impl Iterator<Item = (Handle, &Click)> {
+    let first = Handle {
+        event: Trigger::Click,
+        index: None,
+        repeat: 0,
+    };
+    let mut counts = [0_usize; Trigger::Timer as usize + 1];
+    counts[Trigger::Click as usize] = 1;
+    std::iter::once((first, &layer.click)).chain(layer.interactions.iter().enumerate().map(
+        move |(i, interaction)| {
+            let event = Trigger::event(interaction);
+            let repeat = counts[event as usize];
+            counts[event as usize] += 1;
+            (
+                Handle {
+                    event,
+                    index: Some(i),
+                    repeat,
+                },
+                interaction.action(),
+            )
+        },
+    ))
 }
 
 pub(super) fn board<'a>(scene: &'a Scene, mut item: &'a Item) -> Option<&'a Item> {
@@ -324,7 +355,7 @@ impl Connection {
                     *target = Some(id.clone());
                 } else {
                     let overlay = matches!(action, Click::OpenOverlay { .. });
-                    super::controls::retarget(&mut action, id, None, overlay);
+                    super::controls::retarget(&mut action, Some(id), None, overlay);
                 }
             }
         }
