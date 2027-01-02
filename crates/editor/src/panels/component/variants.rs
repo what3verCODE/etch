@@ -208,7 +208,10 @@ impl Editor {
                     {
                         self.change_property(revision, info, &Change::Move(source.index, i));
                     }
-                    ui.allocate_ui(egui::vec2(ui.available_width() - 32., 24.), |ui| {
+                    let spacing = ui.spacing();
+                    let reserve =
+                        spacing.interact_size.y + spacing.item_spacing.x + spacing.scroll.bar_width;
+                    ui.allocate_ui(egui::vec2(ui.available_width() - reserve, 24.), |ui| {
                         if let Some((base, name)) =
                             self.inspector
                                 .field(ui, (&layer.id, "Свойство"), key, revision)
