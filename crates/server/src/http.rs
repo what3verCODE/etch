@@ -1,6 +1,7 @@
 //! Граница браузерного прототипа. Роль определяет сервер по ключу подключения.
 mod files;
 mod fonts;
+mod mcp;
 use crate::team::digest;
 use axum::{
     Router,
@@ -99,6 +100,12 @@ fn router(service: Service) -> Router {
         .route("/api/export", post(files::export))
         .layer(DefaultBodyLimit::max(MAX_JSON as usize))
         .route_layer(middleware::from_fn_with_state(service.clone(), authorize))
+        .route(
+            "/mcp",
+            post(mcp::message)
+                .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
+                .route_layer(middleware::from_fn_with_state(service.clone(), authorize)),
+        )
         .route("/api/ws", get(upgrade))
         .route("/health", get(|| async { StatusCode::NO_CONTENT }))
         .with_state(service)
@@ -237,6 +244,7 @@ mod tests {
             );
             assert!(Client::remote(wrong).is_err());
             let designer = Remote::new(&url, token.clone()).expect("url");
+            exercise_mcp(&url, &token, &agent);
             let agent = Remote::new(&url, agent).expect("url");
             let font = epaint_default_fonts::HACK_REGULAR;
             assert_eq!(designer.post("fonts", &[]).expect("empty"), b"[]");
@@ -338,5 +346,88 @@ mod tests {
         );
         assert!(service.post("import/etch", b"invalid").is_err());
         assert_eq!(browser.list().expect("catalog").len(), 2);
+    }
+
+    fn exercise_mcp(url: &str, designer: &str, agent: &str) {
+        use serde_json::json;
+        let endpoint = format!("{url}/mcp");
+        let post = |key: &str| {
+            ureq::post(&endpoint)
+                .config()
+                .http_status_as_error(false)
+                .build()
+                .header("Content-Type", "application/json")
+                .header("Authorization", format!("Bearer {key}"))
+        };
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}).to_string();
+        assert_eq!(post("invalid").send(&init).expect("key").status(), 401);
+        assert_eq!(post(designer).send(&init).expect("role").status(), 403);
+        assert_eq!(
+            post(agent)
+                .header("Origin", "https://example.org")
+                .send(&init)
+                .expect("origin")
+                .status(),
+            403
+        );
+        assert_eq!(
+            post(agent)
+                .header("MCP-Protocol-Version", "unknown")
+                .send(&init)
+                .expect("version")
+                .status(),
+            400
+        );
+        assert_eq!(post(agent).send("{}").expect("invalid").status(), 400);
+        let send = |body: &str| {
+            let mut response = post(agent)
+                .header("MCP-Protocol-Version", "2025-11-25")
+                .send(body)
+                .expect("post");
+            assert_eq!(response.status(), 200);
+            serde_json::from_slice::<serde_json::Value>(
+                &response.body_mut().read_to_vec().expect("body"),
+            )
+            .expect("rpc")
+        };
+        assert_eq!(send(&init)["result"]["serverInfo"]["name"], "etch");
+        let notification = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+        assert_eq!(
+            post(agent)
+                .send(notification.to_string())
+                .expect("initialized")
+                .status(),
+            202
+        );
+        let response = json!({"jsonrpc":"2.0","id":2,"result":{}});
+        assert_eq!(
+            post(agent)
+                .send(response.to_string())
+                .expect("response")
+                .status(),
+            202
+        );
+        for invalid in [
+            json!({"jsonrpc":"2.0","id":2,"result":{},"error":{}}),
+            json!({"jsonrpc":"2.0","result":{}}),
+            json!({"jsonrpc":"2.0","id":2}),
+        ] {
+            assert_eq!(send(&invalid.to_string())["error"]["code"], -32600);
+        }
+        let list = send(&json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}).to_string());
+        assert!(
+            list["result"]["tools"]
+                .as_array()
+                .expect("tools")
+                .iter()
+                .any(|tool| tool["name"] == "add_font")
+        );
+        for name in ["list_documents", "list_fonts"] {
+            let reply = send(
+                &json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":name}})
+                    .to_string(),
+            );
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+        }
     }
 }

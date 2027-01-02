@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::io::{self, BufRead, Read, Write};
 use std::sync::{Arc, Weak};
 
-const SUPPORTED: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+pub const SUPPORTED: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_LINE: u64 = 32 * 1024 * 1024;
 
 #[derive(Default, PartialEq, Eq)]
@@ -23,7 +23,35 @@ enum Phase {
     Ready,
 }
 
+pub trait TeamFonts {
+    /// # Errors
+    /// Returns an error if the catalog is unavailable.
+    fn catalog(&self) -> Result<Value, String>;
+
+    /// # Errors
+    /// Returns an error if the font cannot be installed.
+    fn upload(&self, data: Vec<u8>) -> Result<String, String>;
+}
+
+/// Handles one independent Streamable HTTP message without a session ID.
+#[must_use]
+pub fn stateless(client: Client, fonts: Box<dyn TeamFonts>, request: &Value) -> Option<Value> {
+    let mut session = Session {
+        client,
+        fonts: Some(fonts),
+        current: None,
+        cached: None,
+    };
+    let mut phase = if request["method"] == "initialize" {
+        Phase::Start
+    } else {
+        Phase::Ready
+    };
+    dispatch(&mut session, &mut phase, request)
+}
+
 struct Session {
+    fonts: Option<Box<dyn TeamFonts>>,
     client: Client,
     current: Option<Arc<Snapshot>>,
     cached: Option<CachedPage>,
@@ -98,6 +126,10 @@ fn inspect(client: &mut Client) -> Result<Identity, String> {
 pub fn run(mut client: Client) -> Result<(), String> {
     inspect(&mut client)?;
     let mut session = Session {
+        fonts: client
+            .service()
+            .cloned()
+            .map(|remote| Box::new(remote) as Box<dyn TeamFonts>),
         client,
         current: None,
         cached: None,
@@ -169,7 +201,7 @@ fn dispatch(session: &mut Session, phase: &mut Phase, request: &Value) -> Option
         }
         "ping" => json!({}),
         _ if *phase != Phase::Ready => return Some(error(id, -32002, "Initialize Etch first")),
-        "tools/list" => json!({"tools":tools::catalog(session.client.service().is_some())}),
+        "tools/list" => json!({"tools":tools::catalog(session.fonts.is_some())}),
         "tools/call" => {
             let Some(name) = params["name"].as_str() else {
                 return Some(error(id, -32602, "Missing tool name"));

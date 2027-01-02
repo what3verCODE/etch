@@ -1391,6 +1391,7 @@ dependencies = [
  "etch-client",
  "etch-core",
  "etch-exchange",
+ "etch-mcp",
  "flate2",
  "postgres",
  "rusqlite",
@@ -1399,6 +1400,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "ureq",
 ]
 
 [[package]]

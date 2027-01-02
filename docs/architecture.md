@@ -26,13 +26,13 @@
 | --- | --- | --- |
 | [etch-core](../crates/core/src/lib.rs) | Документ, типы операций, проверка, отмена, геометрия, раскладка, разрешение связей, протокол и кодирование сообщений | Нет |
 | [etch-client](../crates/client/src/lib.rs) | Сеанс, синхронизация, восстановление соединения, передача файлов и шрифтов | etch-core |
-| [etch-server](../crates/server/src/lib.rs) | Права, события, транзакции SQLite или PostgreSQL, HTTP и WebSocket, обращение к локальному сервису, импорт и экспорт | etch-core, etch-client, etch-exchange |
+| [etch-server](../crates/server/src/lib.rs) | Права, события, транзакции SQLite или PostgreSQL, HTTP и WebSocket, обращение к локальному сервису, импорт, экспорт и HTTP-транспорт MCP | etch-core, etch-client, etch-exchange, etch-mcp |
 | [etch-exchange](../crates/exchange/src/lib.rs) | Чтение экспорта Penpot, отчёт, рендеринг без окна, экспорт | etch-core |
 | [etch-ui](../crates/ui/src/lib.rs) | Темы, иконки, общие правила ввода | Нет |
 | [etch-editor](../crates/editor/src/lib.rs) | Холст, панели, графические ресурсы, камера, черновики, локальная работа с файлами и предпросмотр | etch-core, etch-client, etch-exchange, etch-ui |
 | [etch-desktop](../crates/desktop/src/lib.rs) | Нативное окно eframe и wgpu | etch-core, etch-client, etch-editor, etch-ui |
 | [etch-web](../crates/web/src/lib.rs) | WebAssembly, WebGL, ссылки, галерея компонентов и браузерные API | etch-client, etch-editor, etch-ui |
-| [etch-mcp](../crates/mcp/src/lib.rs) | Сервер JSON-RPC по stdio, инструменты агента | etch-client, etch-core, etch-exchange |
+| [etch-mcp](../crates/mcp/src/lib.rs) | JSON-RPC для stdio и HTTP, инструменты агента | etch-client, etch-core, etch-exchange |
 | [etch](../src/main.rs) | Аргументы запуска, выбор профиля и адаптера | etch-core, etch-client, etch-server, etch-desktop, etch-exchange, etch-mcp |
 | [xtask](../tooling/xtask/src/main.rs) | Проверки workspace и запуск мутационных тестов | Нет |
 

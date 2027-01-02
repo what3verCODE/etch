@@ -112,17 +112,25 @@ pub(super) async fn list(
 pub(super) async fn catalog(
     State(service): State<Service>,
 ) -> Result<axum::Json<serde_json::Value>, StatusCode> {
-    let files = service
-        .fonts
-        .0
-        .read()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(axum::Json(serde_json::Value::Object(
-        files
-            .iter()
-            .map(|(id, file)| (id.clone(), serde_json::json!(file.faces)))
-            .collect(),
-    )))
+    etch_mcp::TeamFonts::catalog(&service)
+        .map(axum::Json)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+impl etch_mcp::TeamFonts for Service {
+    fn upload(&self, data: Vec<u8>) -> Result<String, String> {
+        self.fonts.store(&self.profile, data.into())
+    }
+
+    fn catalog(&self) -> Result<serde_json::Value, String> {
+        let files = self.fonts.0.read().map_err(|e| e.to_string())?;
+        Ok(serde_json::Value::Object(
+            files
+                .iter()
+                .map(|(id, file)| (id.clone(), serde_json::json!(file.faces)))
+                .collect(),
+        ))
+    }
 }
 
 pub(super) async fn download(

@@ -16,19 +16,31 @@ pub(super) struct Add {
     italic: Option<bool>,
 }
 
-fn remote(session: &Session) -> Result<&etch_client::Remote, String> {
+impl crate::TeamFonts for etch_client::Remote {
+    fn catalog(&self) -> Result<Value, String> {
+        serde_json::from_slice(&self.post("fonts/catalog", &[])?).map_err(|e| e.to_string())
+    }
+
+    fn upload(&self, data: Vec<u8>) -> Result<String, String> {
+        let id = String::from_utf8(self.post("fonts/upload", &data)?).map_err(|e| e.to_string())?;
+        etch_core::fonts::register(data);
+        Ok(id)
+    }
+}
+
+fn team(session: &Session) -> Result<&dyn crate::TeamFonts, String> {
     session
-        .client
-        .service()
+        .fonts
+        .as_deref()
         .ok_or_else(|| "Team fonts require a remote connection".into())
 }
 
 pub(super) fn list(session: &Session) -> Result<Value, String> {
-    serde_json::from_slice(&remote(session)?.post("fonts/catalog", &[])?).map_err(|e| e.to_string())
+    team(session)?.catalog()
 }
 
 pub(super) fn add(session: &mut Session, input: Add) -> Result<Value, String> {
-    let service = remote(session)?;
+    let service = team(session)?;
     let data = match (input.url, input.base64) {
         (Some(url), None) => download(&url, input.weight, input.italic)?,
         (None, Some(encoded)) if input.weight.is_none() && input.italic.is_none() => {
@@ -41,8 +53,7 @@ pub(super) fn add(session: &mut Session, input: Add) -> Result<Value, String> {
         }
     };
     let faces = etch_core::fonts::validate(&data)?;
-    let id = String::from_utf8(service.post("fonts/upload", &data)?).map_err(|e| e.to_string())?;
-    etch_core::fonts::register(data);
+    let id = service.upload(data)?;
     session.cached = None;
     session.current = None;
     Ok(json!({"id":id,"faces":faces,"scope":"team"}))

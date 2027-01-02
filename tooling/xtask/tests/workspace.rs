@@ -71,7 +71,8 @@ fn direct_dependencies_respect_crate_ownership() {
                         ) | (
                             "etch-server" | "etch-mcp",
                             "etch-core" | "etch-client" | "etch-exchange"
-                        ) | ("etch-client" | "etch-exchange", "etch-core")
+                        ) | ("etch-server", "etch-mcp")
+                            | ("etch-client" | "etch-exchange", "etch-core")
                     ),
                     "Forbidden dependency {name} -> {other}"
                 );
