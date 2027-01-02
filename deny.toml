@@ -8,6 +8,16 @@ allow = [
     "Unicode-3.0", "Unlicense", "Zlib",
 ]
 
+# Bundled assets and terms are listed in docs/font-notices.txt.
+# Recheck the notices when either package changes.
+[[licenses.exceptions]]
+crate = "epaint_default_fonts@0.38.1"
+allow = ["OFL-1.1", "Ubuntu-font-1.0"]
+
+[[licenses.exceptions]]
+crate = "webpki-roots@1.0.12"
+allow = ["CDLA-Permissive-2.0"]
+
 [licenses.private]
 ignore = true
 
