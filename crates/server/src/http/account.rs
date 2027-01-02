@@ -24,6 +24,7 @@ pub(super) enum Command {
     Register { login: String, password: String },
     Login { login: String, password: String },
     Logout,
+    McpLink,
     CreateTeam { name: String },
     Switch { id: String },
     Member { login: String, role: Option<Role> },
@@ -146,6 +147,10 @@ fn account(
             Command::Status => {
                 let profile = s.registry.accounts.profile(&member)?;
                 return Ok((json!({"profile":profile}), previous));
+            }
+            Command::McpLink => {
+                let token = service.links.token(s.registry.accounts.home(&member)?);
+                return Ok((json!({"token":token}), None));
             }
             Command::CreateTeam { name } => {
                 let next = s.change_accounts(|a| a.team(&member, &name))?;

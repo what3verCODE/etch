@@ -1,6 +1,6 @@
 use crate::{
     Server, Store, now_ms, storage_error,
-    team::{Session, digest},
+    team::{AgentAccess, Session, digest},
 };
 use etch_core::{
     document::new_id,
@@ -71,7 +71,26 @@ pub struct Connection {
 }
 
 impl Accounts {
-    pub fn application_login(&self, key: &[u8; 32]) -> Result<&str, String> {
+    pub fn home(&self, member: &str) -> Result<&str, String> {
+        let grant = self.grants.get(member).ok_or(DENIED)?;
+        self.users
+            .get(&grant.login)
+            .map(|user| user.home.as_str())
+            .ok_or_else(|| DENIED.into())
+    }
+
+    fn application_login(&self, access: &AgentAccess) -> Result<&str, String> {
+        match access {
+            AgentAccess::OAuth(key) => self.oauth_login(key),
+            AgentAccess::Personal(home) => self
+                .grants
+                .get(home)
+                .map(|g| g.login.as_str())
+                .ok_or_else(|| DENIED.into()),
+        }
+    }
+
+    pub fn oauth_login(&self, key: &[u8; 32]) -> Result<&str, String> {
         self.connections
             .iter()
             .find(|c| {
@@ -84,7 +103,7 @@ impl Accounts {
 
     pub fn application(
         &self,
-        key: &[u8; 32],
+        key: &AgentAccess,
         request: Option<&Request>,
     ) -> Result<Identity, String> {
         let login = self.application_login(key)?;
@@ -120,7 +139,7 @@ impl Accounts {
         Ok(actor)
     }
 
-    pub fn memberships(&self, key: &[u8; 32]) -> Result<Vec<Identity>, String> {
+    pub fn memberships(&self, key: &AgentAccess) -> Result<Vec<Identity>, String> {
         let login = self.application_login(key)?;
         self.grants
             .iter()

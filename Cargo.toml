@@ -40,6 +40,7 @@ epaint_default_fonts = "0.38.1"
 read-fonts = "0.47.0"
 fontdb = "0.24.0"
 harfrust = "0.16.2"
+hmac = "0.13.0"
 image = { version = "0.25.10", default-features = false }
 kurbo = "0.13.2"
 linesweeper = "0.5.0"

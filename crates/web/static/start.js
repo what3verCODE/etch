@@ -289,6 +289,57 @@ form.onsubmit = async event => {
 };
 get("toggle").onclick = () => showForm(mode === "login" ? "register" : "login");
 get("close").onclick = () => dialog.close();
+const linkField = get("mcp-url");
+const linkStatus = get("mcp-status");
+const showLink = get("show-mcp");
+function clearLink() {
+    showLink.hidden = linkField.hidden = linkStatus.hidden = true;
+    linkField.value = linkStatus.textContent = "";
+}
+dialog.onclose = clearLink;
+function selectLink() {
+    linkField.hidden = linkStatus.hidden = false;
+    showLink.hidden = true;
+    linkField.focus();
+    linkField.select();
+    linkStatus.textContent = "Скопируй выделенную ссылку вручную.";
+}
+showLink.onclick = selectLink;
+linkField.oncopy = event => event.stopPropagation();
+async function copyLink(url) {
+    if (navigator.clipboard?.writeText) {
+        try {
+            await navigator.clipboard.writeText(url);
+            return true;
+        } catch { /* Try selection-based copy on restricted browsers. */ }
+    }
+    // The Clipboard API is unavailable over HTTP on a LAN address.
+    selectLink();
+    try { return document.execCommand("copy"); } catch { return false; }
+}
+get("copy-mcp").onclick = async () => {
+    clearLink();
+    const copy = get("copy-mcp");
+    copy.disabled = true;
+    try {
+        const result = await account("mcp_link");
+        if (!dialog.open) return;
+        const url = new URL("/mcp", location.origin);
+        url.searchParams.set("token", result.token);
+        linkField.value = url.href;
+        if (await copyLink(url.href)) {
+            linkField.hidden = true;
+            showLink.hidden = false;
+            linkStatus.textContent = "Ссылка скопирована";
+        }
+    } catch (error) {
+        linkStatus.textContent = String(error);
+    } finally {
+        copy.disabled = false;
+        if (dialog.open) linkStatus.hidden = false;
+        else clearLink();
+    }
+};
 get("account").onclick = async () => {
     dialog.showModal();
     try {

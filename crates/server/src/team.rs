@@ -11,8 +11,14 @@ use std::collections::BTreeMap;
 pub const MAX_NAME_BYTES: usize = 256;
 
 #[derive(Clone)]
+pub enum AgentAccess {
+    OAuth([u8; 32]),
+    Personal(String),
+}
+
+#[derive(Clone)]
 pub enum Session {
-    Application([u8; 32]),
+    Application(AgentAccess),
     Account {
         key: [u8; 32],
         member: String,

@@ -1401,6 +1401,7 @@ dependencies = [
  "etch-exchange",
  "etch-mcp",
  "flate2",
+ "hmac",
  "postgres",
  "rusqlite",
  "serde",

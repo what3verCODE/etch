@@ -4,7 +4,7 @@ mod files;
 mod fonts;
 mod mcp;
 mod oauth;
-use crate::team::{Session, digest};
+use crate::team::{AgentAccess, Session, digest};
 use axum::{
     Router,
     body::Bytes,
@@ -35,6 +35,7 @@ struct Service {
     passwords: Arc<tokio::sync::Semaphore>,
     registration: bool,
     oauth: Arc<oauth::Pending>,
+    links: Arc<mcp::Links>,
     fonts: Arc<fonts::Shared>,
 }
 
@@ -44,8 +45,8 @@ impl Service {
         let server = Arc::clone(&self.server);
         tokio::task::spawn_blocking(move || {
             server.account(|s| {
-                if machine && s.registry.accounts.application_login(&key).is_ok() {
-                    return Ok(Session::Application(key));
+                if machine && s.registry.accounts.oauth_login(&key).is_ok() {
+                    return Ok(Session::Application(AgentAccess::OAuth(key)));
                 }
                 s.resume(key)
             })
@@ -81,6 +82,7 @@ pub fn serve_web(profile: &Path, database: &str, registration: bool) -> Result<(
             passwords: Arc::new(tokio::sync::Semaphore::new(2)),
             registration,
             oauth: Arc::default(),
+            links: Arc::new(mcp::Links::open(profile).map_err(|e| e.to_string())?),
             fonts,
         };
         // Runtime живёт до завершения основного цикла сервиса.
@@ -137,20 +139,33 @@ async fn authorize(
     if bearer.is_some() && headers.contains_key(header::ORIGIN) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let (secret, machine) = if let Some(token) = bearer {
-        (token.to_owned(), !headers.contains_key(header::ORIGIN))
-    } else if account::same_origin(headers) {
-        (
-            account::cookie(headers).ok_or(StatusCode::UNAUTHORIZED)?,
-            false,
-        )
+    let access = if request.uri().path() == "/mcp"
+        && let Some(query) = request.uri().query()
+    {
+        if headers.contains_key(header::ORIGIN) || headers.contains_key(AUTHORIZATION) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let home = query
+            .strip_prefix("token=")
+            .and_then(|token| service.links.verify(token))
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        Session::Application(AgentAccess::Personal(home))
     } else {
-        return Err(StatusCode::UNAUTHORIZED);
+        let (secret, machine) = if let Some(token) = bearer {
+            (token.to_owned(), !headers.contains_key(header::ORIGIN))
+        } else if account::same_origin(headers) {
+            (
+                account::cookie(headers).ok_or(StatusCode::UNAUTHORIZED)?,
+                false,
+            )
+        } else {
+            return Err(StatusCode::UNAUTHORIZED);
+        };
+        service
+            .ticket(secret, machine)
+            .await
+            .map_err(|_| StatusCode::UNAUTHORIZED)?
     };
-    let access = service
-        .ticket(secret, machine)
-        .await
-        .map_err(|_| StatusCode::UNAUTHORIZED)?;
     let ticket = access.clone();
     let server = Arc::clone(&service.server);
     let role = tokio::task::spawn_blocking(move || {
@@ -320,29 +335,7 @@ mod tests {
         let profile = folder.path();
         let password = new_id();
 
-        let (ready, started) = mpsc::channel();
-        thread::scope(|scope| {
-            // Drop HTTP clients before joining the host, even if an assertion fails.
-            let runtime = tokio::runtime::Runtime::new().expect("runtime");
-            let listener = runtime
-                .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
-                .expect("bind");
-            let url = format!("http://{}", listener.local_addr().expect("address"));
-            let host = scope.spawn(|| {
-                crate::local::start(profile, None, None, |server| {
-                    ready.send(server).map_err(|e| e.to_string())
-                })
-            });
-            let state = Service {
-                server: started.recv_timeout(Duration::from_secs(8)).expect("ready"),
-                transfers: Arc::new(tokio::sync::Semaphore::new(2)),
-                profile: profile.to_owned(),
-                passwords: Arc::new(tokio::sync::Semaphore::new(2)),
-                registration: true,
-                oauth: Arc::default(),
-                fonts: Arc::default(),
-            };
-            let server = runtime.spawn(async move { axum::serve(listener, router(state)).await });
+        with_service(profile, |url| {
             let wrong = Remote::new(&url, new_id()).expect("url");
             assert!(wrong.post("fonts", &[]).is_err());
             assert!(
@@ -368,7 +361,7 @@ mod tests {
             let token = sign_in(&url, "setup", "owner", &password);
             assert!(!setup_available());
             let designer = Remote::new(&url, token.clone()).expect("url");
-            let agent = oauth_login(&url, &token, "owner");
+            let agent = oauth_login(&url, &token, "owner", "10.10.10.11:8080");
             exercise_mcp(&url, &token, &agent);
             let agent = Remote::new(&url, agent).expect("url");
             let font = epaint_default_fonts::HACK_REGULAR;
@@ -395,8 +388,74 @@ mod tests {
             exercise(&url, token.clone(), profile);
             accounts(&url, &token, &password);
             drop(mcp);
+        });
+    }
+
+    fn with_service<T>(profile: &Path, work: impl FnOnce(String) -> T) -> T {
+        let (ready, started) = mpsc::channel();
+        thread::scope(|scope| {
+            // Drop HTTP clients before joining the host, even if an assertion fails.
+            let runtime = tokio::runtime::Runtime::new().expect("runtime");
+            let listener = runtime
+                .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+                .expect("bind");
+            let url = format!("http://{}", listener.local_addr().expect("address"));
+            let host = scope.spawn(|| {
+                crate::local::start(profile, None, None, |server| {
+                    ready.send(server).map_err(|e| e.to_string())
+                })
+            });
+            let state = Service {
+                server: started.recv_timeout(Duration::from_secs(8)).expect("ready"),
+                transfers: Arc::new(tokio::sync::Semaphore::new(2)),
+                profile: profile.to_owned(),
+                passwords: Arc::new(tokio::sync::Semaphore::new(2)),
+                registration: true,
+                oauth: Arc::default(),
+                links: Arc::new(mcp::Links::open(profile).expect("MCP links")),
+                fonts: Arc::default(),
+            };
+            let server = runtime.spawn(async move { axum::serve(listener, router(state)).await });
+            let guard =
+                crate::connect(profile.to_owned(), Actor::Viewer).expect("keep service alive");
+            let result = work(url);
+            drop(guard);
             server.abort();
             host.join().expect("thread").expect("service");
+            result
+        })
+    }
+
+    fn personal_link(url: &str, key: &str) -> String {
+        let link = account_command(url, key, &serde_json::json!({"action":"mcp_link"}));
+        link["token"].as_str().expect("personal link").to_owned()
+    }
+
+    #[test]
+    fn personal_link_survives_copy_switch_logout_and_restart() {
+        let folder = tempfile::tempdir().expect("profile");
+        let password = new_id();
+        let link = with_service(folder.path(), |url| {
+            let owner = sign_in(&url, "setup", "owner", &password);
+            let link = personal_link(&url, &owner);
+            assert_eq!(digest(&link), digest(&personal_link(&url, &owner)));
+            account_command(
+                &url,
+                &owner,
+                &serde_json::json!({"action":"create_team","name":"Design"}),
+            );
+            assert_eq!(digest(&link), digest(&personal_link(&url, &owner)));
+            let other = sign_in(&url, "register", "guest", &password);
+            assert_ne!(digest(&link), digest(&personal_link(&url, &other)));
+            account_command(&url, &owner, &serde_json::json!({"action":"logout"}));
+            assert!(link_catalog(&url, &link).is_some());
+            link
+        });
+        with_service(folder.path(), |url| {
+            assert!(link_catalog(&url, &link).is_some());
+            let owner = sign_in(&url, "login", "owner", &password);
+            assert_eq!(digest(&link), digest(&personal_link(&url, &owner)));
+            assert!(link_catalog(&url, &format!("{link}x")).is_none());
         });
     }
 
@@ -419,19 +478,52 @@ mod tests {
             .to_owned()
     }
 
+    fn link_catalog(url: &str, token: &str) -> Option<Vec<String>> {
+        let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_documents"}});
+        let response = ureq::post(format!("{url}/mcp?token={token}"))
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .header("Host", "10.10.10.11:8080")
+            .header("Content-Type", "application/json")
+            .send(body.to_string())
+            .expect("call");
+        if response.status() == 401 {
+            return None;
+        }
+        assert_eq!(response.status(), 200);
+        let reply = read(response);
+        let items: serde_json::Value = serde_json::from_str(
+            reply["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text"),
+        )
+        .expect("catalog");
+        let mut documents: Vec<_> = items["documents"]
+            .as_array()
+            .expect("documents")
+            .iter()
+            .map(|d| d["id"].as_str().expect("id").to_owned())
+            .collect();
+        documents.sort();
+        Some(documents)
+    }
+
+    fn account_command(url: &str, session: &str, body: &serde_json::Value) -> serde_json::Value {
+        let mut response = ureq::post(format!("{url}/api/account"))
+            .header("Content-Type", "application/json")
+            .header("Cookie", format!("etch_session={session}"))
+            .send(body.to_string())
+            .expect("account command");
+        serde_json::from_slice::<serde_json::Value>(
+            &response.body_mut().read_to_vec().expect("body"),
+        )
+        .expect("response")
+    }
+
     fn accounts(url: &str, key: &str, password: &str) {
         use serde_json::json;
-        let command = |session: &str, body: serde_json::Value| {
-            let mut response = ureq::post(format!("{url}/api/account"))
-                .header("Content-Type", "application/json")
-                .header("Cookie", format!("etch_session={session}"))
-                .send(body.to_string())
-                .expect("account command");
-            serde_json::from_slice::<serde_json::Value>(
-                &response.body_mut().read_to_vec().expect("body"),
-            )
-            .expect("response")
-        };
+        let command = |session: &str, body| account_command(url, session, &body);
         let status = || command(key, json!({"action":"status"}));
         assert_eq!(status()["profile"]["login"], "owner");
         assert!(Remote::sign_in(url, "setup", "another", password).is_err());
@@ -467,30 +559,8 @@ mod tests {
         let mut team =
             Client::remote(Remote::new(url, key.into()).expect("team")).expect("session");
         team.write(create("shared")).expect("shared document");
-        let agent = oauth_login(url, &second, "guest");
-        let mut assistant =
-            Client::remote(Remote::new(url, agent).expect("url")).expect("connected agent");
-        assert_eq!(assistant.list().expect("two spaces").len(), 2);
-        assert!(assistant.read("studio").is_err());
-        assert!(assistant.read("private").is_ok());
-        assert!(assistant.read("shared").is_ok());
-        assert!(
-            assistant
-                .write(Write {
-                    document: "shared".into(),
-                    key: new_id(),
-                    action: Action::Edit {
-                        base: 1,
-                        label: "Move".into(),
-                        operations: vec![Operation::Move {
-                            id: "a".into(),
-                            dx: 1.,
-                            dy: 0.
-                        }]
-                    }
-                })
-                .is_err()
-        );
+        let secret = check_link(url, &second);
+        let mut assistant = viewer_agent(url, &second);
         let spaces = command(&second, json!({"action":"status"}));
         let space = &spaces["profile"]["spaces"][1];
         assert_eq!(space["name"], "Design");
@@ -504,12 +574,59 @@ mod tests {
         assert!(viewer.read("shared").is_err());
         assert!(assistant.read("shared").is_err());
         assert_eq!(assistant.list().expect("personal only").len(), 1);
+        assert_eq!(
+            link_catalog(url, &secret).expect("private only"),
+            ["private"]
+        );
         command(key, json!({"action":"logout"}));
         assert!(team.list().is_err());
         assert!(status()["profile"].is_null());
         assert!(desktop.read("studio").is_ok());
         owner.logout().expect("sign out");
         assert!(desktop.read("studio").is_err());
+    }
+
+    fn viewer_agent(url: &str, key: &str) -> Client {
+        let agent = oauth_login(url, key, "guest", "localhost:9002");
+        let mut assistant =
+            Client::remote(Remote::new(url, agent).expect("url")).expect("connected agent");
+        assert_eq!(assistant.list().expect("two spaces").len(), 2);
+        assert!(assistant.read("studio").is_err());
+        assert!(assistant.read("private").is_ok());
+        let shared = assistant.read("shared").expect("shared document");
+        let edit = Write {
+            document: "shared".into(),
+            key: new_id(),
+            action: Action::Edit {
+                base: shared.revision,
+                label: "Move".into(),
+                operations: vec![Operation::Move {
+                    id: "a".into(),
+                    dx: 1.,
+                    dy: 0.,
+                }],
+            },
+        };
+        assert!(assistant.write(edit).is_err());
+        assistant
+    }
+
+    fn check_link(url: &str, session: &str) -> String {
+        let link = account_command(url, session, &serde_json::json!({"action":"mcp_link"}));
+        let secret = link["token"].as_str().expect("personal link");
+        assert_eq!(
+            link_catalog(url, secret).expect("catalog"),
+            ["private", "shared"]
+        );
+        assert!(link_catalog(url, session).is_none());
+        assert!(link_catalog(url, "etch_invalid").is_none());
+        assert!(
+            Remote::new(url, secret.into())
+                .expect("url")
+                .post("fonts", &[])
+                .is_err()
+        );
+        secret.to_owned()
     }
 
     fn exercise(url: &str, token: String, profile: &Path) {
@@ -586,23 +703,71 @@ mod tests {
         assert_eq!(browser.list().expect("catalog").len(), 2);
     }
 
-    fn oauth_login(url: &str, key: &str, login: &str) -> String {
-        use serde_json::{Value, json};
-        fn read(mut response: ureq::http::Response<ureq::Body>) -> Value {
-            serde_json::from_slice(&response.body_mut().read_to_vec().expect("body")).expect("json")
-        }
+    fn read(mut response: ureq::http::Response<ureq::Body>) -> serde_json::Value {
+        serde_json::from_slice(&response.body_mut().read_to_vec().expect("body")).expect("json")
+    }
+
+    fn discovery(url: &str, host: &str) {
+        use serde_json::json;
+        let origin = format!("http://{host}");
+        let challenge = ureq::post(format!("{url}/mcp"))
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .header("Host", host)
+            .send("{}")
+            .expect("MCP challenge");
+        assert_eq!(challenge.status(), 401);
+        assert_eq!(
+            challenge.headers()["www-authenticate"],
+            format!(
+                "Bearer resource_metadata=\"{origin}/.well-known/oauth-protected-resource/mcp\""
+            )
+        );
         let discovery = read(
             ureq::get(format!("{url}/.well-known/oauth-protected-resource/mcp"))
+                .header("Host", host)
                 .call()
                 .expect("metadata"),
         );
-        assert_eq!(discovery["resource"], format!("{url}/mcp"));
+        assert_eq!(discovery["resource"], format!("{origin}/mcp"));
+        assert_eq!(discovery["authorization_servers"], json!([origin]));
+        let metadata = read(
+            ureq::get(format!("{url}/.well-known/oauth-authorization-server"))
+                .header("Host", host)
+                .call()
+                .expect("authorization server"),
+        );
+        assert_eq!(metadata["issuer"], origin);
+        assert_eq!(
+            metadata["authorization_endpoint"],
+            format!("{origin}/authorize")
+        );
+        let secured = read(
+            ureq::get(format!("{url}/.well-known/oauth-authorization-server"))
+                .header("Host", "etch.example.org:8443")
+                .header("X-Forwarded-Proto", "https")
+                .call()
+                .expect("TLS proxy"),
+        );
+        assert_eq!(
+            secured["token_endpoint"],
+            "https://etch.example.org:8443/oauth/token"
+        );
+    }
+
+    fn oauth_login(url: &str, key: &str, login: &str, host: &str) -> String {
+        use serde_json::json;
+        discovery(url, host);
+        let origin = format!("http://{host}");
         let register = |uri: &str| {
             ureq::post(format!("{url}/oauth/register"))
+                .header("Host", host)
                 .header("Content-Type", "application/json")
                 .send(json!({"client_name":"Codex","redirect_uris":[uri]}).to_string())
         };
         assert!(register("https://example.org/callback").is_err());
+        assert!(register("http://10.10.10.11:8080/callback").is_err());
         let callback = "http://127.0.0.1:39124/callback";
         let client = read(register(callback).expect("register"))["client_id"]
             .as_str()
@@ -613,10 +778,11 @@ mod tests {
                 "approve":true, "login":login,"client_id":client,"redirect_uri":redirect,
                 "response_type":"code","code_challenge_method":"S256",
                 "code_challenge":"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
-                "resource":format!("{url}/mcp")
+                "resource":format!("{origin}/mcp")
             });
             ureq::post(format!("{url}/api/oauth"))
-                .header("Origin", url)
+                .header("Host", host)
+                .header("Origin", &origin)
                 .header("Cookie", format!("etch_session={key}"))
                 .header("Content-Type", "application/json")
                 .send(body.to_string())
@@ -624,8 +790,9 @@ mod tests {
         assert!(approve("http://127.0.0.1:39125/callback").is_err());
         let exchange = |form: &str| {
             ureq::post(format!("{url}/oauth/token"))
+                .header("Host", host)
                 .header("Content-Type", "application/x-www-form-urlencoded")
-                .send(format!("client_id={client}&{form}"))
+                .send(format!("client_id={client}&resource={origin}/mcp&{form}"))
         };
         let code = || {
             read(approve(callback).expect("approve"))["code"]

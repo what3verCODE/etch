@@ -19,6 +19,7 @@ rusqlite = { workspace = true, features = ["bundled"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
+hmac.workspace = true
 tempfile.workspace = true
 etch-client.workspace = true
 etch-mcp.workspace = true

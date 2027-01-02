@@ -41,6 +41,12 @@
     <select aria-label="Права"><option value="editor">Редактор</option><option value="viewer">Наблюдатель</option><option value="admin">Администратор</option></select>
     <button>Добавить</button></form>
   </section>
+  <h3>Подключение MCP</h3>
+  <small>Постоянная ссылка даёт доступ ко всем твоим макетам с твоими правами. Храни её как пароль.</small>
+  <button id="copy-mcp">Скопировать MCP URL</button>
+  <input id="mcp-url" aria-label="Ссылка MCP" readonly hidden autocomplete="off">
+  <small id="mcp-status" role="status" hidden></small>
+  <button class="link" id="show-mcp" hidden>Показать ссылку</button>
   <output role="alert"></output>
   <button id="logout">Выйти из аккаунта</button>
 </dialog>

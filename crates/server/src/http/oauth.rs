@@ -33,7 +33,7 @@ fn secret() -> String {
     format!("{}{}", new_id(), new_id())
 }
 
-fn local(host: &str) -> bool {
+fn loopback(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
@@ -42,9 +42,30 @@ fn issuer(headers: &HeaderMap) -> Result<String, Failure> {
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<axum::http::uri::Authority>().ok())
-        .filter(|a| local(a.host()) && !a.as_str().contains('@'))
+        .filter(|a| {
+            let name = a.host();
+            let valid_name = !name.is_empty()
+                && (name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+                    || name
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .is_some_and(|s| s.parse::<std::net::Ipv6Addr>().is_ok()));
+            valid_name
+                && !a.as_str().contains('@')
+                && (a.as_str() == name || a.port_u16().is_some_and(|p| p != 0))
+        })
         .ok_or_else(|| invalid("invalid_host"))?;
-    Ok(format!("http://{host}"))
+    let scheme = if headers
+        .get("x-forwarded-proto")
+        .is_some_and(|v| v == "https")
+    {
+        "https"
+    } else {
+        "http"
+    };
+    Ok(format!("{scheme}://{host}"))
 }
 
 pub(super) fn routes() -> Router<Service> {
@@ -62,6 +83,9 @@ pub(super) async fn challenge(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
+    if request.uri().query().is_some() {
+        return next.run(request).await;
+    }
     let origin = issuer(request.headers());
     let mut response = next.run(request).await;
     if response.status() == StatusCode::UNAUTHORIZED
@@ -120,7 +144,7 @@ fn callback(value: &str) -> bool {
         return false;
     };
     uri.scheme_str() == Some("http")
-        && uri.host().is_some_and(local)
+        && uri.host().is_some_and(loopback)
         && uri.port_u16().is_some_and(|p| p != 0)
         && !value.contains(['@', '#', '?', '\\'])
         && value.is_ascii()
