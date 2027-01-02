@@ -1,6 +1,6 @@
 use etch_core::{
     document::Document,
-    protocol::{Action, Actor, ThreadLink, Write},
+    protocol::{Action, ThreadLink, Write},
 };
 use etch_desktop::{Focus, WorkspaceLink};
 use std::{fs, path::PathBuf};
@@ -51,13 +51,17 @@ impl Open {
             && !self.benchmark
     }
 
-    pub fn launch(mut self, profile: PathBuf, actor: Actor) -> Result<(), String> {
+    pub fn launch(
+        mut self,
+        profile: PathBuf,
+        mut client: etch_client::Client,
+    ) -> Result<(), String> {
         let resume = self.is_empty();
         if let Some(path) = self.file.take() {
             if !self.is_empty() {
                 return Err("select one file or document to open".into());
             }
-            return Self::preview(path, profile, actor);
+            return Self::preview(path, profile, client);
         }
         let Self {
             document: requested,
@@ -82,7 +86,6 @@ impl Open {
             return Err("--page and --layer require --document ID".into());
         }
         let last = profile.join("last-document");
-        let mut client = etch_server::connect(profile.clone(), actor)?;
         let identity = client.identity()?;
         let documents = client.list()?;
         if !identity.role.can_inspect() && (layer.is_some() || page.is_some() || link.is_some()) {
@@ -130,12 +133,15 @@ impl Open {
         )
     }
 
-    fn preview(path: PathBuf, profile: PathBuf, actor: Actor) -> Result<(), String> {
+    fn preview(
+        path: PathBuf,
+        profile: PathBuf,
+        mut client: etch_client::Client,
+    ) -> Result<(), String> {
         let metadata = fs::metadata(&path).map_err(|e| format!("cannot open design: {e}"))?;
         if !metadata.is_file() {
             return Err("expected a design file".into());
         }
-        let mut client = etch_server::connect(profile.clone(), actor)?;
         let identity = client.identity()?;
         if !identity.role.can_edit() {
             return Err("forbidden: cannot import a design".into());

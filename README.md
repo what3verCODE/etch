@@ -4,13 +4,52 @@ Etch — нативная переработка Penpot на Rust с собст�
 
 Основной сценарий — дизайнер оставляет замечание на макете, агент правит его через MCP, дизайнер проверяет результат и при необходимости просит доработку.
 
-Целевые платформы — Windows, macOS и Linux. Для браузера планируем собирать [тот же редактор в WebAssembly](docs/adr/0005-shared-editor.md).
+Целевые платформы — Windows, macOS и Linux. Для браузера собираем [тот же редактор в WebAssembly](docs/adr/0005-shared-editor.md).
 
 **[План и текущий статус](docs/implementation.md)** · [Задание для Codex](docs/parity-mission.md) · [Возможности Penpot в Etch](docs/functionality.md) · [Результаты сравнений](docs/parity.md) · [Замеры](docs/measurements.md) · [Отчёт о переносе проекта](docs/migration.md)
 
 **Состояние проекта.** Рабочий прототип с редактором на egui и wgpu, отдельным сервисом документов, адаптером MCP, импортом редактируемых файлов [Penpot v1 и v3](docs/migration.md) и экспортом. Основные сценарии проверены на Windows. На macOS проверены сборка, окно, импорт большого файла, PostgreSQL 19 и восстановление. Полная сверка с Penpot и нативный прогон на Linux ещё предстоят.
 
-## Быстрый старт
+## Запуск в Docker
+
+В корне проекта один раз создай локальный файл `.env`. В macOS или Linux с OpenSSL можно сгенерировать ключи так. Команда не перезаписывает существующий файл.
+
+```sh
+(
+  set -eC
+  umask 077
+  for key in ETCH_TOKEN ETCH_MCP_TOKEN ETCH_POSTGRES_PASSWORD
+  do
+    value=$(openssl rand -hex 32)
+    printf '%s=%s\n' "$key" "$value"
+  done > .env
+)
+```
+
+Запусти стек из этого же каталога. Для первой сборки достаточно Docker с Compose.
+
+```sh
+docker compose up -d --build --wait
+docker compose ps
+```
+
+Открой [редактор](http://127.0.0.1:8080/) и введи значение `ETCH_TOKEN` из `.env`. Вкладка хранит ключ в sessionStorage. [Галерея UI](http://127.0.0.1:8080/?gallery) открывается без ключа. Порт можно изменить через `ETCH_PORT` в `.env`.
+
+| Контейнер | Задача |
+| --- | --- |
+| `etch_frontend` | Nginx отдаёт WebAssembly и проксирует HTTP и WebSocket по единственному опубликованному адресу |
+| `etch_backend` | Сервис документов проверяет ключи и права, ведёт историю, раздаёт проектные шрифты, импортирует и экспортирует файлы |
+| `etch_postgresql` | PostgreSQL 19 хранит документы и события. Только backend подключается через Unix-сокет |
+
+Стек рассчитан на доверенную локальную машину. HTTP без TLS и два общих ключа не подходят для публичного доступа. Для [MCP по stdio](docs/mcp.md#docker) клиент запускает отдельный контейнер на время сеанса. Команда `docker compose down` останавливает стек и сохраняет тома базы и профиля.
+
+Чтобы открыть [ту же страницу в браузере](http://127.0.0.1:8080/#etch://document/studio/page/sample) и в нативном окне, запусти Desktop с настройками подключения. Для этого нужен Rust.
+
+```sh
+ETCH_URL=http://127.0.0.1:8080 ETCH_TOKEN="$(sed -n 's/^ETCH_TOKEN=//p' .env)" cargo run --locked -p etch -- --document studio --page sample
+```
+
+## Локальный запуск Desktop
 
 Установи Rust с версией из [rust-toolchain.toml](rust-toolchain.toml). Из корня проекта в PowerShell выполни
 

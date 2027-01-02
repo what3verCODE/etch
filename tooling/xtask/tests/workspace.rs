@@ -1,14 +1,26 @@
 //! Check the workspace as a whole, independently of any application crate.
 use std::{path::Path, process::Command};
 
-const MEMBERS: [&str; 6] = [
+const MEMBERS: [&str; 11] = [
     "etch",
+    "etch-client",
     "etch-core",
     "etch-desktop",
+    "etch-editor",
     "etch-exchange",
+    "etch-mcp",
     "etch-server",
+    "etch-ui",
+    "etch-web",
     "xtask",
 ];
+
+fn renders(package: &str) -> bool {
+    matches!(
+        package,
+        "etch-desktop" | "etch-editor" | "etch-ui" | "etch-web"
+    )
+}
 
 fn output(program: &str, args: &[&str]) -> String {
     let result = Command::new(program)
@@ -44,14 +56,27 @@ fn direct_dependencies_respect_crate_ownership() {
                         (name, other),
                         (
                             "etch",
-                            "etch-core" | "etch-server" | "etch-desktop" | "etch-exchange"
-                        ) | ("etch-desktop", "etch-core" | "etch-exchange")
-                            | ("etch-server" | "etch-exchange", "etch-core")
+                            "etch-core"
+                                | "etch-client"
+                                | "etch-server"
+                                | "etch-desktop"
+                                | "etch-exchange"
+                                | "etch-mcp"
+                        ) | (
+                            "etch-desktop" | "etch-web",
+                            "etch-client" | "etch-core" | "etch-editor" | "etch-ui"
+                        ) | (
+                            "etch-editor",
+                            "etch-core" | "etch-client" | "etch-exchange" | "etch-ui"
+                        ) | (
+                            "etch-server" | "etch-mcp",
+                            "etch-core" | "etch-client" | "etch-exchange"
+                        ) | ("etch-client" | "etch-exchange", "etch-core")
                     ),
                     "Forbidden dependency {name} -> {other}"
                 );
             }
-            if name != "etch-desktop" {
+            if !renders(name) {
                 assert!(!is_ui(other), "Keep {other} out of {name}");
             }
             if name != "etch-server" {
@@ -101,7 +126,7 @@ fn production_dependencies_stay_in_their_process() {
             if !matches!(package, "etch" | "etch-server") {
                 assert!(!is_storage(name), "{package} depends on {name}");
             }
-            if !matches!(package, "etch" | "etch-desktop") {
+            if package != "etch" && !renders(package) {
                 assert!(!is_ui(name), "{package} depends on {name}");
             }
         }

@@ -1,5 +1,6 @@
 # Cargo output, including alternate builds under target/.
 /target/
+/.env
 /build.log
 /.worktrees/
 /review.txt

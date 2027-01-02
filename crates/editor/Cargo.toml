@@ -1,0 +1,36 @@
+[package]
+name = "etch-editor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+maybe-async.workspace = true
+etch-core.workspace = true
+etch-exchange.workspace = true
+fontdb.workspace = true
+kurbo.workspace = true
+lyon_tessellation.workspace = true
+num-traits.workspace = true
+etch-client.workspace = true
+etch-ui.workspace = true
+web-time.workspace = true
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+eframe = { workspace = true, features = ["accesskit", "clipboard", "wayland", "wgpu", "x11"] }
+rfd = { workspace = true, features = ["xdg-portal"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+eframe = { workspace = true, features = ["glow", "accesskit"] }
+web-sys = { workspace = true, features = ["File"] }
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+
+[dev-dependencies]
+zip.workspace = true

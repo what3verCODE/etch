@@ -1,4 +1,6 @@
 //! Profile service, committed state and process ownership.
+mod http;
+pub use http::serve_web;
 mod invitation;
 mod local;
 mod presence;

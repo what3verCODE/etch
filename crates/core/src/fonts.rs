@@ -46,6 +46,24 @@ pub fn load_profile(profile: &Path) -> Result<(), String> {
         .map_err(|_| "typefaces already in use".into())
 }
 
+/// Устанавливает полученные от сервиса шрифты до первого построения сцены.
+///
+/// # Errors
+/// Отклоняет повторную инициализацию или повреждённые шрифты.
+pub fn install(files: Vec<Vec<u8>>) -> Result<(), String> {
+    let mut db = Database::new();
+    for file in files {
+        let before = db.len();
+        db.load_font_data(file);
+        if db.len() == before {
+            return Err("Не удалось прочитать шрифт проекта".into());
+        }
+    }
+    FONTS
+        .set(Arc::new(db))
+        .map_err(|_| "typefaces already in use".into())
+}
+
 #[must_use]
 pub fn database() -> &'static Arc<Database> {
     FONTS.get_or_init(|| Arc::new(system()))

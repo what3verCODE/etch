@@ -1,6 +1,10 @@
 //! Atomic no-overwrite publication for document and graphic exports.
 use std::{fs::File, path::Path};
 
+/// Публикует готовое содержимое без замены существующего файла.
+///
+/// # Errors
+/// Ошибка записи или занятый путь назначения.
 pub fn write_new(
     path: &Path,
     write: impl FnOnce(&mut File) -> Result<(), String>,

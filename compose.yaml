@@ -1,0 +1,68 @@
+name: etch
+services:
+  postgresql:
+    container_name: etch_postgresql
+    network_mode: none
+    image: docker.io/library/postgres:19
+    environment:
+      POSTGRES_DB: etch
+      POSTGRES_USER: etch
+      POSTGRES_PASSWORD: ${ETCH_POSTGRES_PASSWORD:?Set ETCH_POSTGRES_PASSWORD}
+    volumes:
+      - database:/var/lib/postgresql
+      - socket:/var/run/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "etch", "-d", "etch"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  backend:
+    container_name: etch_backend
+    build:
+      context: .
+      target: backend
+    depends_on:
+      postgresql:
+        condition: service_healthy
+    environment:
+      ETCH_DATABASE_URL: "host=/var/run/postgresql user=etch dbname=etch"
+      ETCH_TOKEN: ${ETCH_TOKEN:?Set ETCH_TOKEN}
+      ETCH_MCP_TOKEN: ${ETCH_MCP_TOKEN:?Set ETCH_MCP_TOKEN}
+    volumes:
+      - profile:/data
+      - socket:/var/run/postgresql:ro
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  frontend:
+    container_name: etch_frontend
+    build:
+      context: .
+      dockerfile: crates/web/Dockerfile
+    depends_on:
+      backend:
+        condition: service_healthy
+        restart: true
+    ports:
+      - "127.0.0.1:${ETCH_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  mcp:
+    profiles: [tools]
+    build:
+      context: .
+      target: mcp
+    stdin_open: true
+    environment:
+      ETCH_URL: http://backend:8080
+      ETCH_MCP_TOKEN: ${ETCH_MCP_TOKEN:?Set ETCH_MCP_TOKEN}
+
+volumes:
+  profile:
+  socket:
+  database:

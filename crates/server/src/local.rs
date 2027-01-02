@@ -1,3 +1,4 @@
+use etch_client::Client;
 mod checkpoints;
 mod recovery;
 
@@ -8,7 +9,7 @@ use crate::{
 use etch_core::{
     document::{Document, new_id},
     protocol::{Action, Actor, Hello, Reply, Request, VERSION, Write},
-    transport::{self, Client, read_packet, write_packet},
+    transport::{self, read_packet, write_packet},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -291,7 +292,7 @@ fn attach_for(
 /// # Errors
 /// Returns a startup error if the profile is already owned or its journal cannot be opened.
 pub fn serve(profile: &Path, postgres: Option<&str>) -> Result<(), String> {
-    start(profile, postgres, None)
+    start(profile, postgres, None, || Ok(()))
 }
 
 /// Run a persistent, loopback-only server for local connections and forwarded ports.
@@ -299,10 +300,15 @@ pub fn serve(profile: &Path, postgres: Option<&str>) -> Result<(), String> {
 /// # Errors
 /// Rejects guest profiles, unavailable ports and inaccessible storage.
 pub fn host(profile: &Path, postgres: Option<&str>, port: u16) -> Result<(), String> {
-    start(profile, postgres, Some(port))
+    start(profile, postgres, Some(port), || Ok(()))
 }
 
-fn start(profile: &Path, postgres: Option<&str>, port: Option<u16>) -> Result<(), String> {
+pub fn start(
+    profile: &Path,
+    postgres: Option<&str>,
+    port: Option<u16>,
+    ready: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     let _lock = exclusive(profile)?;
     let path = profile.join("service.json");
     clear_endpoint(&path)?;
@@ -328,6 +334,7 @@ fn start(profile: &Path, postgres: Option<&str>, port: Option<u16>) -> Result<()
     let file = private_file(&path).map_err(io_error)?;
     serde_json::to_writer(&file, endpoint.as_ref()).map_err(|e| e.to_string())?;
     drop(file);
+    ready()?;
     let state = Arc::new(Mutex::new(backend));
     let (checkpoints, worker) = checkpoints::start(Arc::clone(&state));
     let result = accept(

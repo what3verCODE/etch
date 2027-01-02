@@ -3,6 +3,7 @@ mod caps;
 mod destination;
 mod fragments;
 mod render;
+pub use destination::write_new;
 pub use etch_core::fonts;
 pub use render::{
     ArchiveNames, EffectPreview, Export, Format, Region, Size, board_ids, effect_preview,

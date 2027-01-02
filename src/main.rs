@@ -1,5 +1,4 @@
 mod files;
-mod mcp;
 mod open;
 mod team;
 
@@ -78,14 +77,29 @@ fn run() -> Result<(), String> {
         }
     }
     let profile = profile_dir(profile)?;
+    if mode.is_empty()
+        && let Ok(url) = env::var("ETCH_URL")
+    {
+        if role.is_some() {
+            return Err("роль задаёт удалённый сервис".into());
+        }
+        let service =
+            etch_client::Remote::new(&url, env::var("ETCH_TOKEN").map_err(|_| "set ETCH_TOKEN")?)?;
+        let client = etch_client::Client::remote(service)?;
+        client.load_fonts()?;
+        return open.launch(profile, client);
+    }
     etch_exchange::fonts::load_profile(&profile)?;
     if !mode.is_empty() && !open.is_empty() {
         return Err("window options cannot be used with mcp or serve".into());
     }
     match mode {
         "serve" => etch_server::serve(&profile, database()?.as_deref()),
-        "mcp" => mcp::run(etch_server::connect(profile, role.unwrap_or(Actor::Agent))?),
-        _ => open.launch(profile, role.unwrap_or(Actor::Designer)),
+        "mcp" => etch_mcp::run(etch_server::connect(profile, role.unwrap_or(Actor::Agent))?),
+        _ => open.launch(
+            profile.clone(),
+            etch_server::connect(profile, role.unwrap_or(Actor::Designer))?,
+        ),
     }
 }
 

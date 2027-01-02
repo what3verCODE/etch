@@ -214,7 +214,7 @@ fn a_project_move_reaches_an_idle_client_without_changing_the_document_or_its_ve
     let mut owner = etch_server::connect(host.home.clone(), Actor::Designer).expect("owner");
     let (mut current, location) = owner.read_with_location("studio").expect("draft");
     assert_eq!(location, ProjectLocation::Drafts);
-    let catalog_location = |client: &mut etch_core::transport::Client| {
+    let catalog_location = |client: &mut etch_client::Client| {
         let rows = client.list().expect("catalog");
         let row = rows.iter().find(|row| row.id == "studio").expect("studio");
         serde_json::to_value(row).expect("summary")["location"].clone()
@@ -293,8 +293,8 @@ fn a_project_move_reaches_an_idle_client_without_changing_the_document_or_its_ve
 
 #[test]
 fn presence_is_local_to_a_project_page_and_uses_the_connected_identity() {
+    use etch_client::Client;
     use etch_core::protocol::{Participant, Pointer, Reply, Request, Selection};
-    use etch_core::transport::Client;
 
     fn select(client: &mut Client, page: &str, ids: &[&str]) {
         let selection = Selection {
@@ -1145,7 +1145,7 @@ fn change(key: &str, action: Action) -> Write {
     }
 }
 
-fn populate(client: &mut etch_core::transport::Client) -> (Write, etch_core::protocol::Receipt) {
+fn populate(client: &mut etch_client::Client) -> (Write, etch_core::protocol::Receipt) {
     use etch_core::{media::Raster, protocol::Anchor};
     let png = resvg::tiny_skia::Pixmap::new(4, 4)
         .expect("canvas")
@@ -1234,7 +1234,7 @@ fn presentation_invitation_disallows_export_mcp_inspection_and_version_reads() {
     assert!(!output.status.success());
 }
 
-fn publish(client: &mut etch_core::transport::Client, id: &str) {
+fn publish(client: &mut etch_client::Client, id: &str) {
     use etch_core::component::{Component, Definition};
     use etch_core::document::{Bounds, Document, Kind, Layer, Page};
     let mut page = Page::new("one", "Components");

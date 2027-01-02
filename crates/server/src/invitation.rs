@@ -1,9 +1,10 @@
 use crate::{connect, local, team};
+use etch_client::Client;
 use etch_core::{
     document::{new_id, valid_id},
     protocol::{Actor, Reply, Request},
     team::{Access, Identity, Management, Member, Scope, Team},
-    transport::{Client, guest},
+    transport::guest,
 };
 use serde::{Deserialize, Serialize};
 use std::{

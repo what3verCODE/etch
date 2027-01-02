@@ -9,16 +9,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+etch-client.workspace = true
 etch-core.workspace = true
-etch-exchange.workspace = true
+etch-editor.workspace = true
+etch-ui.workspace = true
 eframe = { workspace = true, features = ["accesskit", "clipboard", "wayland", "wgpu", "x11"] }
-fontdb.workspace = true
-kurbo.workspace = true
-lyon_tessellation.workspace = true
-num-traits.workspace = true
-rfd = { workspace = true, features = ["xdg-portal"] }
-serde = { workspace = true, features = ["derive", "rc"] }
-serde_json.workspace = true
-
-[dev-dependencies]
-zip.workspace = true

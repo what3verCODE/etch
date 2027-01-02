@@ -21,6 +21,11 @@ fn mutants() -> Result<(), Box<dyn Error>> {
     };
     let prefix = match package.as_str() {
         "etch" => "src/",
+        "etch-client" => "crates/client/src/",
+        "etch-editor" => "crates/editor/src/",
+        "etch-mcp" => "crates/mcp/src/",
+        "etch-ui" => "crates/ui/src/",
+        "etch-web" => "crates/web/src/",
         "etch-core" => "crates/core/src/",
         "etch-desktop" => "crates/desktop/src/",
         "etch-exchange" => "crates/exchange/src/",

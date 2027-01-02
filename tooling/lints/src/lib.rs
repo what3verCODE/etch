@@ -127,7 +127,16 @@ fn forbidden_launch(tcx: TyCtxt<'_>, id: DefId) -> bool {
     if tcx.sess.opts.test
         || !matches!(
             target.as_str(),
-            "etch" | "etch_desktop" | "etch_core" | "etch_exchange" | "transport" | "ui"
+            "etch"
+                | "etch_desktop"
+                | "etch_editor"
+                | "etch_web"
+                | "etch_ui"
+                | "etch_client"
+                | "etch_core"
+                | "etch_exchange"
+                | "transport"
+                | "ui"
         )
     {
         return false;
@@ -230,9 +239,9 @@ fn blocking(tcx: TyCtxt<'_>, id: DefId) -> bool {
     let name = tcx.item_name(id);
     match tcx.crate_name(id.krate).as_str() {
         "transport" => return tcx.def_path_str(id) == "transport::request",
-        "etch_core" => {
+        "etch_client" => {
             return method_owner(tcx, id).is_some_and(|ty| {
-                tcx.def_path_str(ty) == "etch_core::transport::Client"
+                tcx.def_path_str(ty) == "etch_client::Client"
                     && matches!(
                         name.as_str(),
                         "open"

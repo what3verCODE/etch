@@ -78,7 +78,7 @@
 [pen-svg-inherit]: https://github.com/penpot/penpot/blob/2.19.6/render-wasm/src/shapes.rs#L1834-L1859
 [draft-proof]: comparison/prototype-2.19.6.md
 [pen-draft-panel]: https://github.com/penpot/penpot/blob/2.19.6/frontend/src/app/main/ui/workspace/sidebar/options/menus/interactions.cljs#L428-L456
-[proto-controls]: ../crates/desktop/src/player/controls.rs
+[proto-controls]: ../crates/editor/src/player/controls.rs
 [pen-draft]: https://github.com/penpot/penpot/blob/2.19.6/common/src/app/common/types/shape/interactions.cljc#L205-L215
 [pen-draft-api]: https://github.com/penpot/penpot/blob/2.19.6/frontend/src/app/plugins/shape.cljs#L83-L200
 [prototype-import]: ../crates/exchange/src/penpot/prototype.rs
@@ -99,7 +99,7 @@
 [pen-src]: https://github.com/penpot/penpot/blob/2.19.6/frontend/src/app/plugins/library.cljs#L1310-L1338
 [src-proof]: comparison/token-sources-2.19.6.md
 [src-book]: ../crates/core/src/tokens/sources.rs
-[src-picker]: ../crates/desktop/src/panels/tokens.rs
+[src-picker]: ../crates/editor/src/panels/tokens.rs
 [scopes]: ../crates/exchange/src/penpot/scopes.rs
 [external]: ../crates/exchange/src/penpot/external.rs
 [pending]: ../crates/core/src/library/external.rs
@@ -109,7 +109,7 @@
 [binding]: ../crates/core/src/tokens.rs
 [active-tests]: ../crates/core/src/tokens/change.rs
 [cli]: ../src/files.rs
-[selection]: ../crates/desktop/src/files/choice.rs
+[selection]: ../crates/editor/src/files/choice.rs
 [proof-v3]: migration.md#экспорт-из-penpot-2196
 
 ### Оформление и обмен с Penpot 2.19.6
@@ -155,9 +155,9 @@
 [component-core]: ../crates/core/src/component.rs
 [runs]: ../crates/core/src/stroke/sides/pattern.rs
 [stroke-export]: ../crates/exchange/src/render/strokes.rs
-[stroke-mesh]: ../crates/desktop/src/vectors.rs
+[stroke-mesh]: ../crates/editor/src/vectors.rs
 [svg-tests]: ../crates/exchange/src/svg.rs
-[stroke-tests]: ../crates/desktop/src/worker.rs
+[stroke-tests]: ../crates/editor/src/worker.rs
 [mcp-tests]: ../tests/mcp.rs
 
 ### Контрольная миграция, быстродействие и история
@@ -170,9 +170,9 @@
 | PERF-002 | P0 | `IMPLEMENTED` | [Масштабировать][pen-zoom] и перемещать камеру с панелями и без них, отдельно под нагрузкой MCP. Интервал p95 и p99 ниже 16,7 мс | [Маршрут][route-report], максимальная медиана p99 за четыре серии 8,96 мс, редкие интервалы до 16,90 мс после прогрева |
 | PERF-003 | P0 | `IMPLEMENTED` | [Передвинуть][pen-move] и [отменить][pen-undo] через MCP. Ответ p95 ниже 50 мс, обновление окна p95 ниже 100 мс после ответа | [Вторая серия из 222 ревизий][background]. Получены 36,61 и 78 мс. Максимум ответа 61,70 мс. Изменение физического пикселя не измерено |
 | PERF-004 | P0 | `PARTIAL` | [Сохранить версию][pen-history] и продолжать работать, пока пишется снимок. Уложить запись и длинный хвост в бюджет обычной правки | [Фоновая запись][checkpoints]. У семи правок со снимком медиана 32,27 мс вместо 422,90 мс. При непрерывной записи остаётся синхронный путь. [Запоздалый результат и повторный запуск][server] |
-| PERF-005 | P0 | `PARTIAL` | [Выбрать слой][pen-select] при подгонке страницы из 42 372 слоёв. Обеспечить интерактивный выбор и точное отсечение геометрии | [Щелчок](measurements.md#повторная-отрисовка-неподвижной-страницы) подтверждается за 62,82 мс при прогретой службе после [отсечения][clip] и [повторной отрисовки](measurements.md#повторная-отрисовка-неподвижной-страницы) вместо исходных 325,82 мс. Дополнительно 20 МиБ пикового RSS. [Проверка выделения, сдвига и смены ревизии](../crates/desktop/src/worker.rs) |
+| PERF-005 | P0 | `PARTIAL` | [Выбрать слой][pen-select] при подгонке страницы из 42 372 слоёв. Обеспечить интерактивный выбор и точное отсечение геометрии | [Щелчок](measurements.md#повторная-отрисовка-неподвижной-страницы) подтверждается за 62,82 мс при прогретой службе после [отсечения][clip] и [повторной отрисовки](measurements.md#повторная-отрисовка-неподвижной-страницы) вместо исходных 325,82 мс. Дополнительно 20 МиБ пикового RSS. [Проверка выделения, сдвига и смены ревизии](../crates/editor/src/worker.rs) |
 | PERF-006 | P1 | `IMPLEMENTED` | [Сменить страницу][pen-pages] при открытом дереве, снять прошлое выделение и показать новую сцену | Тестовые клики. [Медиана][background] 13,23 мс вместо 27,60 мс при прогретой службе |
-| PERF-007 | P0 | `IMPLEMENTED` | Снова [открыть][pen-pages] крупный документ после остановки с 30 событиями после последнего снимка или 19 смешанными изменениями. Уложиться в 1,5 с с запуском службы | [Пять повторов на каждую серию](measurements.md#открытие-окна-с-незаписанным-снимком). Максимумы 1 458,35 и 1 435,87 мс. [Проверка зависимостей и тесты](../crates/core/src/document/validation.rs), [распределение эффектов](../crates/desktop/src/effects.rs) |
+| PERF-007 | P0 | `IMPLEMENTED` | Снова [открыть][pen-pages] крупный документ после остановки с 30 событиями после последнего снимка или 19 смешанными изменениями. Уложиться в 1,5 с с запуском службы | [Пять повторов на каждую серию](measurements.md#открытие-окна-с-незаписанным-снимком). Максимумы 1 458,35 и 1 435,87 мс. [Проверка зависимостей и тесты](../crates/core/src/document/validation.rs), [распределение эффектов](../crates/editor/src/effects.rs) |
 | MCP-001 | P1 | `IMPLEMENTED` | [Прикрепить обсуждение][pen-comments], передвинуть доску, повторить запрос, отменить и ответить. Требуются одна правка на ключ, привязанная метка и исходный PNG после отмены | [Сквозные тесты][mcp-tests], [111 циклов][route-report]. Сохранены обе реплики, проверен перезапуск. [У плагина][feedback-proof] не подтверждён эквивалент ключа повтора. Сравнение положения и истории выделено в MCP-008 и MCP-009 |
 | MCP-002 | P1 | `VERIFIED` | В одном [блоке отмены][pen-undo-block] установить 256 прямоугольникам непрозрачность 83%. Одним действием отменить, повторить, отменить. Сверить значения и PNG при 1× | [Все 256 значений и PNG в обоих рендерерах][feedback-proof] совпали с точностью модели f32. [Операции][mcp-tools], [тест one_cross_client_undo_recovers_all_swatches_after_an_atomic_opacity_change][mcp-tests] |
 | MCP-003 | P1 | `VERIFIED` | [Получить PNG][pen-shape] прямоугольника и доски с этим потомком из PAINT-001 при 1×. Пиксели совпадают с обоими рендерерами и CLI | [Режим shape][agent-image], [тест изоляции][mcp-tests], [сравнение][mcp-export]. На контрольном проекте устранены 320 отличающихся пикселей при выборе слоя. Снимок холста сохранён |
@@ -198,9 +198,9 @@
 [feedback-proof]: comparison/mcp-workflow-2.19.6.md
 [raster-alpha]: ../crates/core/src/scene.rs
 [thread-anchor]: ../crates/core/src/protocol.rs
-[mcp-comments]: ../src/mcp/tools/comments.rs
-[gui-comments]: ../crates/desktop/src/discussion/list.rs
-[canvas-ink]: ../crates/desktop/src/viewport/paint.rs
+[mcp-comments]: ../crates/mcp/src/tools/comments.rs
+[gui-comments]: ../crates/editor/src/discussion/list.rs
+[canvas-ink]: ../crates/editor/src/viewport/paint.rs
 [pen-pages]: https://github.com/penpot/penpot/blob/2.19.6/frontend/src/app/main/data/workspace/pages.cljs
 [pen-zoom]: https://github.com/penpot/penpot/blob/2.19.6/frontend/src/app/main/data/workspace/zoom.cljs
 [pen-move]: https://github.com/penpot/penpot/blob/2.19.6/frontend/src/app/main/data/workspace/transforms.cljs
@@ -221,12 +221,12 @@
 [pen-history]: https://github.com/penpot/penpot/blob/2.19.6/backend/src/app/features/file_snapshots.clj
 [pen-fill]: https://github.com/penpot/penpot/blob/2.19.6/mcp/packages/plugin/src/PenpotUtils.ts#L421-L462
 [mcp-export]: comparison/mcp-export-2.19.6.md
-[agent-image]: ../src/mcp/tools/image.rs
+[agent-image]: ../crates/mcp/src/tools/image.rs
 [background]: measurements.md#фоновые-снимки-и-выбор-слоя
 [checkpoints]: ../crates/server/src/storage/checkpoint.rs
 [route-report]: measurements.md#повторный-маршрут-после-изменений-импорта
-[clip]: ../crates/desktop/src/viewport/composite.rs
-[mcp-tools]: ../src/mcp/tools.rs
+[clip]: ../crates/editor/src/viewport/composite.rs
+[mcp-tools]: ../crates/mcp/src/tools.rs
 [region]: ../crates/exchange/src/render.rs
 [store]: ../crates/server/src/storage.rs
 [history]: ../crates/server/src/storage/history.rs
@@ -264,7 +264,7 @@
 [dup-board]: comparison/duplicates-2.19.6.md#дублирование-на-холсте
 [dup-op]: ../crates/core/src/edit/duplicate.rs
 [dup-edit]: ../crates/core/src/edit.rs
-[dup-gui]: ../crates/desktop/src/clipboard.rs
+[dup-gui]: ../crates/editor/src/clipboard.rs
 [dup-transfer]: ../crates/core/src/transfer.rs
 
 [pen-sets-order]: https://github.com/penpot/penpot/blob/2.19.6/common/src/app/common/files/tokens.cljc#L756-L768
@@ -344,12 +344,12 @@
 
 | Область | Что проверено | Где повторить |
 | --- | --- | --- |
-| Окно и холст | Две темы, переключение страниц, виртуализированное дерево, выбор нескольких вложенных слоёв, перемещение и отмена при дробном масштабе, направляющие и сетки | [Окно и жесты](../crates/desktop/src/worker.rs), [геометрия](../crates/core/src/scene.rs) |
+| Окно и холст | Две темы, переключение страниц, виртуализированное дерево, выбор нескольких вложенных слоёв, перемещение и отмена при дробном масштабе, направляющие и сетки | [Окно и жесты](../crates/editor/src/worker.rs), [геометрия](../crates/core/src/scene.rs) |
 | Кривые и оформление | Ручки кубической кривой, соединение и разрезание контуров, булевы группы, векторная и растровая маски, градиенты, скругления, тень и размытие | [Узлы](../crates/core/src/vector/nodes.rs), [объединения](../crates/core/src/combination.rs), [графический вывод](../crates/exchange/src/render.rs) |
 | Текст и изображения | Кириллица, разные начертания в одном слое, переносы, кадрирование, экспорт и отмена, предупреждение о подмене шрифта | [Текст](../crates/core/src/text.rs), [медиа](../crates/core/src/media.rs), [вывод текста](../crates/exchange/src/render/typography.rs) |
 | Вёрстка и компоненты | Вложенные Flex и Grid на трёх ширинах, ограничения при изменении размера, варианты, смена оригинала и локальный текст | [Раскладка](../crates/core/src/layout.rs), [компоненты](../crates/core/src/component.rs) |
 | Ресурсы | Два документа, проверка доступа к библиотеке, принятие выбранной ревизии, отключение, темы и алиасы | [Связи](../crates/core/src/library.rs), [токены](../crates/core/src/tokens.rs), [сценарии с агентом](../tests/mcp.rs) |
-| Прототип и инспектор | Несколько потоков, возврат, таймер, анимация, перекрытия, прокрутка, расстояния, CSS и SVG, ограничения показа | [Проигрыватель](../crates/desktop/src/player.rs), [осмотр](../crates/desktop/src/inspect.rs), [оконные сценарии](../crates/desktop/src/worker.rs) |
+| Прототип и инспектор | Несколько потоков, возврат, таймер, анимация, перекрытия, прокрутка, расстояния, CSS и SVG, ограничения показа | [Проигрыватель](../crates/editor/src/player.rs), [осмотр](../crates/editor/src/inspect.rs), [оконные сценарии](../crates/editor/src/worker.rs) |
 | Обмен файлами | Импорт v3, SVG и `.etch`, отдельные объекты и листы PDF, размеры PNG, JPEG, WebP, SVG, выгрузка в ZIP | [Импорт](../crates/exchange/src/penpot.rs), [копии](../tests/portable.rs), [экспорт](../tests/export.rs) |
 | Команда и совместная работа | Два реальных окна и MCP, курсоры, смена роли, отзыв, изоляция проектов, отмена с сохранением чужих правок, переподключение | [Командные тесты](../tests/team.rs), [локальный хост](team.md) |
 | Комментарии, MCP и версии | Ссылка и перенос метки, исправление своего ответа, правка по комментарию, повтор запроса, отмена и восстановление с сохранением обсуждений | [Пошаговая проверка](mcp.md), [процессы MCP](../tests/mcp.rs) |
@@ -365,7 +365,7 @@
 
 ## Проверка на macOS с PostgreSQL 19
 
-Для сравнения команд использованы [просмотр Penpot 2.18.7](https://github.com/penpot/penpot/blob/2.18.7/frontend/src/app/main/data/viewer/shortcuts.cljs#L17-L94), [масштаб редактора](https://github.com/penpot/penpot/blob/2.18.7/frontend/src/app/main/data/workspace/zoom.cljs#L164-L185) и [руководство по режиму просмотра](https://help.penpot.app/user-guide/prototyping-testing/testing-view-mode/). В Etch сценарии ввода проверяются через [окно egui](../crates/desktop/src/worker.rs). Визуальная идентичность всех состояний с Penpot на macOS не проверялась.
+Для сравнения команд использованы [просмотр Penpot 2.18.7](https://github.com/penpot/penpot/blob/2.18.7/frontend/src/app/main/data/viewer/shortcuts.cljs#L17-L94), [масштаб редактора](https://github.com/penpot/penpot/blob/2.18.7/frontend/src/app/main/data/workspace/zoom.cljs#L164-L185) и [руководство по режиму просмотра](https://help.penpot.app/user-guide/prototyping-testing/testing-view-mode/). В Etch сценарии ввода проверяются через [окно egui](../crates/editor/src/worker.rs). Визуальная идентичность всех состояний с Penpot на macOS не проверялась.
 
 | Сценарий | Результат в Etch |
 | --- | --- |
@@ -375,7 +375,7 @@
 | Обсуждение | В просмотре видны ветки текущей доски. Доступны создание, ответ, ссылка, исправление и закрытие с проверкой прав. Навигация прототипа при вводе текста не срабатывает. Перенос метки доступен в редакторе |
 | Осмотр | Дерево и свойства открываются по сторонам от доски. Выбор нескольких слоёв через Shift, выделение текущей доски и содержимого, размеры общей рамки, расстояния и копирование SVG. При выходе через Esc сохраняются камера и выделение редактора. Роль `spectator` не открывает обсуждения, осмотр и редактор |
 | Холст | Лупа по Z, клавиши + и − у указателя с шагом 1,3. Команды Shift+1 и Shift+2 учитывают отступы в 160 и 40 единиц макета. Вход по F приближает выбранные ветви и снимает выделение, повторное F возвращает камеру и выбор. Новые объекты попадают в [область изоляции](https://github.com/penpot/penpot/blob/2.18.7/frontend/src/app/main/data/workspace/selection.cljs#L583-L650). Ручной масштаб от 1% до 20 000% |
-| Оформление | [Импорт обводок](../crates/exchange/src/penpot/strokes.rs), [редактирование](../crates/desktop/src/panels/inspector/strokes.rs) и [экспорт](../crates/exchange/src/render/strokes.rs) градиентов, изображений, разных толщин сторон и букв. В этой сборке при неодинаковой толщине линия рисовалась сплошной. Для текущей сборки см. [сравнение пунктира][outline-proof]. У текста есть отдельные градиенты диапазонов |
+| Оформление | [Импорт обводок](../crates/exchange/src/penpot/strokes.rs), [редактирование](../crates/editor/src/panels/inspector/strokes.rs) и [экспорт](../crates/exchange/src/render/strokes.rs) градиентов, изображений, разных толщин сторон и букв. В этой сборке при неодинаковой толщине линия рисовалась сплошной. Для текущей сборки см. [сравнение пунктира][outline-proof]. У текста есть отдельные градиенты диапазонов |
 | Рабочий файл | Повторный импорт v3 с локальными шрифтами без принятия потерь, сверка структуры, резервная копия и восстановление в пустую базу. [Условия и замеры](measurements.md#macos-и-postgresql-19) |
 
 ### Контрольная доска 640×480

@@ -90,6 +90,12 @@ tasks:
     cmds:
       - cargo test --locked --workspace
 
+  check:web:
+    desc: Проверить и собрать редактор для браузера
+    cmds:
+      - cargo clippy --locked -p etch-web --target wasm32-unknown-unknown -- -D warnings
+      - cargo build --locked -p etch-web --target wasm32-unknown-unknown
+
   check:fast:
     desc: Check formatting, architecture and strict workspace Clippy during editing
     cmds:
